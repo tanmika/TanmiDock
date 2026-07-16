@@ -5,21 +5,23 @@
  * S-1: 升级场景 - 旧版 StoreEntry 无 fileCount/contentHash
  * S-2: 新增库 - absorb 后 StoreEntry 包含完整性元数据
  * S-3: 损坏检测 - link 时检测到 Store 文件丢失
- * S-4: check --integrity 回填旧数据
+ * S-4: check --integrity 报告缺完整性记录
  * S-5: check --integrity 检测损坏
  * S-6: check --integrity 修复损坏
  * S-7: 混合场景 - 新旧数据并存
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'fs/promises';
 import path from 'path';
+import * as codepac from '../../src/core/codepac.js';
+import * as logger from '../../src/utils/logger.js';
 import {
   createTestEnv,
   createMockStoreDataV2,
+  createMockGeneralStoreData,
   loadRegistry,
   saveRegistry,
   runCommand,
-  hashPath,
   type TestEnv,
 } from './setup.js';
 
@@ -27,6 +29,7 @@ describe('TC-022: Store 完整性校验', () => {
   let env: TestEnv | null = null;
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     if (env) {
       await env.cleanup();
       env = null;
@@ -80,10 +83,84 @@ describe('TC-022: Store 完整性校验', () => {
     return registry.stores[storeKey] as Record<string, unknown> | undefined;
   }
 
+  function mockDownloadFailure(message: string): ReturnType<typeof vi.spyOn> {
+    const spy = vi.spyOn(codepac, 'downloadToTemp');
+    spy.mockRejectedValue(new Error(message));
+    return spy;
+  }
+
+  async function mockDownloadToTemp(
+    testEnv: TestEnv,
+    libName: string,
+    platforms: string[],
+    files?: Record<string, Record<string, string>>,
+    sharedFiles?: Record<string, string>
+  ): Promise<ReturnType<typeof vi.spyOn>> {
+    const spy = vi.spyOn(codepac, 'downloadToTemp');
+    spy.mockImplementation(async () => {
+      const tempDir = await fs.mkdtemp(path.join(testEnv.tempDir, 'download-'));
+      const libDir = path.join(tempDir, libName);
+      await fs.mkdir(libDir, { recursive: true });
+
+      for (const platform of platforms) {
+        const platformDir = path.join(libDir, platform);
+        await fs.mkdir(platformDir, { recursive: true });
+        const platformFiles = files?.[platform] ?? {
+          'lib.a': `downloaded ${libName} ${platform}`,
+          'include.h': `// downloaded ${libName} ${platform}`,
+        };
+        for (const [fileName, content] of Object.entries(platformFiles)) {
+          await fs.writeFile(path.join(platformDir, fileName), content, 'utf-8');
+        }
+      }
+
+      for (const [fileName, content] of Object.entries(sharedFiles ?? {})) {
+        await fs.writeFile(path.join(libDir, fileName), content, 'utf-8');
+      }
+
+      return {
+        tempDir,
+        libDir,
+        allPlatformDirs: platforms,
+        platformDirs: platforms,
+        sharedFiles: Object.keys(sharedFiles ?? {}),
+        cleanedPlatforms: [],
+      };
+    });
+    return spy;
+  }
+
+  async function mockGeneralDownloadToTemp(
+    testEnv: TestEnv,
+    libName: string,
+    files: Record<string, string>
+  ): Promise<ReturnType<typeof vi.spyOn>> {
+    const spy = vi.spyOn(codepac, 'downloadToTemp');
+    spy.mockImplementation(async () => {
+      const tempDir = await fs.mkdtemp(path.join(testEnv.tempDir, 'download-'));
+      const libDir = path.join(tempDir, libName);
+      await fs.mkdir(libDir, { recursive: true });
+
+      for (const [fileName, content] of Object.entries(files)) {
+        await fs.writeFile(path.join(libDir, fileName), content, 'utf-8');
+      }
+
+      return {
+        tempDir,
+        libDir,
+        allPlatformDirs: [],
+        platformDirs: [],
+        sharedFiles: Object.keys(files),
+        cleanedPlatforms: [],
+      };
+    });
+    return spy;
+  }
+
   // ============ S-1: 升级场景 ============
 
   describe('S-1: 升级场景 - 旧版 StoreEntry 无完整性字段', () => {
-    it('link 时应跳过校验，正常工作', async () => {
+    it('link 时发现旧缓存缺完整性记录应重新下载并补齐记录', async () => {
       env = await createTestEnv();
 
       // 1. 创建 Store 数据（createMockStoreDataV2 默认不写 fileCount/contentHash）
@@ -91,6 +168,7 @@ describe('TC-022: Store 完整性校验', () => {
         libName: 'zlib',
         commit: 'abc1234567890123456789012345678901234567',
         platforms: ['macOS'],
+        includeIntegrity: false,
         referencedBy: [],
       });
 
@@ -110,8 +188,26 @@ describe('TC-022: Store 完整性校验', () => {
         { libName: 'zlib', commit: 'abc1234567890123456789012345678901234567' },
       ]);
 
+      const oldPlatformDir = path.join(
+        env.storeDir,
+        'zlib',
+        'abc1234567890123456789012345678901234567',
+        'macOS'
+      );
+      await fs.writeFile(path.join(oldPlatformDir, 'stale-only.txt'), 'old incomplete cache', 'utf-8');
+      const downloadSpy = await mockDownloadToTemp(env, 'zlib', ['macOS'], {
+        macOS: {
+          'lib.a': 'fresh zlib library',
+          'include.h': '// fresh zlib header',
+          'bin-tool': 'fresh binary',
+        },
+      });
+      const warnSpy = vi.spyOn(logger, 'warn');
+
       // 4. 运行 link
-      await runCommand('link', { platform: ['macOS'] }, env, env.projectDir);
+      await runCommand('link', { platform: ['macOS'], download: true, yes: true }, env, env.projectDir);
+      expect(downloadSpy).toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith('zlib macOS 本地缓存不完整，已重新下载');
 
       // 5. 验证：link 成功（项目目录下有平台符号链接或根符号链接）
       const linkPath = path.join(env.projectDir, '3rdparty', 'zlib');
@@ -126,7 +222,7 @@ describe('TC-022: Store 完整性校验', () => {
         expect(platformStat.isSymbolicLink()).toBe(true);
       }
 
-      // 6. 验证：link 时会自动回填旧 StoreEntry 的完整性数据
+      // 6. 验证：link 重新生成 StoreEntry 的完整性数据
       const entryAfter = await getStoreEntry(
         env,
         'zlib',
@@ -134,12 +230,133 @@ describe('TC-022: Store 完整性校验', () => {
         'macOS'
       );
       expect(entryAfter).toBeDefined();
-      // 旧 StoreEntry 现在应该被回填了 fileCount 和 contentHash
       expect(entryAfter!.fileCount).toBeTypeOf('number');
+      expect(entryAfter!.contentHash).toBeTypeOf('string');
+      expect(entryAfter!.fileCount).toBe(3);
+      await expect(fs.access(path.join(oldPlatformDir, 'stale-only.txt'))).rejects.toThrow();
+      await expect(fs.access(path.join(oldPlatformDir, 'bin-tool'))).resolves.toBeUndefined();
+    });
+
+    it('link 重新下载失败时应输出修复失败提示', async () => {
+      env = await createTestEnv();
+
+      await createMockStoreDataV2(env, {
+        libName: 'protobuf',
+        commit: 'fail1234567890123456789012345678901234567',
+        platforms: ['macOS'],
+        includeIntegrity: false,
+      });
+      await createProjectConfig(env, [
+        { libName: 'protobuf', commit: 'fail1234567890123456789012345678901234567' },
+      ]);
+
+      const downloadSpy = mockDownloadFailure('network unavailable');
+      const errorSpy = vi.spyOn(logger, 'error');
+      const hintSpy = vi.spyOn(logger, 'hint');
+
+      await expect(
+        runCommand('link', { platform: ['macOS'], download: true, yes: true }, env, env.projectDir)
+      ).rejects.toThrow();
+
+      expect(downloadSpy).toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith('protobuf macOS 本地缓存不完整，自动重新下载失败');
+      expect(hintSpy).toHaveBeenCalledWith('可运行 td reset protobuf 后重试');
+    });
+
+    it('General 库缺完整性记录时应重新下载 _shared 并补齐记录', async () => {
+      env = await createTestEnv();
+      const commit = 'gen1234567890123456789012345678901234567';
+
+      await createMockGeneralStoreData(env, 'libGeneralOld', commit, {
+        registerInRegistry: true,
+        includeIntegrity: false,
+      });
+      await fs.writeFile(
+        path.join(env.storeDir, 'libGeneralOld', commit, '_shared', 'stale-only.txt'),
+        'old incomplete general cache',
+        'utf-8'
+      );
+      await createProjectConfig(env, [
+        { libName: 'libGeneralOld', commit },
+      ]);
+
+      const downloadSpy = await mockGeneralDownloadToTemp(env, 'libGeneralOld', {
+        'common.cmake': '# fresh general cmake',
+        'config.h': '// fresh general header',
+      });
+      const warnSpy = vi.spyOn(logger, 'warn');
+
+      await runCommand('link', { platform: ['macOS'], download: true, yes: true }, env, env.projectDir);
+
+      expect(downloadSpy).toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith('libGeneralOld general 本地缓存不完整，已重新下载');
+      const linkPath = path.join(env.projectDir, '3rdparty', 'libGeneralOld');
+      expect((await fs.lstat(linkPath)).isSymbolicLink()).toBe(true);
+      await expect(
+        fs.access(path.join(env.storeDir, 'libGeneralOld', commit, '_shared', 'stale-only.txt'))
+      ).rejects.toThrow();
+
+      const entryAfter = await getStoreEntry(env, 'libGeneralOld', commit, 'general');
+      expect(entryAfter).toBeDefined();
+      expect(entryAfter!.fileCount).toBe(2);
       expect(entryAfter!.contentHash).toBeTypeOf('string');
     });
 
-    it('旧数据 verifyExistingPlatforms 应视为合法并回填完整性数据', async () => {
+    it('平台库 _shared 缺完整性记录时应随平台重新下载', async () => {
+      env = await createTestEnv();
+      const commit = 'shr1234567890123456789012345678901234567';
+
+      await createMockStoreDataV2(env, {
+        libName: 'libSharedOld',
+        commit,
+        platforms: ['macOS'],
+        includeIntegrity: true,
+      });
+      const registry = await loadRegistry(env);
+      const sharedKey = `libSharedOld:${commit}:_shared`;
+      registry.stores[sharedKey] = {
+        ...registry.stores[sharedKey],
+        fileCount: undefined,
+        contentHash: undefined,
+      };
+      await saveRegistry(env, registry);
+      await fs.writeFile(
+        path.join(env.storeDir, 'libSharedOld', commit, '_shared', 'stale-shared.txt'),
+        'old shared cache',
+        'utf-8'
+      );
+      await createProjectConfig(env, [
+        { libName: 'libSharedOld', commit },
+      ]);
+
+      const downloadSpy = await mockDownloadToTemp(env, 'libSharedOld', ['macOS'], {
+        macOS: {
+          'lib.a': 'fresh shared platform library',
+          'include.h': '// fresh shared platform header',
+        },
+      }, {
+        'fresh-shared.h': '// fresh shared header',
+      });
+      const warnSpy = vi.spyOn(logger, 'warn');
+
+      await runCommand('link', { platform: ['macOS'], download: true, yes: true }, env, env.projectDir);
+
+      expect(downloadSpy).toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith('libSharedOld macOS 本地缓存不完整，已重新下载');
+      await expect(
+        fs.access(path.join(env.storeDir, 'libSharedOld', commit, '_shared', 'stale-shared.txt'))
+      ).rejects.toThrow();
+      await expect(
+        fs.access(path.join(env.storeDir, 'libSharedOld', commit, 'macOS', 'lib.a'))
+      ).resolves.toBeUndefined();
+
+      const sharedEntryAfter = await getStoreEntry(env, 'libSharedOld', commit, '_shared');
+      expect(sharedEntryAfter).toBeDefined();
+      expect(sharedEntryAfter!.fileCount).toBeTypeOf('number');
+      expect(sharedEntryAfter!.contentHash).toBeTypeOf('string');
+    });
+
+    it('旧数据 verifyExistingPlatforms 应标记为需要重新下载', async () => {
       env = await createTestEnv();
 
       // 导入被测函数
@@ -152,6 +369,7 @@ describe('TC-022: Store 完整性校验', () => {
         libName: 'curl',
         commit: 'def1234567890123456789012345678901234567',
         platforms: ['macOS', 'iOS'],
+        includeIntegrity: false,
       });
 
       // 加载 registry
@@ -165,16 +383,52 @@ describe('TC-022: Store 完整性校验', () => {
         ['macOS', 'iOS']
       );
 
-      // 无 fileCount → 全部视为 valid，同时回填完整性数据
-      expect(result.valid).toEqual(['macOS', 'iOS']);
+      // 无 fileCount/contentHash → 不再回填当前目录状态，交由 link 清理并重新下载
+      expect(result.valid).toEqual([]);
       expect(result.corrupted).toEqual([]);
+      expect(result.repairRequired).toEqual(['macOS', 'iOS']);
 
-      // 验证回填：StoreEntry 现在应该有 fileCount 和 contentHash
+      // 验证没有把旧目录状态写成可信记录
       const storeKey = registry.getStoreKey('curl', 'def1234567890123456789012345678901234567', 'macOS');
       const entry = registry.getStore(storeKey);
       expect(entry).toBeDefined();
-      expect(entry!.fileCount).toBeTypeOf('number');
-      expect(entry!.contentHash).toBeTypeOf('string');
+      expect(entry!.fileCount).toBeUndefined();
+      expect(entry!.contentHash).toBeUndefined();
+    });
+
+    it('StoreEntry 缺 contentHash 时应标记为需要重新下载', async () => {
+      env = await createTestEnv();
+
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      const { resetRegistry, getRegistry } = await import('../../src/core/registry.js');
+      resetRegistry();
+
+      await createMockStoreDataV2(env, {
+        libName: 'brotli',
+        commit: 'hash123456789012345678901234567890123456',
+        platforms: ['macOS'],
+        includeIntegrity: false,
+      });
+
+      const registryData = await loadRegistry(env);
+      registryData.stores['brotli:hash123456789012345678901234567890123456:macOS'] = {
+        ...registryData.stores['brotli:hash123456789012345678901234567890123456:macOS'],
+        fileCount: 2,
+      };
+      await saveRegistry(env, registryData);
+
+      const registry = getRegistry();
+      await registry.load();
+      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const result = await verifyExistingPlatforms(
+        'brotli',
+        'hash123456789012345678901234567890123456',
+        ['macOS']
+      );
+
+      expect(result.valid).toEqual([]);
+      expect(result.corrupted).toEqual([]);
+      expect(result.repairRequired).toEqual(['macOS']);
     });
   });
 
@@ -256,7 +510,7 @@ describe('TC-022: Store 完整性校验', () => {
         ...registry.stores[storeKey],
         fileCount: 10,  // 实际只有 2 个文件（lib.a + include.h），故意设为 10
         contentHash: 'fake_hash_that_wont_match',
-      } as any;
+      };
       await saveRegistry(env, registry);
 
       // 3. 运行 verifyExistingPlatforms
@@ -307,7 +561,7 @@ describe('TC-022: Store 完整性校验', () => {
       registry.stores[storeKey] = {
         ...registry.stores[storeKey],
         ...integrity,
-      } as any;
+      };
       await saveRegistry(env, registry);
 
       // 3. 删除 Store 中的一个文件（模拟损坏）
@@ -338,10 +592,10 @@ describe('TC-022: Store 完整性校验', () => {
     });
   });
 
-  // ============ S-4: check --integrity 回填 ============
+  // ============ S-4: check --integrity 报告缺记录 ============
 
-  describe('S-4: check --integrity 回填旧数据', () => {
-    it('旧 StoreEntry 无 fileCount 时应自动回填', async () => {
+  describe('S-4: check --integrity 报告缺完整性记录', () => {
+    it('旧 StoreEntry 无 fileCount 时应报告 missing_integrity_record', async () => {
       env = await createTestEnv();
 
       // 1. 创建 Store 数据（无 fileCount/contentHash）
@@ -349,6 +603,7 @@ describe('TC-022: Store 完整性校验', () => {
         libName: 'png',
         commit: 'ddd1234567890123456789012345678901234567',
         platforms: ['macOS'],
+        includeIntegrity: false,
       });
 
       // 确认无 fileCount
@@ -368,20 +623,24 @@ describe('TC-022: Store 完整性校验', () => {
       const { checkStoreIntegrity } = await import('../../src/commands/check.js');
       const corrupted = await checkStoreIntegrity();
 
-      // 3. 不应报损坏（而是回填）
-      expect(corrupted).toHaveLength(0);
+      // 3. 应报告缺少可信完整性记录
+      const pngIssue = corrupted.find((item) => item.libName === 'png' && item.platform === 'macOS');
+      expect(pngIssue).toMatchObject({
+        libName: 'png',
+        commit: 'ddd1234567890123456789012345678901234567',
+        platform: 'macOS',
+        kind: 'missing_integrity_record',
+      });
 
-      // 4. 验证回填结果
+      // 4. 验证没有回填旧 StoreEntry
       entry = await getStoreEntry(
         env,
         'png',
         'ddd1234567890123456789012345678901234567',
         'macOS'
       );
-      expect(typeof entry!.fileCount).toBe('number');
-      expect(typeof entry!.contentHash).toBe('string');
-      expect((entry!.fileCount as number)).toBeGreaterThan(0);
-      expect((entry!.contentHash as string).length).toBe(32);
+      expect(entry!.fileCount).toBeUndefined();
+      expect(entry!.contentHash).toBeUndefined();
     });
   });
 
@@ -416,7 +675,7 @@ describe('TC-022: Store 完整性校验', () => {
       registry.stores[storeKey] = {
         ...registry.stores[storeKey],
         ...integrity,
-      } as any;
+      };
       await saveRegistry(env, registry);
 
       // 2. 删除 Store 中的文件（模拟损坏）
@@ -433,11 +692,10 @@ describe('TC-022: Store 完整性校验', () => {
       const { checkStoreIntegrity } = await import('../../src/commands/check.js');
       const corrupted = await checkStoreIntegrity();
 
-      // 4. 应报告 1 个损坏
-      expect(corrupted.length).toBe(1);
-      expect(corrupted[0].libName).toBe('tiff');
-      expect(corrupted[0].platform).toBe('macOS');
-      expect(corrupted[0].reason).toContain('fileCount');
+      // 4. 应报告平台目录损坏
+      const tiffIssue = corrupted.find((item) => item.libName === 'tiff' && item.platform === 'macOS');
+      expect(tiffIssue).toBeDefined();
+      expect(tiffIssue!.reason).toContain('fileCount');
     });
 
     it('文件内容被篡改应报告 contentHash mismatch', async () => {
@@ -466,7 +724,7 @@ describe('TC-022: Store 完整性校验', () => {
       registry.stores[storeKey] = {
         ...registry.stores[storeKey],
         ...integrity,
-      } as any;
+      };
       await saveRegistry(env, registry);
 
       // 2. 修改文件内容（但不改变文件数量）
@@ -490,8 +748,9 @@ describe('TC-022: Store 完整性校验', () => {
       const corrupted = await checkStoreIntegrity();
 
       // 4. 应报告 contentHash mismatch（fileCount 和 size 一致但内容变了）
-      expect(corrupted.length).toBe(1);
-      expect(corrupted[0].reason).toContain('contentHash');
+      const xmlIssue = corrupted.find((item) => item.libName === 'xml' && item.platform === 'macOS');
+      expect(xmlIssue).toBeDefined();
+      expect(xmlIssue!.reason).toContain('contentHash');
     });
   });
 
@@ -553,7 +812,7 @@ describe('TC-022: Store 完整性校验', () => {
   // ============ S-7: 混合场景 ============
 
   describe('S-7: 新旧数据混合场景', () => {
-    it('多个库中只有损坏的被标记，旧数据和正常数据不受影响', async () => {
+    it('多个库中缺记录和损坏的都被标记，正常数据不受影响', async () => {
       env = await createTestEnv();
 
       // 1. 创建 3 个库
@@ -562,6 +821,7 @@ describe('TC-022: Store 完整性校验', () => {
         libName: 'libA',
         commit: 'hhh1234567890123456789012345678901234567',
         platforms: ['macOS'],
+        includeIntegrity: false,
       });
 
       // 库 B: 有 fileCount 且完好
@@ -600,11 +860,11 @@ describe('TC-022: Store 完整性校验', () => {
       registry.stores['libB:iii1234567890123456789012345678901234567:macOS'] = {
         ...registry.stores['libB:iii1234567890123456789012345678901234567:macOS'],
         ...integrityB,
-      } as any;
+      };
       registry.stores['libC:jjj1234567890123456789012345678901234567:macOS'] = {
         ...registry.stores['libC:jjj1234567890123456789012345678901234567:macOS'],
         ...integrityC,
-      } as any;
+      };
       await saveRegistry(env, registry);
 
       // 3. 损坏库 C 的文件
@@ -621,19 +881,20 @@ describe('TC-022: Store 完整性校验', () => {
       const { checkStoreIntegrity } = await import('../../src/commands/check.js');
       const corrupted = await checkStoreIntegrity();
 
-      // 5. 验证：只有 C 被报告损坏
-      expect(corrupted.length).toBe(1);
-      expect(corrupted[0].libName).toBe('libC');
+      // 5. 验证：A 缺完整性记录，C 被报告损坏
+      expect(corrupted.some((item) => item.libName === 'libA' && item.platform === 'macOS')).toBe(true);
+      expect(corrupted.some((item) => item.libName === 'libC' && item.platform === 'macOS')).toBe(true);
+      expect(corrupted.find((item) => item.libName === 'libA')!.kind).toBe('missing_integrity_record');
 
-      // 6. 验证：A 被回填了（读取更新后的 registry）
+      // 6. 验证：A 没有被回填为可信记录
       const updatedEntry = await getStoreEntry(
         env,
         'libA',
         'hhh1234567890123456789012345678901234567',
         'macOS'
       );
-      expect(typeof updatedEntry!.fileCount).toBe('number');
-      expect(typeof updatedEntry!.contentHash).toBe('string');
+      expect(updatedEntry!.fileCount).toBeUndefined();
+      expect(updatedEntry!.contentHash).toBeUndefined();
 
       // 7. 验证：B 不受影响
       const entryB = await getStoreEntry(

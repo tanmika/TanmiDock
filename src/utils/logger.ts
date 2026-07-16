@@ -138,10 +138,10 @@ export function isVerbose(): boolean {
 }
 
 /**
- * 提示信息 - 蓝色 [info]
+ * 提示信息 - 蓝色 [hint]
  */
 export function hint(message: string): void {
-  console.log(`${colorize('[info]', 'blue')} ${message}`);
+  console.log(`${colorize('[hint]', 'blue')} ${message}`);
 }
 
 /**

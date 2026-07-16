@@ -14,9 +14,11 @@
  *
  * v2.0: 调用 linkProject() 入口函数，不手动模拟
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import path from 'path';
 import fs from 'fs/promises';
+import * as codepac from '../../src/core/codepac.js';
+import * as logger from '../../src/utils/logger.js';
 import {
   createTestEnv,
   createMockStoreDataV2,
@@ -176,6 +178,7 @@ describe('TC-017: link 命令测试', () => {
   let env: TestEnv | null = null;
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     if (env) {
       await env.cleanup();
       env = null;
@@ -926,6 +929,93 @@ describe('TC-017: link 命令测试', () => {
       const storeKey = `${nestedLib.libName}:${nestedLib.commit}:iOS`;
       expect(registry.stores[storeKey]).toBeDefined();
       expect(registry.stores[storeKey].usedBy).toContain(projectHash);
+    });
+
+    it('should redownload nested General library when integrity record is missing', async () => {
+      env = await createTestEnv();
+
+      const nestedLib = {
+        libName: 'libNestedGeneralRepair',
+        commit: 'a174b25b12221de748fbb96c6aca6db6584fd4',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const nestedConfigDir = path.join(thirdPartyDir, 'NestedGeneralRepairConfig');
+
+      await fs.mkdir(nestedConfigDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: { common: [] },
+          actions: {
+            common: [
+              {
+                name: 'repairNestedGeneral',
+                command: 'codepac install libNestedGeneralRepair --configdir NestedGeneralRepairConfig --targetdir NestedGeneralRepairConfig',
+              },
+            ],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(nestedConfigDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: {
+            common: [
+              {
+                url: `https://github.com/test/${nestedLib.libName}.git`,
+                commit: nestedLib.commit,
+                branch: 'main',
+                dir: nestedLib.libName,
+              },
+            ],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+      await createMockGeneralStoreData(env, nestedLib.libName, nestedLib.commit, {
+        registerInRegistry: true,
+        includeIntegrity: false,
+      });
+      await fs.writeFile(
+        path.join(env.storeDir, nestedLib.libName, nestedLib.commit, '_shared', 'stale-only.txt'),
+        'old nested general cache',
+        'utf-8'
+      );
+
+      vi.spyOn(codepac, 'downloadToTemp').mockImplementation(async () => {
+        const tempDir = await fs.mkdtemp(path.join(env!.tempDir, 'download-'));
+        const libDir = path.join(tempDir, nestedLib.libName);
+        await fs.mkdir(libDir, { recursive: true });
+        await fs.writeFile(path.join(libDir, 'fresh-general.h'), '// fresh nested general', 'utf-8');
+        return {
+          tempDir,
+          libDir,
+          allPlatformDirs: [],
+          platformDirs: [],
+          sharedFiles: ['fresh-general.h'],
+          cleanedPlatforms: [],
+        };
+      });
+      const warnSpy = vi.spyOn(logger, 'warn');
+
+      await runCommand('link', { platform: ['macOS'], download: true, yes: true }, env, env.projectDir);
+
+      expect(warnSpy).toHaveBeenCalledWith('  libNestedGeneralRepair general 本地缓存不完整，已重新下载');
+      await expect(
+        fs.access(path.join(env.storeDir, nestedLib.libName, nestedLib.commit, '_shared', 'stale-only.txt'))
+      ).rejects.toThrow();
+      await expect(
+        fs.access(path.join(env.storeDir, nestedLib.libName, nestedLib.commit, '_shared', 'fresh-general.h'))
+      ).resolves.toBeUndefined();
+      await verifySymlink(
+        path.join(nestedConfigDir, nestedLib.libName),
+        path.join(env.storeDir, nestedLib.libName, nestedLib.commit, '_shared')
+      );
     });
 
     it('should only link requested platform after absorbing nested local multi-platform library', async () => {

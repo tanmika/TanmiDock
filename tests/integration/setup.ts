@@ -15,6 +15,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { expect, vi } from 'vitest';
 import type { Registry } from '../../src/types/index.js';
+import { getDirectoryIntegrity } from '../../src/utils/fs-utils.js';
 
 // ============ 类型定义 ============
 
@@ -260,8 +261,13 @@ export async function createMockProjectData(
 export async function createMockGeneralStoreData(
   env: TestEnv,
   libName: string,
-  commit: string
+  commit: string,
+  options: { registerInRegistry?: boolean; includeIntegrity?: boolean } = {}
 ): Promise<void> {
+  const {
+    registerInRegistry = false,
+    includeIntegrity = true,
+  } = options;
   const libDir = path.join(env.storeDir, libName, commit);
 
   // 只创建 _shared 目录
@@ -300,6 +306,38 @@ export async function createMockGeneralStoreData(
     `// Config header for ${libName}`,
     'utf-8'
   );
+
+  if (registerInRegistry) {
+    const registry = await loadRegistry(env);
+    const integrity = includeIntegrity
+      ? await getDirectoryIntegrity(sharedDir)
+      : {};
+    registry.stores[`${libName}:${commit}:general`] = {
+      libName,
+      commit,
+      platform: 'general',
+      branch: 'main',
+      url: `https://github.com/test/${libName}.git`,
+      size: 0,
+      ...integrity,
+      usedBy: [],
+      createdAt: new Date().toISOString(),
+      lastAccess: new Date().toISOString(),
+    };
+    registry.libraries[`${libName}:${commit}`] = {
+      libName,
+      commit,
+      branch: 'main',
+      url: `https://github.com/test/${libName}.git`,
+      platforms: ['general'],
+      isGeneral: true,
+      size: 0,
+      usedBy: [],
+      createdAt: new Date().toISOString(),
+      lastAccess: new Date().toISOString(),
+    };
+    await saveRegistry(env, registry);
+  }
 }
 
 // ============ 验证函数 ============
@@ -682,6 +720,8 @@ export interface MockStoreDataV2Config {
   platformFiles?: Record<string, string>;
   /** 是否同时创建 Registry 记录（默认 true） */
   registerInRegistry?: boolean;
+  /** 是否在 StoreEntry 中写入完整性字段（默认 true） */
+  includeIntegrity?: boolean;
   /** 引用此库的项目路径列表 */
   referencedBy?: string[];
 }
@@ -710,6 +750,7 @@ export async function createMockStoreDataV2(
     sharedFiles = {},
     platformFiles = {},
     registerInRegistry = true,
+    includeIntegrity = true,
     referencedBy = [],
   } = config;
 
@@ -793,8 +834,29 @@ export async function createMockStoreDataV2(
     };
 
     // 添加 StoreEntry（每个平台一个）
+    if (createShared) {
+      const sharedIntegrity = includeIntegrity
+        ? await getDirectoryIntegrity(path.join(commitDir, '_shared'))
+        : {};
+      registry.stores[`${libName}:${commit}:_shared`] = {
+        libName,
+        commit,
+        platform: '_shared',
+        branch,
+        url,
+        size: 0,
+        ...sharedIntegrity,
+        usedBy: [],
+        createdAt: new Date().toISOString(),
+        lastAccess: new Date().toISOString(),
+      };
+    }
+
     for (const platform of platforms) {
       const storeKey = `${libName}:${commit}:${platform}`;
+      const integrity = includeIntegrity
+        ? await getDirectoryIntegrity(path.join(commitDir, platform))
+        : {};
       registry.stores[storeKey] = {
         libName,
         commit,
@@ -802,6 +864,7 @@ export async function createMockStoreDataV2(
         branch,
         url,
         size: Math.floor(totalSize / platforms.length),
+        ...integrity,
         usedBy: referencedBy.map(p => hashPath(p)),
         createdAt: new Date().toISOString(),
         lastAccess: new Date().toISOString(),

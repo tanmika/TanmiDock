@@ -65,6 +65,13 @@ export function getLibraryPath(storePath: string, libName: string, commit: strin
   return path.join(storePath, libName, commit, platform);
 }
 
+function getStoreContentPath(storePath: string, libName: string, commit: string, platform: string): string {
+  if (platform === GENERAL_PLATFORM) {
+    return path.join(storePath, libName, commit, '_shared');
+  }
+  return getLibraryPath(storePath, libName, commit, platform);
+}
+
 /**
  * 获取当前配置的 Store 路径
  */
@@ -664,7 +671,7 @@ export async function remove(libName: string, commit: string, platform: string):
  */
 export async function getSize(libName: string, commit: string, platform: string): Promise<number> {
   const storePath = await getStorePath();
-  const libPath = getLibraryPath(storePath, libName, commit, platform);
+  const libPath = getStoreContentPath(storePath, libName, commit, platform);
 
   return getDirSize(libPath);
 }
@@ -927,7 +934,7 @@ export async function captureIntegrity(
   libName: string, commit: string, platform: string
 ): Promise<{ size: number; fileCount: number; contentHash: string }> {
   const storePath = await getStorePath();
-  const platformPath = getLibraryPath(storePath, libName, commit, platform);
+  const platformPath = getStoreContentPath(storePath, libName, commit, platform);
   return getDirectoryIntegrity(platformPath);
 }
 
@@ -948,7 +955,7 @@ export async function quickVerify(
   }
 
   const storePath = await getStorePath();
-  const platformPath = getLibraryPath(storePath, libName, commit, platform);
+  const platformPath = getStoreContentPath(storePath, libName, commit, platform);
 
   const [actualFileCount, actualSize] = await Promise.all([
     countFiles(platformPath),
@@ -991,7 +998,7 @@ export async function fullVerify(
   }
 
   const storePath = await getStorePath();
-  const platformPath = getLibraryPath(storePath, libName, commit, platform);
+  const platformPath = getStoreContentPath(storePath, libName, commit, platform);
   const actualHash = await hashDirectory(platformPath);
 
   const actual = { ...quickResult.actual!, contentHash: actualHash };

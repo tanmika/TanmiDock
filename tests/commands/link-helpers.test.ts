@@ -164,7 +164,7 @@ describe('link helpers', () => {
   });
 
   describe('verifyExistingPlatforms', () => {
-    it('should return all valid when no fileCount in entries', async () => {
+    it('should require repair when StoreEntry has no fileCount', async () => {
       const registryMock = {
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
         getStore: vi.fn().mockReturnValue({ size: 1024 }), // 无 fileCount
@@ -178,13 +178,33 @@ describe('link helpers', () => {
       const storeMock = await import('../../src/core/store.js') as {
         captureIntegrity: ReturnType<typeof vi.fn>;
       };
-      storeMock.captureIntegrity.mockResolvedValue({ size: 2048, fileCount: 15, contentHash: 'hash123' });
 
       const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
       const result = await verifyExistingPlatforms('mylib', 'abc123', ['macOS', 'iOS']);
 
-      expect(result.valid).toEqual(['macOS', 'iOS']);
+      expect(result.valid).toEqual([]);
       expect(result.corrupted).toEqual([]);
+      expect(result.repairRequired).toEqual(['macOS', 'iOS']);
+      expect(storeMock.captureIntegrity).not.toHaveBeenCalled();
+      expect(registryMock.updateStore).not.toHaveBeenCalled();
+    });
+
+    it('should require repair when StoreEntry has no contentHash', async () => {
+      const registryMock = {
+        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
+        getStore: vi.fn().mockReturnValue({ size: 1024, fileCount: 10 }),
+      };
+      const { getRegistry } = await import('../../src/core/registry.js') as {
+        getRegistry: ReturnType<typeof vi.fn>;
+      };
+      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+
+      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const result = await verifyExistingPlatforms('mylib', 'abc123', ['macOS']);
+
+      expect(result.valid).toEqual([]);
+      expect(result.corrupted).toEqual([]);
+      expect(result.repairRequired).toEqual(['macOS']);
     });
 
     it('should mark old StoreEntry as corrupted when backfilled directory is empty', async () => {
@@ -211,8 +231,9 @@ describe('link helpers', () => {
       const result = await verifyExistingPlatforms('mylib', 'abc123', ['macOS']);
 
       expect(result.valid).toEqual([]);
-      expect(result.corrupted).toEqual(['macOS']);
-      expect(registryMock.updateStore).toHaveBeenCalled();
+      expect(result.corrupted).toEqual([]);
+      expect(result.repairRequired).toEqual(['macOS']);
+      expect(registryMock.updateStore).not.toHaveBeenCalled();
     });
 
     it('should mark existing StoreEntry as corrupted when fileCount is zero', async () => {
@@ -230,12 +251,13 @@ describe('link helpers', () => {
 
       expect(result.valid).toEqual([]);
       expect(result.corrupted).toEqual(['macOS']);
+      expect(result.repairRequired).toEqual([]);
     });
 
     it('should mark corrupted when quickVerify fails', async () => {
       const registryMock = {
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({ size: 1024, fileCount: 10 }),
+        getStore: vi.fn().mockReturnValue({ size: 1024, fileCount: 10, contentHash: 'hash123' }),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
@@ -252,12 +274,13 @@ describe('link helpers', () => {
 
       expect(result.valid).toEqual([]);
       expect(result.corrupted).toEqual(['macOS']);
+      expect(result.repairRequired).toEqual([]);
     });
 
     it('should return valid when quickVerify passes', async () => {
       const registryMock = {
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({ size: 1024, fileCount: 10 }),
+        getStore: vi.fn().mockReturnValue({ size: 1024, fileCount: 10, contentHash: 'hash123' }),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
@@ -274,6 +297,7 @@ describe('link helpers', () => {
 
       expect(result.valid).toEqual(['macOS', 'iOS']);
       expect(result.corrupted).toEqual([]);
+      expect(result.repairRequired).toEqual([]);
     });
 
     it('should handle empty platforms list', async () => {
@@ -282,6 +306,7 @@ describe('link helpers', () => {
 
       expect(result.valid).toEqual([]);
       expect(result.corrupted).toEqual([]);
+      expect(result.repairRequired).toEqual([]);
     });
   });
 

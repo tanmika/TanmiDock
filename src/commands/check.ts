@@ -59,7 +59,7 @@ interface IntegrityIssue {
     commit: string;
     platform: string;
     reason: string;
-    kind?: 'integrity_mismatch' | 'shared_platform_conflict';
+    kind?: 'integrity_mismatch' | 'shared_platform_conflict' | 'missing_integrity_record';
     conflictPlatforms?: string[];
     expected: { fileCount?: number; size?: number; contentHash?: string };
     actual: { fileCount: number; size: number; contentHash?: string };
@@ -466,7 +466,7 @@ async function checkIntegrity(options?: { integrity?: boolean }): Promise<Integr
   if (options?.integrity) {
     const stores = registry.listStores();
     for (const entry of stores) {
-      if (entry.fileCount != null) {
+      if (entry.fileCount != null && entry.contentHash) {
         // 有 fileCount 的做 fullVerify
         const expectedData = {
           size: entry.size,
@@ -485,22 +485,17 @@ async function checkIntegrity(options?: { integrity?: boolean }): Promise<Integr
           });
         }
       } else {
-        // 无 fileCount 的做回填（captureIntegrity）
-        try {
-          const integrity = await store.captureIntegrity(entry.libName, entry.commit, entry.platform);
-          const storeKey = registry.getStoreKey(entry.libName, entry.commit, entry.platform);
-          registry.updateStore(storeKey, {
-            size: integrity.size,
-            fileCount: integrity.fileCount,
-            contentHash: integrity.contentHash,
-          });
-        } catch {
-          debug(`[check] 回填完整性数据失败: ${entry.libName}:${entry.commit}:${entry.platform}`);
-        }
+        result.corruptedStores.push({
+          libName: entry.libName,
+          commit: entry.commit,
+          platform: entry.platform,
+          kind: 'missing_integrity_record',
+          reason: 'missing integrity record',
+          expected: { size: entry.size },
+          actual: { fileCount: 0, size: 0 },
+        });
       }
     }
-    // 保存回填的数据
-    await registry.save();
   }
 
   return result;
@@ -917,7 +912,7 @@ async function fixAllIssues(
   for (const p of issues.invalidProjects) {
     try {
       registry.removeProject(p.hash);
-      success(`[ok] 清理项目: ${p.path}`);
+      success(`清理项目: ${p.path}`);
       fixed++;
     } catch (err) {
       error(`[err] 清理项目失败: ${p.path} - ${(err as Error).message}`);
@@ -996,17 +991,17 @@ async function fixAllIssues(
         }
         const commitPath = path.join(storePath, item.libName, item.commit);
         await fs.rm(commitPath, { recursive: true, force: true });
-        success(`[ok] 清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)} (移除整个 commit 缓存)`);
+        success(`清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)} (移除整个 commit 缓存)`);
       } else {
         const storeKey = registry.getStoreKey(item.libName, item.commit, item.platform);
         registry.removeStore(storeKey);
         const platformPath = path.join(storePath, item.libName, item.commit, item.platform);
         await fs.rm(platformPath, { recursive: true, force: true });
-        success(`[ok] 清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform}`);
+        success(`清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform}`);
       }
       fixed++;
     } catch (err) {
-      error(`[err] 清理损坏 Store 失败: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform} - ${(err as Error).message}`);
+      error(`清理损坏 Store 失败: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform} - ${(err as Error).message}`);
     }
   }
 
@@ -1134,7 +1129,7 @@ export async function checkStoreIntegrity(): Promise<IntegrityIssue['corruptedSt
       }
     }
 
-    if (entry.fileCount != null) {
+    if (entry.fileCount != null && entry.contentHash) {
       const expectedData = {
         size: entry.size,
         fileCount: entry.fileCount,
@@ -1152,22 +1147,18 @@ export async function checkStoreIntegrity(): Promise<IntegrityIssue['corruptedSt
         });
       }
     } else {
-      // 无 fileCount 的做回填
-      try {
-        const integrity = await store.captureIntegrity(entry.libName, entry.commit, entry.platform);
-        const storeKey = registry.getStoreKey(entry.libName, entry.commit, entry.platform);
-        registry.updateStore(storeKey, {
-          size: integrity.size,
-          fileCount: integrity.fileCount,
-          contentHash: integrity.contentHash,
-        });
-      } catch {
-        debug(`[check] 回填完整性数据失败: ${entry.libName}:${entry.commit}:${entry.platform}`);
-      }
+      corrupted.push({
+        libName: entry.libName,
+        commit: entry.commit,
+        platform: entry.platform,
+        kind: 'missing_integrity_record',
+        reason: 'missing integrity record',
+        expected: { size: entry.size },
+        actual: { fileCount: 0, size: 0 },
+      });
     }
   }
 
-  await registry.save();
   return corrupted;
 }
 
@@ -1195,16 +1186,16 @@ export async function fixCorruptedStores(
         }
         const commitPath = path.join(storePath, item.libName, item.commit);
         await fs.rm(commitPath, { recursive: true, force: true });
-        success(`[ok] 清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)} (移除整个 commit 缓存)`);
+        success(`清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)} (移除整个 commit 缓存)`);
       } else {
         const storeKey = registry.getStoreKey(item.libName, item.commit, item.platform);
         registry.removeStore(storeKey);
         const platformPath = path.join(storePath, item.libName, item.commit, item.platform);
         await fs.rm(platformPath, { recursive: true, force: true });
-        success(`[ok] 清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform}`);
+        success(`清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform}`);
       }
     } catch (err) {
-      error(`[err] 清理损坏 Store 失败: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform} - ${(err as Error).message}`);
+      error(`清理损坏 Store 失败: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform} - ${(err as Error).message}`);
     }
   }
 

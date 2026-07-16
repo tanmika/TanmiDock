@@ -110,7 +110,7 @@ describe('check --integrity', () => {
       expect(corrupted[0].reason).toBe('fileCount mismatch');
     });
 
-    it('should backfill entries without fileCount', async () => {
+    it('should report entries without fileCount as missing integrity record', async () => {
       const registryMock = {
         load: vi.fn(),
         listStores: vi.fn().mockReturnValue([
@@ -128,15 +128,20 @@ describe('check --integrity', () => {
       const storeMock = await import('../../src/core/store.js') as {
         captureIntegrity: ReturnType<typeof vi.fn>;
       };
-      storeMock.captureIntegrity.mockResolvedValue({ size: 2048, fileCount: 15, contentHash: 'newhash' });
 
       const { checkStoreIntegrity } = await import('../../src/commands/check.js');
       const corrupted = await checkStoreIntegrity();
 
-      expect(corrupted).toHaveLength(0);
-      expect(registryMock.updateStore).toHaveBeenCalledWith('mylib:abc123:macOS', {
-        size: 2048, fileCount: 15, contentHash: 'newhash',
+      expect(corrupted).toHaveLength(1);
+      expect(corrupted[0]).toMatchObject({
+        libName: 'mylib',
+        commit: 'abc123',
+        platform: 'macOS',
+        kind: 'missing_integrity_record',
       });
+      expect(storeMock.captureIntegrity).not.toHaveBeenCalled();
+      expect(registryMock.updateStore).not.toHaveBeenCalled();
+      expect(registryMock.save).not.toHaveBeenCalled();
     });
 
     it('should return empty array when registry fails to load', async () => {

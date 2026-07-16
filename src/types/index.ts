@@ -252,6 +252,8 @@ export interface ClassifiedDependency {
   status: DependencyStatus;
   localPath: string;
   storePath: string;
+  /** 因缺少可信完整性记录而需要重新下载的平台 */
+  repairRequiredPlatforms?: string[];
 }
 
 // ============ 平台相关 ============
