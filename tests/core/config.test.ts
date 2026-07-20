@@ -8,6 +8,10 @@ import {
   getDefaultConfig,
 } from '../../src/core/config.js';
 
+const atomicMocks = vi.hoisted(() => ({
+  writeTextFileAtomic: vi.fn(),
+}));
+
 // Mock fs/promises
 vi.mock('fs/promises', () => ({
   default: {
@@ -22,6 +26,7 @@ vi.mock('fs/promises', () => ({
 vi.mock('../../src/utils/lock.js', () => ({
   withFileLock: vi.fn(async (_path: string, fn: () => Promise<unknown>) => fn()),
 }));
+vi.mock('../../src/utils/atomic-file.js', () => atomicMocks);
 
 describe('config', () => {
   describe('isValidConfigKey', () => {
@@ -127,6 +132,8 @@ describe('config with fs mock', () => {
     fsMock.readFile.mockReset();
     fsMock.writeFile.mockReset();
     fsMock.mkdir.mockReset();
+    atomicMocks.writeTextFileAtomic.mockReset();
+    atomicMocks.writeTextFileAtomic.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -170,7 +177,7 @@ describe('config with fs mock', () => {
       expect(config?.version).toBe('1.2.0');
       expect(config?.gitLightweightDownload).toBe(true);
 
-      const writtenContent = JSON.parse(fsMock.writeFile.mock.calls[0][1]);
+      const writtenContent = JSON.parse(atomicMocks.writeTextFileAtomic.mock.calls[0][1]);
       expect(writtenContent.version).toBe('1.2.0');
       expect(writtenContent.gitLightweightDownload).toBe(true);
     });
@@ -196,6 +203,23 @@ describe('config with fs mock', () => {
       expect(config?.gitLightweightDownload).toBe(false);
     });
 
+    it('should return legacy config without writing in read-only mode', async () => {
+      const legacyConfig = {
+        version: '1.1.0',
+        initialized: true,
+        storePath: '/test/store',
+        cleanStrategy: 'unreferenced',
+        gitLightweightDownload: false,
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(legacyConfig));
+
+      const { load } = await import('../../src/core/config.js');
+      const config = await load({ migrate: false });
+
+      expect(config).toEqual(legacyConfig);
+      expect(atomicMocks.writeTextFileAtomic).not.toHaveBeenCalled();
+    });
+
     it('should backfill sharedSymlinkFolders when migrating v1.0.0 config', async () => {
       const legacyConfig = {
         version: '1.0.0',
@@ -215,7 +239,7 @@ describe('config with fs mock', () => {
       expect(config?.sharedSymlinkFolders).toBe(true);
       expect(config?.gitLightweightDownload).toBe(true);
 
-      const writtenContent = JSON.parse(fsMock.writeFile.mock.calls[0][1]);
+      const writtenContent = JSON.parse(atomicMocks.writeTextFileAtomic.mock.calls[0][1]);
       expect(writtenContent.version).toBe('1.2.0');
       expect(writtenContent.sharedSymlinkFolders).toBe(true);
       expect(writtenContent.gitLightweightDownload).toBe(true);
@@ -246,8 +270,8 @@ describe('config with fs mock', () => {
       };
       await save(config);
 
-      expect(fsMock.writeFile).toHaveBeenCalled();
-      const writtenContent = fsMock.writeFile.mock.calls[0][1];
+      expect(atomicMocks.writeTextFileAtomic).toHaveBeenCalled();
+      const writtenContent = atomicMocks.writeTextFileAtomic.mock.calls[0][1];
       expect(JSON.parse(writtenContent)).toEqual(config);
     });
   });
@@ -308,8 +332,8 @@ describe('config with fs mock', () => {
       const { set } = await import('../../src/core/config.js');
       await set('cleanStrategy', 'unused');
 
-      expect(fsMock.writeFile).toHaveBeenCalled();
-      const writtenContent = JSON.parse(fsMock.writeFile.mock.calls[0][1]);
+      expect(atomicMocks.writeTextFileAtomic).toHaveBeenCalled();
+      const writtenContent = JSON.parse(atomicMocks.writeTextFileAtomic.mock.calls[0][1]);
       expect(writtenContent.cleanStrategy).toBe('unused');
     });
 
@@ -356,7 +380,7 @@ describe('config with fs mock', () => {
       const { setStorePath } = await import('../../src/core/config.js');
       await setStorePath('~/new/store');
 
-      const writtenContent = JSON.parse(fsMock.writeFile.mock.calls[0][1]);
+      const writtenContent = JSON.parse(atomicMocks.writeTextFileAtomic.mock.calls[0][1]);
       expect(writtenContent.storePath).toBe(path.join(os.homedir(), 'new/store'));
     });
   });

@@ -14,6 +14,32 @@ const execFileAsync = promisify(execFile);
 export interface CopyDirOptions {
   /** 是否保留符号链接 (默认 false，复制链接目标内容) */
   preserveSymlinks?: boolean;
+  /** 迁移目录时，将指向 sourceRoot 内部的绝对链接改写到 destinationRoot。 */
+  rewriteInternalAbsoluteSymlinks?: {
+    sourceRoot: string;
+    destinationRoot: string;
+  };
+}
+
+function isPathInside(root: string, target: string): boolean {
+  const relative = path.relative(path.resolve(root), path.resolve(target));
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+function rewriteSymlinkTarget(linkTarget: string, options: CopyDirOptions): string {
+  const rewrite = options.rewriteInternalAbsoluteSymlinks;
+  if (!rewrite || !path.isAbsolute(linkTarget) || !isPathInside(rewrite.sourceRoot, linkTarget)) {
+    return linkTarget;
+  }
+  const relative = path.relative(path.resolve(rewrite.sourceRoot), path.resolve(linkTarget));
+  return path.join(path.resolve(rewrite.destinationRoot), relative);
+}
+
+function fileType(stat: Awaited<ReturnType<typeof fs.lstat>>): string {
+  if (stat.isSymbolicLink()) return 'symbolic-link';
+  if (stat.isDirectory()) return 'directory';
+  if (stat.isFile()) return 'file';
+  return 'other';
 }
 
 /**
@@ -41,7 +67,7 @@ export async function copyDir(
     } else if (preserveSymlinks && entry.isSymbolicLink()) {
       // 保持符号链接
       const linkTarget = await fs.readlink(srcPath);
-      await fs.symlink(linkTarget, destPath);
+      await fs.symlink(rewriteSymlinkTarget(linkTarget, options), destPath);
     } else {
       await fs.copyFile(srcPath, destPath);
     }
@@ -59,7 +85,8 @@ export async function copyDirWithProgress(
   src: string,
   dest: string,
   totalSize: number,
-  onProgress?: (copiedBytes: number, totalBytes: number) => void
+  onProgress?: (copiedBytes: number, totalBytes: number) => void,
+  options: CopyDirOptions = {}
 ): Promise<void> {
   let copiedBytes = 0;
 
@@ -73,6 +100,14 @@ export async function copyDirWithProgress(
 
       if (entry.isDirectory()) {
         await copyRecursive(srcPath, destPath);
+      } else if (options.preserveSymlinks && entry.isSymbolicLink()) {
+        const [linkTarget, linkStat] = await Promise.all([
+          fs.readlink(srcPath),
+          fs.lstat(srcPath),
+        ]);
+        await fs.symlink(rewriteSymlinkTarget(linkTarget, options), destPath);
+        copiedBytes += linkStat.size;
+        onProgress?.(copiedBytes, totalSize);
       } else {
         const stat = await fs.stat(srcPath);
         await fs.copyFile(srcPath, destPath);
@@ -83,6 +118,125 @@ export async function copyDirWithProgress(
   }
 
   await copyRecursive(src, dest);
+}
+
+/**
+ * 验证复制后的目录结构、文件长度和符号链接目标。
+ * 该检查避免读取全部文件内容，适合大型 Store 迁移后的即时验证。
+ */
+export async function verifyCopiedDirectory(
+  source: string,
+  destination: string,
+  options: CopyDirOptions = {}
+): Promise<{ valid: boolean; error?: string }> {
+  async function verifyEntry(sourcePath: string, destinationPath: string): Promise<string | null> {
+    let sourceStat: Awaited<ReturnType<typeof fs.lstat>>;
+    let destinationStat: Awaited<ReturnType<typeof fs.lstat>>;
+    try {
+      [sourceStat, destinationStat] = await Promise.all([
+        options.preserveSymlinks ? fs.lstat(sourcePath) : fs.stat(sourcePath),
+        fs.lstat(destinationPath),
+      ]);
+    } catch (err) {
+      return `无法读取复制项: ${destinationPath} - ${(err as Error).message}`;
+    }
+    if (fileType(sourceStat) !== fileType(destinationStat)) {
+      return `复制项类型不一致: ${destinationPath}`;
+    }
+    if (sourceStat.isSymbolicLink()) {
+      const [sourceTarget, destinationTarget] = await Promise.all([
+        fs.readlink(sourcePath),
+        fs.readlink(destinationPath),
+      ]);
+      const expectedTarget = options.preserveSymlinks
+        ? rewriteSymlinkTarget(sourceTarget, options)
+        : sourceTarget;
+      return destinationTarget === expectedTarget
+        ? null
+        : `符号链接目标不一致: ${destinationPath}`;
+    }
+    if (sourceStat.isFile()) {
+      return sourceStat.size === destinationStat.size
+        ? null
+        : `文件长度不一致: ${destinationPath}`;
+    }
+    if (!sourceStat.isDirectory()) return null;
+
+    const [sourceEntries, destinationEntries] = await Promise.all([
+      fs.readdir(sourcePath),
+      fs.readdir(destinationPath),
+    ]);
+    const sourceNames = [...sourceEntries].sort();
+    const destinationNames = [...destinationEntries].sort();
+    if (JSON.stringify(sourceNames) !== JSON.stringify(destinationNames)) {
+      return `目录内容不一致: ${destinationPath}`;
+    }
+    for (const name of sourceNames) {
+      const error = await verifyEntry(path.join(sourcePath, name), path.join(destinationPath, name));
+      if (error) return error;
+    }
+    return null;
+  }
+
+  const error = await verifyEntry(source, destination);
+  return error ? { valid: false, error } : { valid: true };
+}
+
+/** 将目录树中指向旧根目录的符号链接更新到新根目录。 */
+export async function rewriteInternalSymlinks(
+  rootPath: string,
+  sourceRoot: string,
+  destinationRoot: string
+): Promise<number> {
+  const updatedPaths: string[] = [];
+  try {
+    await fs.lstat(rootPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw err;
+  }
+  async function visit(currentPath: string): Promise<number> {
+    const stat = await fs.lstat(currentPath);
+    if (stat.isSymbolicLink()) {
+      const linkTarget = await fs.readlink(currentPath);
+      const absoluteTarget = path.isAbsolute(linkTarget)
+        ? path.resolve(linkTarget)
+        : path.resolve(path.dirname(currentPath), linkTarget);
+      if (!isPathInside(sourceRoot, absoluteTarget)) return 0;
+      const relative = path.relative(path.resolve(sourceRoot), absoluteTarget);
+      const replacement = path.join(path.resolve(destinationRoot), relative);
+      await fs.unlink(currentPath);
+      await fs.symlink(replacement, currentPath);
+      updatedPaths.push(currentPath);
+      return 1;
+    }
+    if (!stat.isDirectory()) return 0;
+    const names = await fs.readdir(currentPath);
+    let updated = 0;
+    for (const name of names) updated += await visit(path.join(currentPath, name));
+    return updated;
+  }
+
+  try {
+    return await visit(rootPath);
+  } catch (err) {
+    // 单个目录树更新失败时恢复本次已经改写的链接，避免留下半迁移状态。
+    for (const updatedPath of updatedPaths.reverse()) {
+      try {
+        const currentTarget = await fs.readlink(updatedPath);
+        const absoluteTarget = path.isAbsolute(currentTarget)
+          ? path.resolve(currentTarget)
+          : path.resolve(path.dirname(updatedPath), currentTarget);
+        const relative = path.relative(path.resolve(destinationRoot), absoluteTarget);
+        const originalTarget = path.join(path.resolve(sourceRoot), relative);
+        await fs.unlink(updatedPath);
+        await fs.symlink(originalTarget, updatedPath);
+      } catch {
+        // 上层迁移流程会记录原始异常；失败链接保留现场供 check 检查。
+      }
+    }
+    throw err;
+  }
 }
 
 /**
@@ -285,6 +439,8 @@ export async function getDirectoryIntegrity(dirPath: string): Promise<{
 export default {
   copyDir,
   copyDirWithProgress,
+  verifyCopiedDirectory,
+  rewriteInternalSymlinks,
   getDirSize,
   ensureDir,
   removeDir,

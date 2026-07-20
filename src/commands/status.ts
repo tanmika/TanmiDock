@@ -18,8 +18,11 @@ import {
 import type { OptionalConfigInfo } from '../core/parser.js';
 import { getRegistry } from '../core/registry.js';
 import * as linker from '../core/linker.js';
-import { getBaseKeyForCodepac, resolvePath, shrinkHome } from '../core/platform.js';
+import * as store from '../core/store.js';
+import { getBaseKeyForCodepac, shrinkHome } from '../core/platform.js';
 import { formatSize } from '../utils/disk.js';
+import { SpaceService } from '../core/space/service.js';
+import type { StoreSpaceSnapshot } from '../core/space/types.js';
 import { info, warn, success, hint, blank, separator, title, colorize, tree as printTree } from '../utils/logger.js';
 import { selectWithCancel, PROMPT_CANCELLED } from '../utils/prompt.js';
 import { findSubmoduleConfigs } from '../utils/git.js';
@@ -417,20 +420,38 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
 /**
  * 显示所有项目
  */
-async function showAllProjects(options: StatusOptions): Promise<void> {
+export async function showAllProjects(options: StatusOptions): Promise<void> {
   const registry = getRegistry();
   await registry.load();
 
   const projects = registry.listProjects();
   const libraries = registry.listLibraries();
+  const spaceService = new SpaceService(registry, await store.getStorePath());
+  const spaceSnapshot = await spaceService.buildSnapshot('summary');
+  const projectReports = Object.fromEntries(
+    projects.map((project) => {
+      const projectHash = registry.hashPath(project.path);
+      return [projectHash, spaceService.getProjectReport(spaceSnapshot, projectHash)];
+    })
+  );
+  const sharingReport = spaceService.getSharingReport(spaceSnapshot);
 
   if (options.json) {
-    console.log(JSON.stringify({ projects, libraries }, null, 2));
+    console.log(JSON.stringify({
+      projects,
+      libraries,
+      space: {
+        snapshotId: spaceSnapshot.id,
+        totals: spaceSnapshot.totals,
+        projectReports,
+        sharing: sharingReport,
+      },
+    }, null, 2));
     return;
   }
 
   if (options.tree) {
-    await showTreeView(libraries, projects);
+    await showTreeView(spaceSnapshot, projects);
     return;
   }
 
@@ -450,13 +471,13 @@ async function showAllProjects(options: StatusOptions): Promise<void> {
     const displayPath = shrinkHome(project.path);
     const pathExists = await checkPathExists(project.path);
     const projectHash = registry.hashPath(project.path);
-    const projectSize = registry.getProjectSize(projectHash);
+    const projectSize = projectReports[projectHash]?.total.bytes ?? 0;
 
     info(`  ${index}. ${displayPath}`);
     info(`     最后链接: ${formatDate(project.lastLinked)}`);
     info(`     平台: ${project.platforms?.join(', ') || '未指定'}`);
     info(`     依赖: ${project.dependencies.length} 个`);
-    info(`     占用空间: ${formatSize(projectSize)}`);
+    info(`     依赖容量: ${formatSize(projectSize)}`);
 
     if (!pathExists) {
       warn(`     [warn] 路径不存在（项目可能已删除）`);
@@ -467,11 +488,13 @@ async function showAllProjects(options: StatusOptions): Promise<void> {
   }
 
   // 显示空间统计
-  const spaceStats = registry.getSpaceStats();
   separator();
-  info(`总占用: ${formatSize(spaceStats.actualSize)}`);
-  if (spaceStats.savedSize > 0) {
-    success(`节省空间: ${formatSize(spaceStats.savedSize)}`);
+  info(`实际占用: ${formatSize(spaceSnapshot.totals.physical.bytes)}`);
+  if (spaceSnapshot.totals.differenceBytes !== 0) {
+    warn(`登记容量: ${formatSize(spaceSnapshot.totals.registered.bytes)}，运行 td check 查看差异`);
+  }
+  if (sharingReport.saved.bytes > 0) {
+    success(`共享节省约: ${formatSize(sharingReport.saved.bytes)}`);
   }
 }
 
@@ -479,18 +502,11 @@ async function showAllProjects(options: StatusOptions): Promise<void> {
  * 显示树状视图
  */
 async function showTreeView(
-  libraries: Array<{ libName: string; commit: string; referencedBy: string[]; size: number }>,
+  snapshot: StoreSpaceSnapshot,
   projects: Array<{ path: string }>
 ): Promise<void> {
   const registry = getRegistry();
-
-  // 计算总大小
-  let totalSize = 0;
-  for (const lib of libraries) {
-    totalSize += lib.size;
-  }
-
-  title(`Store: ${formatSize(totalSize)} (${libraries.length} 个库)`);
+  title(`Store: ${formatSize(snapshot.totals.physical.bytes)} (${snapshot.commits.length} 个版本)`);
   blank();
 
   // 构建项目 hash 到路径的映射
@@ -503,11 +519,12 @@ async function showTreeView(
   // 构建树
   const treeItems: TreeItem[] = [];
 
-  for (const lib of libraries) {
-    const libLabel = `${lib.libName} (${lib.commit.slice(0, 7)}) - ${formatSize(lib.size)}`;
+  for (const commit of snapshot.commits) {
+    const size = commit.segments.reduce((sum, segment) => sum + (segment.registered?.bytes ?? 0), 0);
+    const libLabel = `${commit.id.libName} (${commit.id.commit.slice(0, 7)}) - ${formatSize(size)}`;
     const children: TreeItem[] = [];
-
-    for (const refHash of lib.referencedBy) {
+    const references = [...new Set(commit.segments.flatMap((segment) => segment.projectRefs))];
+    for (const refHash of references) {
       const projectPath = hashToPath[refHash];
       if (projectPath) {
         children.push({ label: projectPath });
@@ -517,7 +534,7 @@ async function showTreeView(
     treeItems.push({
       label: libLabel,
       children,
-      warn: lib.referencedBy.length === 0,
+      warn: references.length === 0,
     });
   }
 

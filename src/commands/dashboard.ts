@@ -5,12 +5,13 @@
 import { getRegistry } from '../core/registry.js';
 import type RegistryManager from '../core/registry.js';
 import * as config from '../core/config.js';
-import * as store from '../core/store.js';
 import { colorize, blank } from '../utils/logger.js';
-import { shrinkHome, SHARED_PLATFORM } from '../core/platform.js';
+import { shrinkHome } from '../core/platform.js';
 import { formatBytes } from '../utils/progress.js';
 import { createRequire } from 'module';
 import type { DockConfig } from '../types/index.js';
+import { SpaceService } from '../core/space/service.js';
+import type { StoreSpaceSnapshot } from '../core/space/types.js';
 
 // 读取 package.json 版本
 const require = createRequire(import.meta.url);
@@ -77,11 +78,20 @@ export async function showDashboard(): Promise<void> {
     // Registry 不可用
   }
 
-  await showStoreStatus(cfg, registry);
+  let spaceSnapshot: StoreSpaceSnapshot | null = null;
+  if (registry) {
+    try {
+      spaceSnapshot = await new SpaceService(registry, cfg.storePath).buildSnapshot('summary');
+    } catch {
+      spaceSnapshot = null;
+    }
+  }
+
+  showStoreStatus(cfg, registry, spaceSnapshot);
   blank();
-  showReferenceStatus(registry);
+  showReferenceStatus(registry, spaceSnapshot);
   blank();
-  showSystemHealth(registry);
+  showSystemHealth(registry, spaceSnapshot);
   blank();
   showQuickCommands();
   blank();
@@ -94,22 +104,28 @@ export async function showDashboard(): Promise<void> {
 /**
  * Store 状态
  */
-async function showStoreStatus(cfg: DockConfig, registry: RegistryManager | null): Promise<void> {
+function showStoreStatus(
+  cfg: DockConfig,
+  registry: RegistryManager | null,
+  snapshot: StoreSpaceSnapshot | null
+): void {
   console.log(colorize('Store 状态', 'bold'));
 
   const storePath = shrinkHome(cfg.storePath);
   console.log(`   路径        ${storePath}`);
 
-  if (registry) {
-    const stores = registry.listStores();
-    // 过滤掉 _shared 伪平台，只统计真正的库
-    const realStores = stores.filter((s) => s.platform !== SHARED_PLATFORM);
-    const totalSize = await store.getTotalSize();
-    const spaceStats = registry.getSpaceStats();
-    console.log(`   库数量      ${colorize(String(realStores.length), 'cyan')}`);
-    console.log(`   占用空间    ${colorize(formatBytes(totalSize), 'cyan')}`);
-    if (spaceStats.savedSize > 0) {
-      console.log(`   节省空间    ${colorize(formatBytes(spaceStats.savedSize), 'green')}`);
+  if (registry && snapshot) {
+    const spaceService = new SpaceService(registry, cfg.storePath);
+    const candidates = spaceService.getCleanupCandidates(snapshot);
+    const platformCount = candidates.reduce((sum, candidate) => sum + candidate.platforms.length, 0);
+    const sharing = spaceService.getSharingReport(snapshot);
+    console.log(`   库数量      ${colorize(String(platformCount), 'cyan')}`);
+    console.log(`   实际占用    ${colorize(formatBytes(snapshot.totals.physical.bytes), 'cyan')}`);
+    if (snapshot.totals.differenceBytes !== 0) {
+      console.log(`   登记容量    ${colorize(formatBytes(snapshot.totals.registered.bytes), 'yellow')}`);
+    }
+    if (sharing.saved.bytes > 0) {
+      console.log(`   共享节省约  ${colorize(formatBytes(sharing.saved.bytes), 'green')}`);
     }
   } else {
     console.log(`   库数量      ${colorize('-', 'gray')}`);
@@ -120,7 +136,10 @@ async function showStoreStatus(cfg: DockConfig, registry: RegistryManager | null
 /**
  * 引用状态
  */
-function showReferenceStatus(registry: RegistryManager | null): void {
+function showReferenceStatus(
+  registry: RegistryManager | null,
+  snapshot: StoreSpaceSnapshot | null
+): void {
   console.log(colorize('引用状态', 'bold'));
 
   if (!registry) {
@@ -131,17 +150,25 @@ function showReferenceStatus(registry: RegistryManager | null): void {
   }
 
   const projects = registry.listProjects();
-  const stores = registry.listStores();
-  const referenced = stores.filter((s) => s.usedBy && s.usedBy.length > 0);
-  const unreferenced = registry.getUnreferencedStores();
-  const unreferencedSize = unreferenced.reduce((sum, s) => sum + s.size, 0);
+  if (!snapshot) {
+    console.log(`   注册项目    ${colorize(String(projects.length), 'cyan')}`);
+    console.log(`   被引用库    ${colorize('-', 'gray')}`);
+    console.log(`   无引用库    ${colorize('-', 'gray')}`);
+    return;
+  }
+  const candidates = snapshot
+    ? new SpaceService(registry, snapshot.storePath).getCleanupCandidates(snapshot)
+    : [];
+  const platforms = candidates.flatMap((candidate) => candidate.platforms);
+  const referencedCount = platforms.filter((platform) => platform.referencedBy.length > 0).length;
+  const unreferencedCount = platforms.length - referencedCount;
 
   console.log(`   注册项目    ${colorize(String(projects.length), 'cyan')}`);
-  console.log(`   被引用库    ${colorize(String(referenced.length), 'cyan')}`);
+  console.log(`   被引用库    ${colorize(String(referencedCount), 'cyan')}`);
 
-  if (unreferenced.length > 0) {
+  if (unreferencedCount > 0) {
     console.log(
-      `   无引用库    ${colorize(String(unreferenced.length), 'yellow')} ${colorize(`(${formatBytes(unreferencedSize)})`, 'yellow')}`
+      `   无引用库    ${colorize(String(unreferencedCount), 'yellow')} ${colorize(`(约 ${formatBytes(snapshot?.totals.reclaimable.bytes ?? 0)})`, 'yellow')}`
     );
   } else {
     console.log(`   无引用库    ${colorize('0', 'green')}`);
@@ -151,7 +178,10 @@ function showReferenceStatus(registry: RegistryManager | null): void {
 /**
  * 系统健康状态
  */
-function showSystemHealth(registry: RegistryManager | null): void {
+function showSystemHealth(
+  registry: RegistryManager | null,
+  snapshot: StoreSpaceSnapshot | null
+): void {
   console.log(colorize('系统健康', 'bold'));
 
   if (!registry) {
@@ -163,9 +193,18 @@ function showSystemHealth(registry: RegistryManager | null): void {
   const issues: string[] = [];
 
   // 检查无引用库数量
-  const unreferenced = registry.getUnreferencedStores();
-  if (unreferenced.length > 10) {
-    issues.push(`${unreferenced.length} 个无引用库可清理`);
+  const candidates = snapshot
+    ? new SpaceService(registry, snapshot.storePath).getCleanupCandidates(snapshot)
+    : [];
+  const unreferencedCount = candidates
+    .flatMap((candidate) => candidate.platforms)
+    .filter((platform) => platform.referencedBy.length === 0)
+    .length;
+  if (unreferencedCount > 10) {
+    issues.push(`${unreferencedCount} 个无引用库可清理`);
+  }
+  if (snapshot && snapshot.totals.differenceBytes !== 0) {
+    issues.push('磁盘占用与登记容量存在差异');
   }
 
   if (issues.length === 0) {

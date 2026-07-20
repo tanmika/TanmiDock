@@ -9,6 +9,7 @@ import { getRegistryPath, SHARED_PLATFORM } from './platform.js';
 import { ensureConfigDir, getStorePath } from './config.js';
 import { withFileLock } from '../utils/lock.js';
 import { getDirSize } from '../utils/fs-utils.js';
+import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import * as logger from '../utils/logger.js';
 import type { Registry, ProjectInfo, LibraryInfo, StoreEntry } from '../types/index.js';
 import { EMPTY_REGISTRY } from '../types/index.js';
@@ -20,6 +21,7 @@ class RegistryManager {
   private static instance: RegistryManager;
   private registry: Registry = { ...EMPTY_REGISTRY };
   private loaded = false;
+  private migrationsApplied = false;
 
   private constructor() {}
 
@@ -33,9 +35,17 @@ class RegistryManager {
   /**
    * 加载注册表（支持懒加载，多次调用只加载一次）
    */
-  async load(): Promise<void> {
-    // 避免重复加载
-    if (this.loaded) return;
+  async load(options: { migrate?: boolean } = {}): Promise<void> {
+    const shouldMigrate = options.migrate !== false;
+    // 只读加载后，同一进程中的后续普通命令仍需补做迁移。
+    if (this.loaded) {
+      if (shouldMigrate && !this.migrationsApplied) {
+        await this.migrateReferences();
+        await this.migrateSharedStores();
+        this.migrationsApplied = true;
+      }
+      return;
+    }
 
     try {
       const registryPath = getRegistryPath();
@@ -55,9 +65,12 @@ class RegistryManager {
     // 标记为已加载，这样 migration 中调用的方法可以正常工作
     this.loaded = true;
     // 自动迁移旧版引用数据（如果有需要迁移的数据，会立即保存）
-    await this.migrateReferences();
-    // 迁移 _shared 目录到 StoreEntry（为现有平台库补充 _shared 记录）
-    await this.migrateSharedStores();
+    if (shouldMigrate) {
+      await this.migrateReferences();
+      // 迁移 _shared 目录到 StoreEntry（为现有平台库补充 _shared 记录）
+      await this.migrateSharedStores();
+      this.migrationsApplied = true;
+    }
   }
 
   /**
@@ -182,7 +195,8 @@ class RegistryManager {
 
         // 从已有的平台 StoreEntry 获取元数据
         const platformKeys = this.getLibraryStoreKeys(libName, commit);
-        const firstPlatformEntry = platformKeys.length > 0 ? this.registry.stores[platformKeys[0]] : null;
+        const firstPlatformEntry =
+          platformKeys.length > 0 ? this.registry.stores[platformKeys[0]] : null;
 
         this.registry.stores[sharedKey] = {
           libName,
@@ -214,6 +228,7 @@ class RegistryManager {
    */
   async reload(): Promise<void> {
     this.loaded = false;
+    this.migrationsApplied = false;
     await this.load();
   }
 
@@ -229,37 +244,7 @@ class RegistryManager {
     }
   }
 
-  /**
-   * 获取统计信息（轻量级，只读取必要数据）
-   */
-  async getStats(): Promise<{ projectCount: number; libraryCount: number; totalSize: number }> {
-    // 如果已加载，直接计算
-    if (this.loaded) {
-      const totalSize = Object.values(this.registry.libraries).reduce(
-        (sum, lib) => sum + lib.size,
-        0
-      );
-      return {
-        projectCount: Object.keys(this.registry.projects).length,
-        libraryCount: Object.keys(this.registry.libraries).length,
-        totalSize,
-      };
-    }
-
-    // 未加载时，读取并解析
-    try {
-      const content = await fs.readFile(getRegistryPath(), 'utf-8');
-      const data = JSON.parse(content) as Registry;
-      const totalSize = Object.values(data.libraries).reduce((sum, lib) => sum + lib.size, 0);
-      return {
-        projectCount: Object.keys(data.projects).length,
-        libraryCount: Object.keys(data.libraries).length,
-        totalSize,
-      };
-    } catch {
-      return { projectCount: 0, libraryCount: 0, totalSize: 0 };
-    }
-  }
+  /** Dashboard 统计由 SpaceService 提供，Registry 不再根据历史 size 字段生成空间数据。 */
 
   /**
    * 检查是否已加载
@@ -275,8 +260,25 @@ class RegistryManager {
     await ensureConfigDir();
     const registryPath = getRegistryPath();
     await withFileLock(registryPath, async () => {
-      await fs.writeFile(registryPath, JSON.stringify(this.registry, null, 2), 'utf-8');
+      await writeTextFileAtomic(registryPath, JSON.stringify(this.registry, null, 2));
     });
+  }
+
+  /**
+   * 在完整副本上应用一组登记数据修改。只有磁盘原子替换成功后才更新内存状态，
+   * 避免保存失败时当前进程继续使用只修改了一半的 Registry。
+   */
+  async mutateAtomically(mutator: (draft: Registry) => void): Promise<void> {
+    this.ensureLoaded();
+    const draft = structuredClone(this.registry);
+    mutator(draft);
+
+    await ensureConfigDir();
+    const registryPath = getRegistryPath();
+    await withFileLock(registryPath, async () => {
+      await writeTextFileAtomic(registryPath, JSON.stringify(draft, null, 2));
+    });
+    this.registry = draft;
   }
 
   /**
@@ -360,7 +362,10 @@ class RegistryManager {
   /**
    * 获取引用指定库的项目列表
    */
-  getProjectsReferencingLibrary(libName: string, commit?: string): Array<{
+  getProjectsReferencingLibrary(
+    libName: string,
+    commit?: string
+  ): Array<{
     projectHash: string;
     project: ProjectInfo;
     dependencies: ProjectInfo['dependencies'];
@@ -454,28 +459,32 @@ class RegistryManager {
   getManualUnavailablePlatforms(libName: string, commit: string): string[] {
     this.ensureLoaded();
     const libPlatforms = this.registry.manualUnavailablePlatforms[libName] ?? [];
-    const exactPlatforms = this.registry.manualUnavailablePlatforms[
-      this.getManualUnavailableRuleKey(libName, commit)
-    ] ?? [];
+    const exactPlatforms =
+      this.registry.manualUnavailablePlatforms[this.getManualUnavailableRuleKey(libName, commit)] ??
+      [];
     return [...new Set([...libPlatforms, ...exactPlatforms])];
   }
 
   addManualUnavailablePlatforms(libName: string, platforms: string[], commit?: string): string[] {
     this.ensureLoaded();
     const key = this.getManualUnavailableRuleKey(libName, commit);
-    const nextPlatforms = [...new Set([
-      ...(this.registry.manualUnavailablePlatforms[key] ?? []),
-      ...platforms,
-    ])].sort();
+    const nextPlatforms = [
+      ...new Set([...(this.registry.manualUnavailablePlatforms[key] ?? []), ...platforms]),
+    ].sort();
     this.registry.manualUnavailablePlatforms[key] = nextPlatforms;
     return nextPlatforms;
   }
 
-  removeManualUnavailablePlatforms(libName: string, platforms: string[], commit?: string): string[] {
+  removeManualUnavailablePlatforms(
+    libName: string,
+    platforms: string[],
+    commit?: string
+  ): string[] {
     this.ensureLoaded();
     const key = this.getManualUnavailableRuleKey(libName, commit);
-    const remaining = (this.registry.manualUnavailablePlatforms[key] ?? [])
-      .filter((platform) => !platforms.includes(platform));
+    const remaining = (this.registry.manualUnavailablePlatforms[key] ?? []).filter(
+      (platform) => !platforms.includes(platform)
+    );
 
     if (remaining.length === 0) {
       delete this.registry.manualUnavailablePlatforms[key];
@@ -609,9 +618,7 @@ class RegistryManager {
    * 注意：过滤掉 _shared 伪平台，因为它的生命周期跟随真正的平台
    * @param unusedDays 无引用天数阈值
    */
-  getPendingUnusedStores(
-    unusedDays: number
-  ): Array<{ entry: StoreEntry; daysLeft: number }> {
+  getPendingUnusedStores(unusedDays: number): Array<{ entry: StoreEntry; daysLeft: number }> {
     this.ensureLoaded();
     const threshold = Date.now() - unusedDays * 24 * 60 * 60 * 1000;
     return this.listStores()
@@ -624,42 +631,11 @@ class RegistryManager {
       )
       .map((entry) => ({
         entry,
-        daysLeft: Math.ceil(
-          (entry.unlinkedAt! + unusedDays * 86400000 - Date.now()) / 86400000
-        ),
+        daysLeft: Math.ceil((entry.unlinkedAt! + unusedDays * 86400000 - Date.now()) / 86400000),
       }));
   }
 
-  /**
-   * 获取用于清理一半容量的 Store 条目（LRU 策略）
-   * 按 unlinkedAt 升序排序，累加到总容量的一半
-   */
-  getStoresForHalfClean(): StoreEntry[] {
-    this.ensureLoaded();
-    const unreferenced = this.getUnreferencedStores();
-    if (unreferenced.length === 0) return [];
-
-    const totalSize = unreferenced.reduce((sum, e) => sum + e.size, 0);
-    const targetSize = totalSize / 2;
-
-    // 按 unlinkedAt 升序排序（最早脱引用的优先清理）
-    // 没有 unlinkedAt 的放最后
-    unreferenced.sort((a, b) => {
-      const aTime = a.unlinkedAt ?? Infinity;
-      const bTime = b.unlinkedAt ?? Infinity;
-      return aTime - bTime;
-    });
-
-    // 累加直到达到目标
-    let accumulated = 0;
-    const result: StoreEntry[] = [];
-    for (const entry of unreferenced) {
-      result.push(entry);
-      accumulated += entry.size;
-      if (accumulated >= targetSize) break;
-    }
-    return result;
-  }
+  /** 清理候选排序和容量选择由 SpaceService 统一处理。 */
 
   /**
    * 添加 Store 引用（清除 unlinkedAt）
@@ -740,9 +716,7 @@ class RegistryManager {
     this.ensureLoaded();
     const project = this.registry.projects[projectHash];
     if (!project) return [];
-    return project.dependencies.map((d) =>
-      this.getStoreKey(d.libName, d.commit, d.platform)
-    );
+    return project.dependencies.map((d) => this.getStoreKey(d.libName, d.commit, d.platform));
   }
 
   // ========== 引用关系管理 (deprecated, 仅保留读取) ==========
@@ -756,51 +730,7 @@ class RegistryManager {
     return this.registry.libraries[libKey]?.referencedBy ?? [];
   }
 
-  // ========== 统计方法 ==========
-
-  /**
-   * 获取空间统计信息
-   * 计算实际占用、理论占用和节省的空间
-   */
-  getSpaceStats(): { actualSize: number; theoreticalSize: number; savedSize: number } {
-    this.ensureLoaded();
-    let actualSize = 0;
-    let theoreticalSize = 0;
-
-    for (const entry of Object.values(this.registry.stores)) {
-      actualSize += entry.size;
-      const refCount = entry.usedBy.length;
-      // 理论空间：每个引用都存一份，无引用的也算一份
-      theoreticalSize += entry.size * Math.max(refCount, 1);
-    }
-
-    return {
-      actualSize,
-      theoreticalSize,
-      savedSize: theoreticalSize - actualSize,
-    };
-  }
-
-  /**
-   * 获取项目占用空间
-   * @param projectHash 项目 hash
-   * @returns 项目所有依赖的总大小
-   */
-  getProjectSize(projectHash: string): number {
-    this.ensureLoaded();
-    const project = this.registry.projects[projectHash];
-    if (!project) return 0;
-
-    let totalSize = 0;
-    for (const dep of project.dependencies) {
-      const storeKey = this.getStoreKey(dep.libName, dep.commit, dep.platform);
-      const entry = this.registry.stores[storeKey];
-      if (entry) {
-        totalSize += entry.size;
-      }
-    }
-    return totalSize;
-  }
+  // 空间、项目归属和共享收益统计统一由 SpaceService 提供。
 
   // ========== 工具方法 ==========
 
@@ -901,7 +831,8 @@ export function getRegistry(): RegistryManager {
  * 清除缓存的实例，下次 getRegistry() 将创建新实例
  */
 export function resetRegistry(): void {
-  (RegistryManager as unknown as { instance: RegistryManager | null }).instance = null as unknown as RegistryManager;
+  (RegistryManager as unknown as { instance: RegistryManager | null }).instance =
+    null as unknown as RegistryManager;
 }
 
 export default RegistryManager;

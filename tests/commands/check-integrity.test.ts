@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
+const spaceMocks = vi.hoisted(() => ({
+  buildCleanupPlan: vi.fn(),
+  execute: vi.fn(),
+  recoverPending: vi.fn().mockResolvedValue(0),
+}));
+
 // Mock 所有 check.ts 的依赖
 vi.mock('fs/promises', () => ({
   default: {
@@ -50,6 +56,20 @@ vi.mock('../../src/core/store.js', () => ({
   fullVerify: vi.fn(),
   captureIntegrity: vi.fn(),
 }));
+vi.mock('../../src/utils/global-lock.js', () => ({
+  withGlobalLock: vi.fn(async (fn: () => Promise<unknown>) => fn()),
+}));
+vi.mock('../../src/core/space/service.js', () => ({
+  SpaceService: class {
+    buildCleanupPlan = spaceMocks.buildCleanupPlan;
+    createCleanupExecutor() {
+      return {
+        execute: spaceMocks.execute,
+        recoverPending: spaceMocks.recoverPending,
+      };
+    }
+  },
+}));
 vi.mock('../../src/utils/logger.js', () => ({
   info: vi.fn(),
   warn: vi.fn(),
@@ -72,6 +92,25 @@ vi.mock('../../src/utils/prompt.js', () => ({
 describe('check --integrity', () => {
   beforeEach(() => {
     vi.resetModules();
+    spaceMocks.buildCleanupPlan.mockImplementation(async (request) => ({
+      id: 'repair-plan',
+      storePath: '/store',
+      reason: 'repair',
+      createdAt: Date.now(),
+      groups: request.selections.map((selection: { id: { libName: string; commit: string }; platforms: string[] | 'all' }) => ({
+        id: selection.id,
+        platform: selection.platforms === 'all' ? undefined : selection.platforms[0],
+      })),
+      expectedRelease: { bytes: 0 },
+      warnings: [],
+    }));
+    spaceMocks.execute.mockImplementation(async (plan) => ({
+      planId: plan.id,
+      status: 'completed',
+      released: { bytes: 0 },
+      succeeded: plan.groups,
+      failed: [],
+    }));
   });
 
   afterEach(() => {
@@ -205,19 +244,12 @@ describe('check --integrity', () => {
     it('should remove corrupted entries from registry and filesystem', async () => {
       const registryMock = {
         load: vi.fn(),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        removeStore: vi.fn(),
         save: vi.fn(),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
       };
       (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
-
-      const fsMock = (await import('fs/promises')).default as {
-        rm: ReturnType<typeof vi.fn>;
-      };
-      fsMock.rm.mockResolvedValue(undefined);
 
       const { fixCorruptedStores } = await import('../../src/commands/check.js');
       await fixCorruptedStores([
@@ -228,8 +260,13 @@ describe('check --integrity', () => {
         },
       ]);
 
-      expect(registryMock.removeStore).toHaveBeenCalledWith('mylib:abc123:macOS');
-      expect(fsMock.rm).toHaveBeenCalled();
+      expect(spaceMocks.buildCleanupPlan).toHaveBeenCalledWith({
+        reason: 'repair',
+        selections: [{ id: { libName: 'mylib', commit: 'abc123' }, platforms: ['macOS'] }],
+        requireUnreferenced: false,
+        allowUnknownContent: false,
+      });
+      expect(spaceMocks.execute).toHaveBeenCalledOnce();
       expect(registryMock.save).toHaveBeenCalled();
     });
 
@@ -242,23 +279,12 @@ describe('check --integrity', () => {
     it('should remove whole commit cache for shared platform conflicts', async () => {
       const registryMock = {
         load: vi.fn(),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getLibraryStoreKeys: vi.fn().mockReturnValue([
-          'libflatbuffers:abc123:wasm',
-          'libflatbuffers:abc123:_shared',
-        ]),
-        removeStore: vi.fn(),
         save: vi.fn(),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
       };
       (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
-
-      const fsMock = (await import('fs/promises')).default as {
-        rm: ReturnType<typeof vi.fn>;
-      };
-      fsMock.rm.mockResolvedValue(undefined);
 
       const { fixCorruptedStores } = await import('../../src/commands/check.js');
       await fixCorruptedStores([
@@ -274,11 +300,51 @@ describe('check --integrity', () => {
         },
       ]);
 
-      expect(registryMock.getLibraryStoreKeys).toHaveBeenCalledWith('libflatbuffers', 'abc123');
-      expect(registryMock.removeStore).toHaveBeenCalledWith('libflatbuffers:abc123:wasm');
-      expect(registryMock.removeStore).toHaveBeenCalledWith('libflatbuffers:abc123:_shared');
-      expect(fsMock.rm).toHaveBeenCalledWith('/store/libflatbuffers/abc123', { recursive: true, force: true });
+      expect(spaceMocks.buildCleanupPlan).toHaveBeenCalledWith({
+        reason: 'repair',
+        selections: [{
+          id: { libName: 'libflatbuffers', commit: 'abc123' },
+          platforms: 'all',
+          includeShared: true,
+        }],
+        requireUnreferenced: false,
+        allowUnknownContent: false,
+      });
+      expect(spaceMocks.execute).toHaveBeenCalledOnce();
       expect(registryMock.save).toHaveBeenCalled();
+    });
+
+    it('should repair ordinary shared integrity failures with an explicit shared selection', async () => {
+      const registryMock = {
+        load: vi.fn(),
+        save: vi.fn(),
+      };
+      const { getRegistry } = await import('../../src/core/registry.js') as {
+        getRegistry: ReturnType<typeof vi.fn>;
+      };
+      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+
+      const { fixCorruptedStores } = await import('../../src/commands/check.js');
+      await fixCorruptedStores([{
+        libName: 'libshared',
+        commit: 'def456',
+        platform: '_shared',
+        reason: 'contentHash mismatch',
+        expected: { fileCount: 2, size: 1024, contentHash: 'old' },
+        actual: { fileCount: 2, size: 1024, contentHash: 'new' },
+      }]);
+
+      expect(spaceMocks.buildCleanupPlan).toHaveBeenCalledWith({
+        reason: 'repair',
+        selections: [{
+          id: { libName: 'libshared', commit: 'def456' },
+          platforms: 'all',
+          includeShared: true,
+        }],
+        requireUnreferenced: false,
+        allowUnknownContent: false,
+      });
+      expect(spaceMocks.execute).toHaveBeenCalledOnce();
     });
   });
 

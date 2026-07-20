@@ -10,7 +10,7 @@
  *
  * v2.0: 调用 showStatus() 入口函数
  */
-import { describe, it, expect, afterEach, vi, beforeEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import path from 'path';
 import fs from 'fs/promises';
 import {
@@ -109,10 +109,14 @@ async function createLinkedProject(
 /**
  * 运行 status 命令并捕获 JSON 输出
  */
-async function runStatusAndGetJson(env: TestEnv, projectPath?: string): Promise<unknown> {
+async function runStatusAndGetJson(
+  env: TestEnv,
+  projectPath?: string,
+  all = false
+): Promise<unknown> {
   const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
-    await runCommand('status', { json: true }, env, projectPath ?? env.projectDir);
+    await runCommand('status', { json: true, all }, env, projectPath ?? env.projectDir);
     // 获取最后一次 JSON 输出
     const calls = spy.mock.calls;
     for (let i = calls.length - 1; i >= 0; i--) {
@@ -319,6 +323,36 @@ describe('TC-019: status 命令测试', () => {
       expect((jsonOutput.dependencies as Record<string, unknown>)).toHaveProperty('unlinked');
       expect(jsonOutput).toHaveProperty('brokenList');
       expect(jsonOutput).toHaveProperty('unlinkedList');
+    });
+
+    it('should expose unified space amounts in --all --json output', async () => {
+      env = await createTestEnv();
+      await createLinkedProject(
+        env,
+        [{ libName: 'libStatusSpace', commit: 'statusspace123456', platforms: ['macOS'] }],
+        ['macOS']
+      );
+
+      const jsonOutput = (await runStatusAndGetJson(env, undefined, true)) as {
+        space: {
+          totals: {
+            physical: { bytes: number; basis: string; quality: string };
+            registered: { bytes: number; basis: string };
+          };
+          projectReports: Record<string, { total: { bytes: number; basis: string } }>;
+          sharing: { saved: { bytes: number; basis: string } };
+        };
+      };
+
+      expect(jsonOutput.space.totals.physical).toMatchObject({
+        basis: 'allocated',
+        quality: 'exact',
+      });
+      expect(jsonOutput.space.totals.registered.basis).toBe('recorded');
+      expect(jsonOutput.space.totals.physical.bytes).toBeGreaterThan(0);
+      expect(Object.values(jsonOutput.space.projectReports)[0].total.bytes).toBeGreaterThan(0);
+      expect(Object.values(jsonOutput.space.projectReports)[0].total.basis).toBe('recorded');
+      expect(jsonOutput.space.sharing.saved.basis).toBe('estimated');
     });
   });
 

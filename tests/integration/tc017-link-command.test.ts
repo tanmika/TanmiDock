@@ -1506,6 +1506,10 @@ describe('TC-017: link 命令测试', () => {
       const registry = await loadRegistry(env);
       const projectHash = hashPath(env.projectDir);
       expect(registry.projects[projectHash]).toBeUndefined();
+
+      // 预演不能创建事务或清理恢复日志目录。
+      await expect(fs.access(path.join(env.homeDir, 'transactions'))).rejects.toThrow();
+      await expect(fs.access(path.join(env.homeDir, 'space-cleanups'))).rejects.toThrow();
     });
   });
 

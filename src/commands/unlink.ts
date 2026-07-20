@@ -6,10 +6,12 @@ import fs from 'fs/promises';
 import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
 import { getRegistry } from '../core/registry.js';
+import { SpaceService } from '../core/space/service.js';
 import { resolveProjectRootPath } from '../core/parser.js';
 import * as linker from '../core/linker.js';
-import { shrinkHome, SHARED_PLATFORM } from '../core/platform.js';
-import { info, warn, success, error, hint, blank, separator } from '../utils/logger.js';
+import { shrinkHome } from '../core/platform.js';
+import { info, warn, success, error, hint, blank, separator, debug } from '../utils/logger.js';
+import { withGlobalLock } from '../utils/global-lock.js';
 
 /**
  * 创建 unlink 命令
@@ -32,7 +34,7 @@ export function createUnlinkCommand(): Command {
     )
     .action(async (projectPath: string, options) => {
       await ensureInitialized();
-      await unlinkProject(projectPath, options);
+      await withGlobalLock(() => unlinkProject(projectPath, options));
     });
 }
 
@@ -70,6 +72,10 @@ export async function unlinkProject(projectPath: string, options: UnlinkOptions)
     process.exit(1);
   }
 
+  debug(
+    `[unlink] 开始取消链接: input=${projectPath}, project=${normalizedPath}, projectHash=${projectHash}, remove=${options.remove}, dependencies=${projectInfo.dependencies.length}`
+  );
+
   info(`取消链接: ${shrinkHome(absolutePath)}`);
   if (normalizedPath !== absolutePath) {
     info(`注册路径: ${shrinkHome(normalizedPath)}`);
@@ -87,7 +93,11 @@ export async function unlinkProject(projectPath: string, options: UnlinkOptions)
   }
   const depsToProcess: DepInfo[] = [];
 
+  const seenDependencies = new Set<string>();
   for (const dep of projectInfo.dependencies) {
+    const dependencyKey = JSON.stringify([dep.libName, dep.commit, dep.linkedPath]);
+    if (seenDependencies.has(dependencyKey)) continue;
+    seenDependencies.add(dependencyKey);
     depsToProcess.push({
       libName: dep.libName,
       commit: dep.commit,
@@ -149,47 +159,44 @@ export async function unlinkProject(projectPath: string, options: UnlinkOptions)
   if (options.remove) {
     const storeModule = await import('../core/store.js');
     const storePath = await storeModule.getStorePath();
-
-    for (const dep of depsToProcess) {
-      // 检查该库是否还有其他项目引用
-      const hasReferences = dep.storeKeys.some((key) => {
-        const storeEntry = registry.getStore(key);
-        return storeEntry && storeEntry.usedBy.length > 0;
-      });
-
-      if (!hasReferences) {
-        try {
-          // 删除所有平台的 Store 文件和记录
-          const platforms = registry.getLibraryPlatforms(dep.libName, dep.commit);
-          for (const platform of platforms) {
-            await storeModule.remove(dep.libName, dep.commit, platform);
-            const storeKey = registry.getStoreKey(dep.libName, dep.commit, platform);
-            registry.removeStore(storeKey);
-          }
-
-          // 删除 _shared 的 StoreEntry（如果存在）
-          const sharedKey = registry.getStoreKey(dep.libName, dep.commit, SHARED_PLATFORM);
-          if (registry.getStore(sharedKey)) {
-            registry.removeStore(sharedKey);
-          }
-
-          // 清理整个 commit 目录（包括 _shared）
-          const commitPath = path.join(storePath, dep.libName, dep.commit);
-          await fs.rm(commitPath, { recursive: true, force: true }).catch(() => {});
-
-          // 检查 library 目录是否为空，如果是则删除
-          const libPath = path.join(storePath, dep.libName);
-          const entries = await fs.readdir(libPath).catch(() => []);
-          if (entries.length === 0) {
-            await fs.rm(libPath, { recursive: true, force: true }).catch(() => {});
-          }
-
-          registry.removeLibrary(dep.libKey);
-          removed++;
-          hint(`${dep.libName} (${dep.commit.slice(0, 7)}) - 已从 Store 删除`);
-        } catch (err) {
-          warn(`删除 ${dep.libName} 失败: ${(err as Error).message}`);
-        }
+    const spaceService = new SpaceService(registry, storePath);
+    const executor = spaceService.createCleanupExecutor();
+    const recovered = await executor.recoverPending();
+    debug(`[unlink] 清理日志恢复完成: recovered=${recovered}`);
+    const snapshot = await spaceService.buildSnapshot('summary');
+    const targetKeys = new Set(
+      depsToProcess.map((dep) => JSON.stringify([dep.libName, dep.commit]))
+    );
+    const candidates = spaceService.getCleanupCandidates(snapshot);
+    const selections = candidates
+      .filter((candidate) => targetKeys.has(JSON.stringify([candidate.id.libName, candidate.id.commit])))
+      .filter((candidate) => candidate.platforms.every((platform) => platform.referencedBy.length === 0))
+      .map((candidate) => ({ id: candidate.id, platforms: 'all' as const }));
+    const plan = await spaceService.buildCleanupPlan({
+      reason: 'unlink',
+      selections,
+      requireUnreferenced: true,
+      allowUnknownContent: false,
+    });
+    for (const warningMessage of plan.warnings) warn(`[space] ${warningMessage}`);
+    debug(
+      `[unlink] 调用统一清理执行器: plan=${plan.id}, selections=${selections.length}, groups=${plan.groups.length}, expected=${plan.expectedRelease.bytes}`
+    );
+    if (plan.groups.length > 0) {
+      const result = await executor.execute(plan);
+      const removedCommits = new Set(
+        result.succeeded.map((item) => JSON.stringify([item.id.libName, item.id.commit]))
+      );
+      removed = removedCommits.size;
+      for (const encoded of removedCommits) {
+        const [libName, commit] = JSON.parse(encoded) as [string, string];
+        hint(`${libName} (${commit.slice(0, 7)}) - 已从 Store 删除`);
+      }
+      debug(
+        `[unlink] 清理执行返回: plan=${plan.id}, status=${result.status}, removedCommits=${removed}, failed=${result.failed.length}, released=${result.released.bytes}`
+      );
+      for (const failure of result.failed) {
+        warn(`删除 ${failure.id.libName} 失败: ${failure.message}`);
       }
     }
   }
@@ -204,6 +211,9 @@ export async function unlinkProject(projectPath: string, options: UnlinkOptions)
   if (options.remove && removed > 0) {
     info(`从 Store 删除 ${removed} 个库`);
   }
+  debug(
+    `[unlink] 完成: project=${normalizedPath}, restored=${restored}, removedCommits=${removed}, remove=${options.remove}`
+  );
 }
 
 export default createUnlinkCommand;

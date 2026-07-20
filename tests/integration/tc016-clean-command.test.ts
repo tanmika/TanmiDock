@@ -12,9 +12,10 @@
  *
  * v2.0 重写：调用 cleanLibraries() 入口函数，不手动模拟
  */
-import { describe, it, expect, afterEach, beforeEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import path from 'path';
 import fs from 'fs/promises';
+import { CleanupExecutor } from '../../src/core/space/cleanup-executor.js';
 import {
   createTestEnv,
   createMockStoreDataV2,
@@ -27,12 +28,11 @@ import {
   hashPath,
   type TestEnv,
 } from './setup.js';
-import type { Registry } from '../../src/types/index.js';
-
 describe('TC-016: clean 命令测试', () => {
   let env: TestEnv | null = null;
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     if (env) {
       await env.cleanup();
       env = null;
@@ -320,6 +320,7 @@ describe('TC-016: clean 命令测试', () => {
   describe('S-5.2.3: --dry-run 模式', () => {
     it('should not delete anything in dry-run mode', async () => {
       env = await createTestEnv();
+      const recoverSpy = vi.spyOn(CleanupExecutor.prototype, 'recoverPending');
 
       const libName = 'libDryRun';
       const commit = 'dryrun123456';
@@ -334,6 +335,8 @@ describe('TC-016: clean 命令测试', () => {
 
       // 调用 clean 命令（dry-run 模式）
       await runCommand('clean', { dryRun: true, force: true }, env);
+
+      expect(recoverSpy).not.toHaveBeenCalled();
 
       // 验证库未被删除
       await verifyCleanResult(env, {
@@ -474,7 +477,7 @@ describe('TC-016: clean 命令测试', () => {
     });
   });
 
-  describe('S-5.1.5: getStoresForHalfClean LRU 排序', () => {
+  describe('S-5.1.5: 统一清理选择的 LRU 排序', () => {
     it('should return older unreferenced stores first based on unlinkedAt', async () => {
       env = await createTestEnv();
 
@@ -542,14 +545,20 @@ describe('TC-016: clean 命令测试', () => {
       };
       await saveRegistry(env, registry);
 
-      // 直接测试 Registry.getStoresForHalfClean
+      // 通过统一空间清单测试“清理一半”选择。
       // 需要重置单例以使用新的测试环境路径
       const { getRegistry, resetRegistry } = await import('../../src/core/registry.js');
+      const { SpaceService, buildHalfCleanupSelectionSummary } = await import('../../src/core/space/service.js');
       resetRegistry();
       const reg = getRegistry();
       await reg.load();
 
-      const halfCleanStores = reg.getStoresForHalfClean();
+      const spaceService = new SpaceService(reg, env.storeDir);
+      const snapshot = await spaceService.buildSnapshot('summary');
+      const selection = buildHalfCleanupSelectionSummary(
+        spaceService.getCleanupCandidates(snapshot)
+      );
+      const halfCleanStores = selection.selections.map((item) => item.id);
 
       // 总大小 3000，目标 1500，应该选择最老的 2 个（1000 + 1000 = 2000 >= 1500）
       expect(halfCleanStores.length).toBe(2);
@@ -611,11 +620,17 @@ describe('TC-016: clean 命令测试', () => {
       // 测试排序
       // 需要重置单例以使用新的测试环境路径
       const { getRegistry, resetRegistry } = await import('../../src/core/registry.js');
+      const { SpaceService, buildHalfCleanupSelectionSummary } = await import('../../src/core/space/service.js');
       resetRegistry();
       const reg = getRegistry();
       await reg.load();
 
-      const halfCleanStores = reg.getStoresForHalfClean();
+      const spaceService = new SpaceService(reg, env.storeDir);
+      const snapshot = await spaceService.buildSnapshot('summary');
+      const selection = buildHalfCleanupSelectionSummary(
+        spaceService.getCleanupCandidates(snapshot)
+      );
+      const halfCleanStores = selection.selections.map((item) => item.id);
 
       // 总大小 2000，目标 1000，应该选择有 unlinkedAt 的那个（因为它排在前面）
       expect(halfCleanStores.length).toBe(1);

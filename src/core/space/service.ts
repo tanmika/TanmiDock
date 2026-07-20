@@ -1,0 +1,87 @@
+import { getRegistry } from '../registry.js';
+import * as store from '../store.js';
+import {
+  buildCleanupCandidates,
+  buildProjectSpaceReport,
+  buildSharingSpaceReport,
+  buildStoreSpaceSnapshot,
+} from './inventory.js';
+import { buildCleanupPlan } from './cleanup-planner.js';
+import { CleanupExecutor } from './cleanup-executor.js';
+import { CalibrationExecutor } from './calibration-executor.js';
+import { buildCalibrationPlan } from './calibration-planner.js';
+import type {
+  BuildCleanupPlanRequest,
+  CleanupCandidate,
+  CleanupPlan,
+  ProjectSpaceReport,
+  SharingSpaceReport,
+  SpaceCalibrationPlan,
+  StoreCommitId,
+  StoreSpaceSnapshot,
+} from './types.js';
+import type RegistryManager from '../registry.js';
+
+export class SpaceService {
+  constructor(
+    private readonly registry: RegistryManager,
+    private readonly storePath: string
+  ) {}
+
+  buildSnapshot(
+    mode: 'summary' | 'targeted' | 'audit',
+    targets?: StoreCommitId[]
+  ): Promise<StoreSpaceSnapshot> {
+    return buildStoreSpaceSnapshot(this.registry, this.storePath, { mode, targets });
+  }
+
+  getCleanupCandidates(snapshot: StoreSpaceSnapshot): CleanupCandidate[] {
+    return buildCleanupCandidates(snapshot);
+  }
+
+  async buildCleanupPlan(request: BuildCleanupPlanRequest): Promise<CleanupPlan> {
+    const snapshot = await this.buildSnapshot(
+      'targeted',
+      request.selections.map((selection) => selection.id)
+    );
+    return buildCleanupPlan(request, snapshot);
+  }
+
+  getProjectReport(snapshot: StoreSpaceSnapshot, projectHash: string): ProjectSpaceReport {
+    return buildProjectSpaceReport(this.registry, snapshot, projectHash);
+  }
+
+  getSharingReport(snapshot: StoreSpaceSnapshot): SharingSpaceReport {
+    return buildSharingSpaceReport(snapshot);
+  }
+
+  createCleanupExecutor(): CleanupExecutor {
+    return new CleanupExecutor(this.registry, this.storePath);
+  }
+
+  buildCalibrationPlan(snapshot: StoreSpaceSnapshot): SpaceCalibrationPlan {
+    return buildCalibrationPlan(snapshot);
+  }
+
+  createCalibrationExecutor(): CalibrationExecutor {
+    return new CalibrationExecutor(this.registry, this.storePath, this.createCleanupExecutor());
+  }
+}
+
+export async function createSpaceService(): Promise<SpaceService> {
+  const registry = getRegistry();
+  await registry.load();
+  const storePath = await store.getStorePath();
+  return new SpaceService(registry, storePath);
+}
+
+export * from './types.js';
+export { measureDirectory, isPathInsideStore, pathExists } from './meter.js';
+export { estimateDownloadSpace, estimateMigrationSpace } from './estimator.js';
+export { CleanupExecutor } from './cleanup-executor.js';
+export { CalibrationExecutor } from './calibration-executor.js';
+export { buildCalibrationPlan, calibrationPlanSignature } from './calibration-planner.js';
+export {
+  buildUnreferencedSelectionSummary,
+  buildHalfCleanupSelectionSummary,
+} from './cleanup-selection.js';

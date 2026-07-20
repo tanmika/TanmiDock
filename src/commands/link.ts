@@ -44,6 +44,12 @@ import { success, warn, error, info, hint, blank, separator, debug } from '../ut
 import { verifyLocalCommit, findSubmoduleConfigs } from '../utils/git.js';
 import type { SubmoduleConfig } from '../utils/git.js';
 import { DependencyStatus } from '../types/index.js';
+import {
+  SpaceService,
+  buildHalfCleanupSelectionSummary,
+  buildUnreferencedSelectionSummary,
+  estimateDownloadSpace,
+} from '../core/space/service.js';
 import type { ParsedDependency, ClassifiedDependency, ActionConfig, NestedContext, StoreEntry, ActionExecutionPlan } from '../types/index.js';
 import { withGlobalLock } from '../utils/global-lock.js';
 import { selectPlatforms, parsePlatformArgs, selectOption, selectOptionalConfigs, PROMPT_CANCELLED } from '../utils/prompt.js';
@@ -187,16 +193,47 @@ async function verifyGeneralStoreState(
   };
 }
 
+async function executeLinkStoreRepair(
+  dependency: Pick<ParsedDependency, 'libName' | 'commit'>,
+  platforms: string[] | 'all',
+  options: { includeShared?: boolean; category: string }
+): Promise<void> {
+  const registry = getRegistry();
+  const storePath = await store.getStorePath();
+  const spaceService = new SpaceService(registry, storePath);
+  const plan = await spaceService.buildCleanupPlan({
+    reason: 'repair',
+    selections: [{
+      id: { libName: dependency.libName, commit: dependency.commit },
+      platforms,
+      includeShared: options.includeShared,
+    }],
+    requireUnreferenced: false,
+    allowUnknownContent: false,
+  });
+  for (const warningMessage of plan.warnings) warn(`[space] ${warningMessage}`);
+  debug(
+    `[link] 调用统一清理执行器: category=${options.category}, plan=${plan.id}, lib=${dependency.libName}, commit=${dependency.commit}, platforms=${platforms === 'all' ? 'all' : platforms.join(',')}, includeShared=${Boolean(options.includeShared)}, groups=${plan.groups.length}, expected=${plan.expectedRelease.bytes}`
+  );
+  if (plan.groups.length === 0) return;
+  const result = await spaceService.createCleanupExecutor().execute(plan);
+  debug(
+    `[link] 清理执行返回: category=${options.category}, plan=${plan.id}, status=${result.status}, succeeded=${result.succeeded.length}, failed=${result.failed.length}, released=${result.released.bytes}`
+  );
+  if (result.status !== 'completed') {
+    throw new Error(
+      `${dependency.libName}@${dependency.commit.slice(0, 8)} 缓存修复未完整完成: ${result.failed.map((item) => item.message).join('; ')}`
+    );
+  }
+}
+
 async function prepareGeneralStoreRepair(
   dependency: Pick<ParsedDependency, 'libName' | 'commit'>,
   repairRequiredPlatforms: string[]
 ): Promise<boolean> {
   const generalState = await verifyGeneralStoreState(dependency);
   if (!generalState.valid && (generalState.corrupted || generalState.repairRequired)) {
-    const registry = getRegistry();
-    const storeKey = registry.getStoreKey(dependency.libName, dependency.commit, GENERAL_PLATFORM);
-    registry.removeStore(storeKey);
-    await store.remove(dependency.libName, dependency.commit, GENERAL_PLATFORM);
+    await executeLinkStoreRepair(dependency, 'all', { category: 'general-corruption' });
     if (!repairRequiredPlatforms.includes(GENERAL_PLATFORM)) {
       repairRequiredPlatforms.push(GENERAL_PLATFORM);
     }
@@ -229,21 +266,17 @@ async function prepareSharedStoreRepair(
     return [];
   }
 
-  const registry = getRegistry();
-  const storeKey = registry.getStoreKey(dependency.libName, dependency.commit, SHARED_PLATFORM);
-  registry.removeStore(storeKey);
-  await fs.rm(sharedPath, { recursive: true, force: true }).catch(() => {});
-
   const removedPlatforms: string[] = [];
   for (const platform of requestedPlatforms) {
     if (!repairRequiredPlatforms.includes(platform)) {
       repairRequiredPlatforms.push(platform);
     }
-    const platformStoreKey = registry.getStoreKey(dependency.libName, dependency.commit, platform);
-    registry.removeStore(platformStoreKey);
-    await store.remove(dependency.libName, dependency.commit, platform);
     removedPlatforms.push(platform);
   }
+  await executeLinkStoreRepair(dependency, 'all', {
+    includeShared: true,
+    category: 'shared-corruption',
+  });
 
   debug(
     `${dependency.libName} _shared 本地缓存不完整，准备随平台 [${requestedPlatforms.join(', ') || '无'}] 重新下载`
@@ -321,9 +354,11 @@ interface RequestedPlatformStoreState {
 async function resolveRequestedStoreState(
   dependency: Pick<ParsedDependency, 'libName' | 'commit' | 'sparse'>,
   requestedPlatforms: string[],
-  vars?: Record<string, string>
+  vars?: Record<string, string>,
+  repairMissingRecords = true
 ): Promise<RequestedPlatformStoreState> {
   const resolvedExisting: string[] = [];
+  const stalePlatforms: string[] = [];
   const candidatePlatforms = [...new Set(
     requestedPlatforms.flatMap((platform) =>
       getRequestedPlatformTargets(platform, dependency.sparse, vars)
@@ -337,12 +372,12 @@ async function resolveRequestedStoreState(
       const registry = getRegistry();
       const storeKey = registry.getStoreKey(dependency.libName, dependency.commit, platform);
       if (registry.getStore(storeKey)) {
-        registry.removeStore(storeKey);
-        const storePath = await store.getStorePath();
-        const platformPath = store.getLibraryPath(storePath, dependency.libName, dependency.commit, platform);
-        await fs.rm(platformPath, { recursive: true, force: true }).catch(() => {});
+        stalePlatforms.push(platform);
       }
     }
+  }
+  if (repairMissingRecords && stalePlatforms.length > 0) {
+    await executeLinkStoreRepair(dependency, stalePlatforms, { category: 'missing-platform-path' });
   }
 
   const result = resolveRequestedPlatformsByActual(
@@ -442,7 +477,8 @@ function upsertLibraryAvailability(
 export async function resolveLibraryGeneralState(
   dependency: Pick<ParsedDependency, 'libName' | 'commit' | 'sparse'>,
   requestedPlatforms: string[] = [],
-  vars?: Record<string, string>
+  vars?: Record<string, string>,
+  updateRegistry = true
 ): Promise<boolean> {
   const registry = getRegistry();
   const libKey = registry.getLibraryKey(dependency.libName, dependency.commit);
@@ -459,10 +495,11 @@ export async function resolveLibraryGeneralState(
     const requestedState = await resolveRequestedStoreState(
       dependency,
       requestedPlatforms,
-      vars
+      vars,
+      updateRegistry
     );
     if (requestedState.actualExisting.length > 0) {
-      if (library?.isGeneral === true) {
+      if (updateRegistry && library?.isGeneral === true) {
         registry.updateLibrary(libKey, {
           platforms: requestedState.actualExisting,
           isGeneral: false,
@@ -480,7 +517,7 @@ export async function resolveLibraryGeneralState(
   }
 
   if (requestedPlatforms.length > 0 && hasPlatformSparse) {
-    if (library?.isGeneral === true) {
+    if (updateRegistry && library?.isGeneral === true) {
       registry.updateLibrary(libKey, {
         isGeneral: false,
         lastAccess: new Date().toISOString(),
@@ -497,19 +534,20 @@ export async function resolveLibraryGeneralState(
     if (library.isGeneral) {
       const generalState = await verifyGeneralStoreState(dependency);
       if (!generalState.valid) {
-        if (generalState.corrupted || generalState.repairRequired) {
-          const storeKey = registry.getStoreKey(dependency.libName, dependency.commit, GENERAL_PLATFORM);
-          registry.removeStore(storeKey);
+        if (updateRegistry && (generalState.corrupted || generalState.repairRequired)) {
+          await executeLinkStoreRepair(dependency, 'all', { category: 'general-state-repair' });
         }
-        registry.updateLibrary(libKey, {
-          isGeneral: false,
-          lastAccess: new Date().toISOString(),
-        });
+        if (updateRegistry) {
+          registry.updateLibrary(libKey, {
+            isGeneral: false,
+            lastAccess: new Date().toISOString(),
+          });
+        }
         return false;
       }
 
       const actualGeneral = await store.isGeneralLib(dependency.libName, dependency.commit);
-      if (!actualGeneral) {
+      if (updateRegistry && !actualGeneral) {
         registry.updateLibrary(libKey, {
           isGeneral: false,
           lastAccess: new Date().toISOString(),
@@ -519,7 +557,7 @@ export async function resolveLibraryGeneralState(
     }
 
     const actualGeneral = await store.isGeneralLib(dependency.libName, dependency.commit);
-    if (actualGeneral) {
+    if (updateRegistry && actualGeneral) {
       registry.updateLibrary(libKey, {
         platforms: [GENERAL_PLATFORM],
         isGeneral: true,
@@ -805,7 +843,14 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
 
   // 2. 分类依赖
   const scopePath = path.dirname(path.dirname(configPath));
-  const classified = await classifyDependencies(dependencies, scopePath, configPath, platforms, configVars);
+  const classified = await classifyDependencies(
+    dependencies,
+    scopePath,
+    configPath,
+    platforms,
+    configVars,
+    !dryRun
+  );
 
   const stats = {
     linked: 0, relink: 0, replace: 0, absorb: 0, missing: 0, linkNew: 0,
@@ -825,16 +870,42 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
 
   // 4. 磁盘空间预检
   if (stats.missing > 0 && download) {
-    const estimatedSize = stats.missing * 500 * 1024 * 1024;
-    const spaceCheck = await checkDiskSpace(storePath, estimatedSize);
-    if (!spaceCheck.sufficient) {
-      error(
-        `磁盘空间不足: 预计需要 ${formatSize(spaceCheck.required)}，可用 ${formatSize(spaceCheck.available)}（含 1GB 安全余量）`
+    const downloadRequests = classified
+      .filter((item) => item.status === DependencyStatus.MISSING)
+      .map((item) => ({
+        libName: item.dependency.libName,
+        commit: item.dependency.commit,
+        platforms: platforms.filter((platform) =>
+          !getBlockedRequestedPlatforms(
+            registry,
+            item.dependency,
+            platforms,
+            configVars
+          ).includes(platform)
+        ),
+      }))
+      .filter((request) => request.platforms.length > 0);
+    const estimate = estimateDownloadSpace(registry, downloadRequests);
+    for (const evidence of estimate.evidence) debug(`[space] 下载容量依据: ${evidence}`);
+    if (estimate.status === 'unknown' || !estimate.amount) {
+      warn(`下载容量未知: ${estimate.warnings.join('; ')}`);
+      debug(
+        `[space] 下载容量预检跳过: requests=${downloadRequests.length}, status=${estimate.status}, warnings=${estimate.warnings.length}`
       );
-      process.exit(EXIT_CODES.IOERR);
-    }
-    if (spaceCheck.available === 0) {
-      warn('无法获取磁盘空间信息，继续执行');
+    } else if (downloadRequests.length > 0) {
+      const spaceCheck = await checkDiskSpace(storePath, estimate.amount.bytes);
+      debug(
+        `[space] 下载容量预检: requests=${downloadRequests.length}, estimated=${estimate.amount.bytes}, available=${spaceCheck.available}, required=${spaceCheck.required}, sufficient=${spaceCheck.sufficient}`
+      );
+      if (!spaceCheck.sufficient) {
+        error(
+          `磁盘空间不足: 预计需要 ${formatSize(spaceCheck.required)}，可用 ${formatSize(spaceCheck.available)}（含 1GB 安全余量）`
+        );
+        process.exit(EXIT_CODES.IOERR);
+      }
+      if (spaceCheck.available === 0) {
+        warn('无法获取磁盘空间信息，继续执行');
+      }
     }
   }
 
@@ -1760,6 +1831,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               const repairTargets = repairRequiredPlatforms.filter(
                 (platform) => platforms.includes(platform) || platform === GENERAL_PLATFORM
               );
+              const repairFailure = repairTargets.length > 0;
               if (repairTargets.length > 0) {
                 pLog.error(`${dependency.libName} ${repairTargets.join(', ')} 本地缓存不完整，自动重新下载失败`);
                 pLog.hint(`可运行 td reset ${dependency.libName} 后重试`);
@@ -1767,7 +1839,12 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               } else {
                 pLog.error(`${dependency.libName} 下载失败: ${(err as Error).message}`);
               }
-              return { success: false, name: dependency.libName, error: (err as Error).message };
+              return {
+                success: false,
+                name: dependency.libName,
+                error: (err as Error).message,
+                repairFailure,
+              };
             }
           })
         );
@@ -1781,6 +1858,15 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
         blank();
         info(`下载完成: ${succeeded.length}/${toDownload.length} 个库`);
         if (failed.length > 0) warn(`${failed.length} 个库下载失败`);
+
+        const failedRepairs = failed.filter(
+          (result) => 'repairFailure' in result && result.repairFailure
+        );
+        if (failedRepairs.length > 0) {
+          const names = failedRepairs.map((result) => result.name).join(', ');
+          debug(`[link] 缓存修复下载失败，终止链接: libraries=${names}`);
+          throw new Error(`缓存修复下载失败: ${names}`);
+        }
 
         const allSkipped: { name: string; platforms: string[] }[] = [];
         for (const r of results) {
@@ -1873,14 +1959,17 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
   } = await resolveProjectRootPath(projectPath);
 
   // === 阶段 1: 初始化 ===
-  const cfg = await config.load();
+  const cfg = await config.load({ migrate: !options.dryRun });
+  if (options.dryRun && cfg && config.checkConfigVersion(cfg) === 'migrate') {
+    throw new Error('配置需要迁移；dry-run 不会修改配置，请先运行一次普通命令完成迁移');
+  }
   if (cfg?.logLevel) setLogLevel(cfg.logLevel);
   if (cfg?.proxy) setProxyConfig(cfg.proxy);
   const concurrency = cfg?.concurrency ?? 5;
   const gitLightweightDownload = cfg?.gitLightweightDownload ?? true;
 
   const registry = getRegistry();
-  await registry.load();
+  await registry.load({ migrate: !options.dryRun });
   const existingProject = registry.getProjectByPath(normalizedPath);
   const rememberedPlatforms = existingProject?.platforms;
 
@@ -2022,24 +2111,37 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
 
   const finalPath = normalizedRoot;
 
-  // 检查是否有未完成的事务需要恢复
-  const pendingTx = await Transaction.findPending();
-  if (pendingTx) {
-    warn(`发现未完成的事务 (${pendingTx.id.slice(0, 8)})`);
-    info('正在尝试回滚...');
-    try {
-      await pendingTx.rollback();
-      success('事务回滚完成');
-    } catch (err) {
-      error(`回滚失败: ${(err as Error).message}`);
-      hint('请手动检查 Store 和项目目录状态');
+  // 预演模式只读取现状，不恢复历史事务，也不创建新的持久事务日志。
+  if (!options.dryRun) {
+    const pendingTx = await Transaction.findPending();
+    if (pendingTx) {
+      warn(`发现未完成的事务 (${pendingTx.id.slice(0, 8)})`);
+      info('正在尝试回滚...');
+      try {
+        await pendingTx.rollback();
+        success('事务回滚完成');
+      } catch (err) {
+        error(`回滚失败: ${(err as Error).message}`);
+        hint('请手动检查 Store 和项目目录状态');
+      }
     }
+  } else {
+    const pendingTransactions = await Transaction.getPendingTransactions();
+    debug(
+      `[link] dry-run 跳过事务恢复与事务日志创建: pending=${pendingTransactions.length}`
+    );
   }
 
   const storePath = await store.getStorePath();
+  if (!options.dryRun) {
+    const recovered = await new SpaceService(registry, storePath)
+      .createCleanupExecutor()
+      .recoverPending();
+    debug(`[link] 清理日志恢复完成: recovered=${recovered}, store=${storePath}`);
+  }
   const projectHash = registry.hashPath(finalPath);
   const tx = new Transaction(`link:${finalPath}`);
-  await tx.begin();
+  if (!options.dryRun) await tx.begin();
 
   // === 阶段 4: 依次执行 linkScope ===
   try {
@@ -2205,55 +2307,49 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       info(`本次节省: ${formatSize(allSavedBytes)}`);
     }
 
-    const totalSize = await store.getTotalSize();
-    info(`Store 总计: ${formatSize(totalSize)}`);
-    const unreferencedStores = registry.getUnreferencedStores();
-    if (unreferencedStores.length > 0) {
-      const unreferencedSize = unreferencedStores.reduce((sum, entry) => sum + entry.size, 0);
-      hint(`无引用: ${unreferencedStores.length} 个 (${formatSize(unreferencedSize)}) - 可用 td clean 清理`);
+    const spaceService = new SpaceService(registry, storePath);
+    const spaceSnapshot = await spaceService.buildSnapshot('summary');
+    info(`Store 总计: ${formatSize(spaceSnapshot.totals.physical.bytes)}`);
+    const cleanupCandidates = spaceService.getCleanupCandidates(spaceSnapshot);
+    const allCleanup = buildUnreferencedSelectionSummary(cleanupCandidates);
+    if (allCleanup.platformCount > 0) {
+      hint(`无引用: ${allCleanup.platformCount} 个 (约 ${formatSize(allCleanup.registeredBytes)}) - 可用 td clean 清理`);
 
       // capacity 策略：检查是否超过阈值
       const cleanStrategy = await config.get('cleanStrategy');
       if (cleanStrategy === 'capacity') {
         const threshold = (await config.get('unreferencedThreshold')) ?? 10 * 1024 * 1024 * 1024;
-        if (unreferencedSize > threshold) {
+        if (allCleanup.registeredBytes > threshold) {
           blank();
-          warn(`无引用库容量 (${formatSize(unreferencedSize)}) 已超过阈值 (${formatSize(threshold)})`);
+          warn(`无引用库容量 (约 ${formatSize(allCleanup.registeredBytes)}) 已超过阈值 (${formatSize(threshold)})`);
 
           if (!options.yes && process.stdout.isTTY) {
-            // 交互模式：提供选项
-            const halfCleanStores = registry.getStoresForHalfClean();
-            const halfCleanSize = halfCleanStores.reduce((sum, e) => sum + e.size, 0);
+            const halfCleanup = buildHalfCleanupSelectionSummary(cleanupCandidates);
 
             const action = await selectOption<'skip' | 'half' | 'all'>('选择清理方式:', [
               { name: '跳过本次', value: 'skip' },
               {
-                name: `清理最久未引用的 (释放约 ${formatSize(halfCleanSize)})`,
+                name: `清理最久未引用的 (释放约 ${formatSize(halfCleanup.registeredBytes)})`,
                 value: 'half',
               },
-              { name: `全部清理 (释放 ${formatSize(unreferencedSize)})`, value: 'all' },
+              { name: `全部清理 (释放约 ${formatSize(allCleanup.registeredBytes)})`, value: 'all' },
             ]);
 
             // ESC 取消视为跳过
             if (action !== PROMPT_CANCELLED && action !== 'skip') {
-              const toClean = action === 'half' ? halfCleanStores : unreferencedStores;
+              const cleanup = action === 'half' ? halfCleanup : allCleanup;
+              const plan = await spaceService.buildCleanupPlan({
+                reason: 'capacity',
+                selections: cleanup.selections,
+                requireUnreferenced: true,
+              });
+              for (const planWarning of plan.warnings) warn(`[space] ${planWarning}`);
               blank();
-              info('正在清理...');
-              let cleaned = 0;
-              let freedSize = 0;
-              for (const entry of toClean) {
-                try {
-                  await store.remove(entry.libName, entry.commit, entry.platform);
-                  const storeKey = registry.getStoreKey(entry.libName, entry.commit, entry.platform);
-                  registry.removeStore(storeKey);
-                  freedSize += entry.size;
-                  cleaned++;
-                } catch (cleanErr) {
-                  warn(`清理 ${entry.libName}/${entry.platform} 失败: ${(cleanErr as Error).message}`);
-                }
-              }
-              await registry.save();
-              success(`清理完成: 删除 ${cleaned} 个库，释放 ${formatSize(freedSize)}`);
+              info(`正在执行清理计划 ${plan.id}...`);
+              const cleanupResult = await spaceService.createCleanupExecutor().execute(plan);
+              success(
+                `清理完成: 删除 ${cleanupResult.succeeded.length} 项，释放 ${formatSize(cleanupResult.released.bytes)}`
+              );
             }
           } else {
             // 非交互模式：仅警告
@@ -2270,13 +2366,15 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
     // 链接过程出错，回滚事务
     error(`链接失败: ${(err as Error).message}`);
     hintStoreRepairCommand(err as Error);
-    warn('正在回滚事务...');
-    try {
-      await tx.rollback();
-      success('事务已回滚');
-    } catch (rollbackErr) {
-      error(`回滚失败: ${(rollbackErr as Error).message}`);
-      hint('请手动检查 Store 和项目目录状态');
+    if (!options.dryRun) {
+      warn('正在回滚事务...');
+      try {
+        await tx.rollback();
+        success('事务已回滚');
+      } catch (rollbackErr) {
+        error(`回滚失败: ${(rollbackErr as Error).message}`);
+        hint('请手动检查 Store 和项目目录状态');
+      }
     }
     process.exit(1);
   }
@@ -2655,7 +2753,8 @@ async function classifyDependencies(
   projectPath: string,
   configPath: string,
   platforms: string[],
-  vars?: Record<string, string>
+  vars?: Record<string, string>,
+  repairStore = true
 ): Promise<ClassifiedDependency[]> {
   const result: ClassifiedDependency[] = [];
   const thirdPartyDir = path.dirname(configPath);
@@ -2677,7 +2776,7 @@ async function classifyDependencies(
     const {
       actualExisting: rawExisting,
       satisfiedRequested,
-    } = await resolveRequestedStoreState(dep, requestedPlatforms, vars);
+    } = await resolveRequestedStoreState(dep, requestedPlatforms, vars, repairStore);
     const registry = getRegistry();
     const libKey = registry.getLibraryKey(dep.libName, dep.commit);
     const library = registry.getLibrary(libKey);
@@ -2686,13 +2785,12 @@ async function classifyDependencies(
     const { valid: verifiedExisting, corrupted, repairRequired } = await verifyExistingPlatforms(dep.libName, dep.commit, rawExisting);
 
     // 清除损坏的平台数据
-    if (corrupted.length > 0 || repairRequired.length > 0) {
-      for (const platform of [...new Set([...corrupted, ...repairRequired])]) {
-        const storeKey = registry.getStoreKey(dep.libName, dep.commit, platform);
-        registry.removeStore(storeKey);
-        const platformPath = store.getLibraryPath(storePath, dep.libName, dep.commit, platform);
-        await fs.rm(platformPath, { recursive: true, force: true }).catch(() => {});
-      }
+    if (repairStore && (corrupted.length > 0 || repairRequired.length > 0)) {
+      await executeLinkStoreRepair(
+        dep,
+        [...new Set([...corrupted, ...repairRequired])],
+        { category: 'classified-platform-corruption' }
+      );
     }
 
     let existing = verifiedExisting;
@@ -2701,19 +2799,19 @@ async function classifyDependencies(
       library?.isGeneral === true &&
       !(await hasRequestedPlatformContent(dep, requestedPlatforms, vars))
     ) {
-      await prepareGeneralStoreRepair(dep, repairRequiredPlatforms);
+      if (repairStore) await prepareGeneralStoreRepair(dep, repairRequiredPlatforms);
     }
-    if (existing.length > 0) {
+    if (repairStore && existing.length > 0) {
       const sharedRepairPlatforms = await prepareSharedStoreRepair(dep, existing, repairRequiredPlatforms);
       if (sharedRepairPlatforms.length > 0) {
         existing = existing.filter((platform) => !sharedRepairPlatforms.includes(platform));
       }
     }
     // 也检查是否为 General 库（有 _shared 且有内容）
-    const isGeneral = await resolveLibraryGeneralState(dep, requestedPlatforms, vars);
+    const isGeneral = await resolveLibraryGeneralState(dep, requestedPlatforms, vars, repairStore);
     const inStore = existing.length > 0 || isGeneral;
 
-    if (satisfiedRequested.length > 0) {
+    if (repairStore && satisfiedRequested.length > 0) {
       clearSatisfiedAutoUnavailablePlatforms(getRegistry(), dep, satisfiedRequested);
     }
 
@@ -2967,6 +3065,7 @@ async function supplementMissingPlatforms(
       error(`${dependency.libName} ${repairTargets.join(', ')} 本地缓存不完整，自动重新下载失败`);
       hint(`可运行 td reset ${dependency.libName} 后重试`);
       debug(`${dependency.libName} 下载失败: ${(err as Error).message}`);
+      throw err;
     } else {
       warn(`${dependency.libName} 下载失败: ${(err as Error).message}`);
     }
@@ -3347,14 +3446,11 @@ async function linkNestedDependencies(
       existingPlatforms = verifiedPlatforms;
       repairRequiredPlatforms = repairRequired;
       if (corrupted.length > 0 || repairRequired.length > 0) {
-        for (const p of [...new Set([...corrupted, ...repairRequired])]) {
-          const storeKey = registry.getStoreKey(dep.libName, dep.commit, p);
-          registry.removeStore(storeKey);
-          const platformPath = store.getLibraryPath(
-            await store.getStorePath(), dep.libName, dep.commit, p
-          );
-          await fs.rm(platformPath, { recursive: true, force: true }).catch(() => {});
-        }
+        await executeLinkStoreRepair(
+          dep,
+          [...new Set([...corrupted, ...repairRequired])],
+          { category: 'nested-platform-corruption' }
+        );
       }
       storeHas = existingPlatforms.length > 0;
     }
@@ -3798,6 +3894,7 @@ async function linkNestedDependencies(
           error(`${indent}  ${dep.libName} ${repairTargets.join(', ')} 本地缓存不完整，自动重新下载失败`);
           hint(`${indent}  可运行 td reset ${dep.libName} 后重试`);
           debug(`${indent}  ${dep.libName} 下载失败: ${(err as Error).message}`);
+          throw err;
         } else {
           warn(`${indent}  ${dep.libName} - 下载失败: ${(err as Error).message}`);
         }

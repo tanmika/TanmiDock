@@ -470,6 +470,8 @@ export interface UnlinkOptions {
 
 export interface StatusOptions {
   json?: boolean;
+  all?: boolean;
+  tree?: boolean;
 }
 
 export interface RepairOptions {
@@ -600,10 +602,19 @@ export async function runCommand(
       break;
     }
     case 'status': {
-      const { showStatus } = await import('../../src/commands/status.js');
-      await showStatus(projectPath ?? env.projectDir, {
-        json: (options as StatusOptions).json ?? false,
-      });
+      const { showAllProjects, showStatus } = await import('../../src/commands/status.js');
+      const statusOptions = options as StatusOptions;
+      if (statusOptions.all) {
+        await showAllProjects({
+          all: true,
+          tree: statusOptions.tree ?? false,
+          json: statusOptions.json ?? false,
+        });
+      } else {
+        await showStatus(projectPath ?? env.projectDir, {
+          json: statusOptions.json ?? false,
+        });
+      }
       break;
     }
     case 'repair': {

@@ -15,6 +15,26 @@ vi.mock('child_process', () => ({
   execFile: mockExecFile,
 }));
 
+interface ExecFileResult {
+  stdout: string;
+  stderr: string;
+}
+
+type ExecFileCallback = (error: Error | null, result: ExecFileResult) => void;
+
+function invokeExecFileCallback(
+  optionsOrCallback: unknown,
+  callback: ExecFileCallback | undefined,
+  error: Error | null,
+  result: ExecFileResult
+): void {
+  const resolvedCallback =
+    typeof optionsOrCallback === 'function'
+      ? (optionsOrCallback as ExecFileCallback)
+      : callback;
+  resolvedCallback?.(error, result);
+}
+
 // Mock logger
 vi.mock('../../src/utils/logger.js', () => ({
   debug: vi.fn(),
@@ -66,13 +86,12 @@ describe('git', () => {
     it('should fall back to git rev-parse when commit_hash is invalid', async () => {
       fsMock.stat.mockResolvedValue({ isDirectory: () => true, isFile: () => false });
       fsMock.readFile.mockResolvedValue('not-a-hash\n');
-      mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: unknown, callback?: Function) => {
+      mockExecFile.mockImplementation((_cmd: string, _args: string[], options: unknown, callback?: ExecFileCallback) => {
         // promisify wraps execFile: the last arg is the callback
-        if (typeof _opts === 'function') {
-          _opts(null, { stdout: 'deadbeef1234567\n', stderr: '' });
-        } else if (callback) {
-          callback(null, { stdout: 'deadbeef1234567\n', stderr: '' });
-        }
+        invokeExecFileCallback(options, callback, null, {
+          stdout: 'deadbeef1234567\n',
+          stderr: '',
+        });
         return {};
       });
 
@@ -85,12 +104,11 @@ describe('git', () => {
     it('should fall back to git rev-parse when commit_hash file is missing', async () => {
       fsMock.stat.mockResolvedValue({ isDirectory: () => true, isFile: () => false });
       fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
-      mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: unknown, callback?: Function) => {
-        if (typeof _opts === 'function') {
-          _opts(null, { stdout: 'abcdef1234567890\n', stderr: '' });
-        } else if (callback) {
-          callback(null, { stdout: 'abcdef1234567890\n', stderr: '' });
-        }
+      mockExecFile.mockImplementation((_cmd: string, _args: string[], options: unknown, callback?: ExecFileCallback) => {
+        invokeExecFileCallback(options, callback, null, {
+          stdout: 'abcdef1234567890\n',
+          stderr: '',
+        });
         return {};
       });
 
@@ -103,12 +121,13 @@ describe('git', () => {
     it('should return null when both commit_hash and git rev-parse fail', async () => {
       fsMock.stat.mockResolvedValue({ isDirectory: () => true, isFile: () => false });
       fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
-      mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: unknown, callback?: Function) => {
-        if (typeof _opts === 'function') {
-          _opts(new Error('not a git repository'), { stdout: '', stderr: '' });
-        } else if (callback) {
-          callback(new Error('not a git repository'), { stdout: '', stderr: '' });
-        }
+      mockExecFile.mockImplementation((_cmd: string, _args: string[], options: unknown, callback?: ExecFileCallback) => {
+        invokeExecFileCallback(
+          options,
+          callback,
+          new Error('not a git repository'),
+          { stdout: '', stderr: '' }
+        );
         return {};
       });
 
@@ -140,13 +159,12 @@ describe('git', () => {
         throw new Error('ENOENT');
       });
       fsMock.readFile.mockResolvedValue('abc1234def5678\n');
-      mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: unknown, callback?: Function) => {
+      mockExecFile.mockImplementation((_cmd: string, args: string[], options: unknown, callback?: ExecFileCallback) => {
         if (args.includes('--is-shallow-repository')) {
-          if (typeof _opts === 'function') {
-            _opts(null, { stdout: 'false\n', stderr: '' });
-          } else if (callback) {
-            callback(null, { stdout: 'false\n', stderr: '' });
-          }
+          invokeExecFileCallback(options, callback, null, {
+            stdout: 'false\n',
+            stderr: '',
+          });
         }
         return {};
       });
@@ -170,15 +188,11 @@ describe('git', () => {
         throw new Error('ENOENT');
       });
       fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
-      mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: unknown, callback?: Function) => {
+      mockExecFile.mockImplementation((_cmd: string, args: string[], options: unknown, callback?: ExecFileCallback) => {
         const payload = args.includes('--is-shallow-repository')
           ? { stdout: 'true\n', stderr: '' }
           : { stdout: 'deadbeef1234567\n', stderr: '' };
-        if (typeof _opts === 'function') {
-          _opts(null, payload);
-        } else if (callback) {
-          callback(null, payload);
-        }
+        invokeExecFileCallback(options, callback, null, payload);
         return {};
       });
 

@@ -12,6 +12,7 @@ import { createCheckCommand } from './commands/check.js';
 import { createUpdateCommand } from './commands/update.js';
 import { createResetCommand } from './commands/reset.js';
 import { createUnavailableCommand } from './commands/unavailable.js';
+import { createCalibrateCommand } from './commands/calibrate.js';
 import { showDashboard } from './commands/dashboard.js';
 import { Transaction } from './core/transaction.js';
 import { releaseGlobalLock } from './utils/global-lock.js';
@@ -114,6 +115,7 @@ program.addCommand(createCheckCommand());
 program.addCommand(createUpdateCommand());
 program.addCommand(createResetCommand());
 program.addCommand(createUnavailableCommand());
+program.addCommand(createCalibrateCommand());
 
 // 无参数时显示工作台
 if (process.argv.length === 2) {

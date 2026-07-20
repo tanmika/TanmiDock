@@ -1,10 +1,4 @@
-import {
-  select,
-  confirm,
-  input,
-  checkbox,
-  Separator,
-} from '@inquirer/prompts';
+import { Separator } from '@inquirer/prompts';
 import {
   createPrompt,
   useState,
@@ -161,7 +155,7 @@ export const selectWithCancel = createPrompt(
     const page = usePagination({
       items,
       active,
-      renderItem: ({ item, index, isActive }) => {
+      renderItem: ({ item, isActive }) => {
         if (Separator.isSeparator(item)) {
           return ` ${item.separator}`;
         }
@@ -241,7 +235,7 @@ export const searchSelectWithCancel = createPrompt(
     const safeActive = filtered.length === 0 ? -1 : Math.min(active, filtered.length - 1);
     const selectedChoice = safeActive >= 0 ? filtered[safeActive] : null;
 
-    useKeypress((key, rl) => {
+    useKeypress((key) => {
       if (isEscapeKey(key)) {
         setCancelled(true);
         setStatus('done');
@@ -431,7 +425,7 @@ export const checkboxWithCancel = createPrompt(
     const page = usePagination({
       items,
       active,
-      renderItem: ({ item, index, isActive }) => {
+      renderItem: ({ item, isActive }) => {
         if (Separator.isSeparator(item)) {
           return ` ${item.separator}`;
         }

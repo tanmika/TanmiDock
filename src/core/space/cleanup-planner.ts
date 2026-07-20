@@ -1,0 +1,218 @@
+import crypto from 'crypto';
+import { GENERAL_PLATFORM, SHARED_PLATFORM } from '../platform.js';
+import { isPathInsideStore } from './meter.js';
+import { createSpaceAmount } from './types.js';
+import type {
+  BuildCleanupPlanRequest,
+  CleanupGroupPlan,
+  CleanupPlan,
+  SpaceAmount,
+  StoreCommitSpace,
+  StoreSegmentSpace,
+  StoreSpaceSnapshot,
+} from './types.js';
+
+function sameCommit(commit: StoreCommitSpace, id: { libName: string; commit: string }): boolean {
+  return commit.id.libName === id.libName && commit.id.commit === id.commit;
+}
+
+function combineAmounts(amounts: SpaceAmount[]): SpaceAmount {
+  const bytes = amounts.reduce((sum, amount) => sum + amount.bytes, 0);
+  const quality = amounts.some((amount) => amount.quality === 'partial')
+    ? 'partial'
+    : amounts.some((amount) => amount.quality !== 'exact')
+      ? 'approximate'
+      : 'exact';
+  const basis = amounts.every((amount) => amount.basis === 'allocated') ? 'allocated' : 'logical';
+  return createSpaceAmount(bytes, basis, quality);
+}
+
+function selectedPlatformSegments(
+  commit: StoreCommitSpace,
+  platforms: string[] | 'all'
+): StoreSegmentSpace[] {
+  if (commit.layout === 'general') {
+    return platforms === 'all' || platforms.includes(GENERAL_PLATFORM)
+      ? commit.segments.filter((segment) => segment.kind === 'shared')
+      : [];
+  }
+  const platformSet = platforms === 'all' ? null : new Set(platforms);
+  return commit.segments.filter(
+    (segment) => segment.kind === 'platform' && (!platformSet || platformSet.has(segment.platform!))
+  );
+}
+
+function validateUnreferenced(segments: StoreSegmentSpace[]): void {
+  const referenced = segments.filter((segment) => segment.projectRefs.length > 0);
+  if (referenced.length > 0) {
+    const names = referenced.map((segment) => segment.platform ?? SHARED_PLATFORM).join(', ');
+    throw new Error(`清理目标仍被项目引用: ${names}`);
+  }
+}
+
+function buildCommitGroup(
+  snapshot: StoreSpaceSnapshot,
+  commit: StoreCommitSpace,
+  requireUnreferenced: boolean
+): CleanupGroupPlan {
+  if (!isPathInsideStore(snapshot.storePath, commit.commitPath)) {
+    throw new Error(`清理目标超出 Store 目录: ${commit.commitPath}`);
+  }
+  const expectedRelease =
+    commit.measured ?? createSpaceAmount(0, 'recorded', 'partial', '目标版本未测量');
+  return {
+    id: commit.id,
+    deleteKind: commit.measured?.reason === '目录不存在' ? 'registry-only' : 'commit',
+    ...(commit.measured?.reason === '目录不存在' ? {} : { targetPath: commit.commitPath }),
+    storeKeys: commit.segments.flatMap((segment) => segment.registryKeys),
+    libraryKey: `${commit.id.libName}:${commit.id.commit}`,
+    expectedRelease,
+    requireUnreferenced,
+    preconditions: [
+      { kind: 'inside-store', description: '目标必须位于当前 Store 目录内' },
+      { kind: 'snapshot-path', description: '执行时目标目录必须与计划一致' },
+      ...(requireUnreferenced
+        ? [{ kind: 'unreferenced' as const, description: '执行时仍需保持无引用' }]
+        : []),
+    ],
+  };
+}
+
+function buildSegmentGroup(
+  snapshot: StoreSpaceSnapshot,
+  commit: StoreCommitSpace,
+  segment: StoreSegmentSpace,
+  requireUnreferenced: boolean
+): CleanupGroupPlan {
+  if (!isPathInsideStore(snapshot.storePath, segment.physicalPath)) {
+    throw new Error(`清理目标超出 Store 目录: ${segment.physicalPath}`);
+  }
+  return {
+    id: commit.id,
+    deleteKind:
+      segment.measured?.reason === '目录不存在'
+        ? 'registry-only'
+        : segment.kind === 'shared'
+          ? 'shared'
+          : 'platform',
+    platform:
+      segment.kind === 'shared'
+        ? commit.layout === 'general'
+          ? GENERAL_PLATFORM
+          : SHARED_PLATFORM
+        : segment.platform,
+    ...(segment.measured?.reason === '目录不存在' ? {} : { targetPath: segment.physicalPath }),
+    storeKeys: segment.registryKeys,
+    expectedRelease:
+      segment.measured ?? createSpaceAmount(0, 'recorded', 'partial', '目标平台未测量'),
+    requireUnreferenced,
+    preconditions: [
+      { kind: 'inside-store', description: '目标必须位于当前 Store 目录内' },
+      { kind: 'snapshot-path', description: '执行时目标目录必须与计划一致' },
+      ...(requireUnreferenced
+        ? [{ kind: 'unreferenced' as const, description: '执行时仍需保持无引用' }]
+        : []),
+    ],
+  };
+}
+
+export function buildCleanupPlan(
+  request: BuildCleanupPlanRequest,
+  snapshot: StoreSpaceSnapshot
+): CleanupPlan {
+  if (snapshot.mode !== 'targeted' && snapshot.mode !== 'audit') {
+    throw new Error('清理计划需要 targeted 或 audit 空间快照');
+  }
+  const groups: CleanupGroupPlan[] = [];
+  const warnings: string[] = [];
+  for (const selection of request.selections) {
+    const commit = snapshot.commits.find((item) => sameCommit(item, selection.id));
+    if (!commit) throw new Error(`找不到清理目标: ${selection.id.libName}/${selection.id.commit}`);
+    if (commit.segments.length === 0) {
+      if (commit.unknownChildren.length > 0 && !request.allowUnknownContent) {
+        warnings.push(
+          `${commit.id.libName}/${commit.id.commit.slice(0, 8)} 只有未登记内容，自动清理已跳过`
+        );
+        continue;
+      }
+      groups.push(buildCommitGroup(snapshot, commit, request.requireUnreferenced));
+      continue;
+    }
+    const selected = selectedPlatformSegments(commit, selection.platforms);
+    if (selected.length === 0 && commit.segments.length > 0) continue;
+
+    const platformSegments = commit.segments.filter((segment) => segment.kind === 'platform');
+    const selectsWholeCommit =
+      commit.layout === 'general' ||
+      (platformSegments.length > 0 && selected.length === platformSegments.length);
+    if (selection.includeShared && !selectsWholeCommit) {
+      throw new Error('shared 段只能与整版本平台选择一起清理');
+    }
+    const sharedSegment = commit.segments.find((segment) => segment.kind === 'shared');
+    const requestedSegments = [...selected];
+    if (selection.includeShared && sharedSegment && !requestedSegments.includes(sharedSegment)) {
+      requestedSegments.push(sharedSegment);
+    }
+    if (request.requireUnreferenced) validateUnreferenced(requestedSegments);
+    if (
+      selectsWholeCommit &&
+      commit.unknownChildren.length === 0 &&
+      !request.preservePlatformBoundaries
+    ) {
+      groups.push(buildCommitGroup(snapshot, commit, request.requireUnreferenced));
+      continue;
+    }
+    if (selectsWholeCommit && commit.unknownChildren.length > 0) {
+      warnings.push(
+        `${commit.id.libName}/${commit.id.commit.slice(0, 8)} 包含未登记内容，保留 shared 与未知内容`
+      );
+      if (request.allowUnknownContent && !request.preservePlatformBoundaries) {
+        groups.push(buildCommitGroup(snapshot, commit, request.requireUnreferenced));
+        continue;
+      }
+    }
+    const segmentGroups = requestedSegments.map((segment) =>
+      buildSegmentGroup(snapshot, commit, segment, request.requireUnreferenced)
+    );
+    const removesAllKnownSegments =
+      requestedSegments.length === commit.segments.length &&
+      commit.segments.every((segment) => requestedSegments.includes(segment));
+    if (
+      removesAllKnownSegments &&
+      segmentGroups.length > 0 &&
+      !request.preservePlatformBoundaries
+    ) {
+      segmentGroups[segmentGroups.length - 1].libraryKey =
+        `${commit.id.libName}:${commit.id.commit}`;
+    }
+    groups.push(...segmentGroups);
+  }
+  return {
+    id: crypto.randomBytes(8).toString('hex'),
+    storePath: snapshot.storePath,
+    reason: request.reason,
+    createdAt: Date.now(),
+    groups,
+    expectedRelease: combineAmounts(groups.map((group) => group.expectedRelease)),
+    warnings,
+  };
+}
+
+export function selectHalfByAge(
+  candidates: Array<{
+    selection: { id: StoreCommitSpace['id']; platforms: string[] };
+    bytes: number;
+    timestamp: number;
+  }>
+): Array<{ id: StoreCommitSpace['id']; platforms: string[] }> {
+  const target = candidates.reduce((sum, item) => sum + item.bytes, 0) / 2;
+  const sorted = [...candidates].sort((a, b) => a.timestamp - b.timestamp);
+  const selected: Array<{ id: StoreCommitSpace['id']; platforms: string[] }> = [];
+  let accumulated = 0;
+  for (const candidate of sorted) {
+    selected.push(candidate.selection);
+    accumulated += candidate.bytes;
+    if (accumulated >= target) break;
+  }
+  return selected;
+}

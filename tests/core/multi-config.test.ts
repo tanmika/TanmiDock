@@ -13,7 +13,6 @@
  * 注意: 这些测试用于 TDD，功能尚未实现，预期测试会失败（红灯状态）
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import path from 'path';
 
 // Mock fs/promises for file system tests
 vi.mock('fs/promises', () => ({
@@ -152,16 +151,8 @@ describe('multi-config: findAllCodepacConfigs', () => {
 });
 
 describe('multi-config: selectOptionalConfigs', () => {
-  let fsMock: {
-    access: ReturnType<typeof vi.fn>;
-    readFile: ReturnType<typeof vi.fn>;
-    readdir: ReturnType<typeof vi.fn>;
-  };
-
-  beforeEach(async () => {
+  beforeEach(() => {
     vi.resetModules();
-    const fs = await import('fs/promises');
-    fsMock = fs.default as typeof fsMock;
   });
 
   afterEach(() => {

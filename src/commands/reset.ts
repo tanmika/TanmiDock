@@ -10,10 +10,11 @@ import { getStorePath } from '../core/config.js';
 import { findCodepacConfig, parseCodepacDep, extractDependencies, extractActions, buildActionExecutionPlan, extractNestedDependencies, resolveProjectRootPath } from '../core/parser.js';
 import { getBaseKeyForCodepac, shrinkHome } from '../core/platform.js';
 import { isSymlink } from '../core/linker.js';
+import { SpaceService } from '../core/space/service.js';
 import { withGlobalLock } from '../utils/global-lock.js';
 import { findSubmoduleConfigs } from '../utils/git.js';
 import { confirmAction, PROMPT_CANCELLED } from '../utils/prompt.js';
-import { info, warn, success, error, hint, blank, separator } from '../utils/logger.js';
+import { info, warn, success, error, blank, separator, debug } from '../utils/logger.js';
 import type { ProjectInfo } from '../types/index.js';
 
 interface ResetOptions {
@@ -109,9 +110,32 @@ export async function resetLibrary(
     throw new Error('Store 路径未配置，请先运行 tanmi-dock init');
   }
 
+  debug(
+    `[reset] 开始重置: source=${projectRoot ?? 'global'}, targets=${targets.length}, affectedProjects=${affectedProjects.length}, store=${storePath}`
+  );
+  const spaceService = new SpaceService(registry, storePath);
+  const executor = spaceService.createCleanupExecutor();
+  const recovered = await executor.recoverPending();
+  debug(`[reset] 清理日志恢复完成: recovered=${recovered}`);
+
   await cleanupProjectLinks(affectedProjects);
   removeProjectDependencyMetadata(registry, targets, affectedProjects);
-  await removeStoreAndRegistryData(registry, storePath, targets);
+  const plan = await spaceService.buildCleanupPlan({
+    reason: 'reset',
+    selections: targets.map((target) => ({ id: target, platforms: 'all' as const })),
+    requireUnreferenced: false,
+    allowUnknownContent: true,
+  });
+  debug(
+    `[reset] 调用统一清理执行器: plan=${plan.id}, groups=${plan.groups.length}, expected=${plan.expectedRelease.bytes}`
+  );
+  const cleanupResult = await executor.execute(plan);
+  debug(
+    `[reset] 清理执行返回: plan=${plan.id}, status=${cleanupResult.status}, succeeded=${cleanupResult.succeeded.length}, failed=${cleanupResult.failed.length}, released=${cleanupResult.released.bytes}`
+  );
+  if (cleanupResult.status !== 'completed') {
+    throw new Error(`Store 重置未完整完成: ${cleanupResult.failed.map((item) => item.message).join('; ')}`);
+  }
   await registry.save();
 
   blank();
@@ -356,35 +380,6 @@ function removeProjectDependencyMetadata(
       (dep) => !targetSet.has(`${dep.libName}:${dep.commit}`)
     );
     registry.updateProject(match.projectHash, { dependencies: remaining });
-  }
-}
-
-async function removeStoreAndRegistryData(
-  registry: ReturnType<typeof getRegistry>,
-  storePath: string,
-  targets: ResetTarget[]
-): Promise<void> {
-  for (const target of targets) {
-    const storeKeys = registry.getLibraryStoreKeys(target.libName, target.commit);
-    for (const storeKey of storeKeys) {
-      registry.removeStore(storeKey);
-    }
-
-    const libKey = registry.getLibraryKey(target.libName, target.commit);
-    registry.removeLibrary(libKey);
-
-    const commitPath = path.join(storePath, target.libName, target.commit);
-    await fs.rm(commitPath, { recursive: true, force: true }).catch(() => {});
-
-    const libPath = path.join(storePath, target.libName);
-    try {
-      const entries = await fs.readdir(libPath);
-      if (entries.length === 0) {
-        await fs.rm(libPath, { recursive: true, force: true });
-      }
-    } catch {
-      // ignore
-    }
   }
 }
 

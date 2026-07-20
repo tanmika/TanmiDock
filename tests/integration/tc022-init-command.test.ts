@@ -10,7 +10,7 @@
  *
  * v2.0: 调用 initializeDock() 入口函数
  */
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import path from 'path';
 import fs from 'fs/promises';
 import os from 'os';

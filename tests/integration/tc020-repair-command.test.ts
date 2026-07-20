@@ -18,7 +18,6 @@ import {
   createTestEnv,
   createMockStoreDataV2,
   loadRegistry,
-  saveRegistry,
   runCommand,
   verifyDirectoryExists,
   verifyDirectoryDeleted,

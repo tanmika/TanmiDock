@@ -763,7 +763,7 @@ function extractConfigName(filename: string): string {
 export async function findAllCodepacConfigs(projectPath: string): Promise<ConfigDiscoveryResult | null> {
   // 确定搜索目录：如果传入的是项目根目录，则在 3rdparty 子目录中查找
   // 如果传入的已经是 3rdparty 目录，则直接在该目录查找
-  let searchDir = projectPath;
+  const searchDir = projectPath;
 
   // 检查目录是否存在
   try {

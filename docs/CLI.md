@@ -10,6 +10,7 @@
 - [status - 查看状态](#status---查看状态)
 - [projects - 项目列表](#projects---项目列表)
 - [clean - 清理库](#clean---清理库)
+- [calibrate - 空间校准](#calibrate---空间校准)
 - [unlink - 取消链接](#unlink---取消链接)
 - [config - 配置管理](#config---配置管理)
 - [migrate - 迁移 Store](#migrate---迁移-store)
@@ -515,20 +516,20 @@ tanmi-dock clean [options]
 $ tanmi-dock clean
 
 [info] 扫描 Store...
-[info] 清理了 1 个无效项目引用
+[info] 清理了 1 个无效项目记录
 
 ╭─ 将清理 (unreferenced 策略): ─╮
-  - zlib/m0n1o2p (50.3 MB) - 无项目引用
-  - oldlib/q3r4s5t (120.8 MB) - 无项目引用
+  - zlib/m0n1o2p (完整版本) (50.3 MB)
+  - oldlib/q3r4s5t (完整版本) (120.8 MB)
 
-[info] 总计释放: 171.1 MB
+[info] 预计释放: 171.1 MB
 
-? 确认清理以上 2 个库 (171.1 MB)? (y/N) y
+? 确认执行计划 a1b2c3d4 的 2 项清理 (171.1 MB)? (y/N) y
 
 ────────────────────
-[info] 正在清理...
+[info] 正在执行清理计划 a1b2c3d4...
 
-[ok] 清理完成: 删除 2 个库，释放 171.1 MB
+[ok] 清理完成: 删除 2 项，释放 171.1 MB
 ```
 
 #### 2. Dry-run 模式
@@ -539,9 +540,9 @@ $ tanmi-dock clean --dry-run
 [info] 扫描 Store...
 
 ╭─ 将清理 (unreferenced 策略): ─╮
-  - zlib/m0n1o2p (50.3 MB) - 无项目引用
+  - zlib/m0n1o2p (完整版本) (50.3 MB)
 
-[info] 总计释放: 50.3 MB
+[info] 预计释放: 50.3 MB
 
 [hint] 运行 tanmi-dock clean 执行清理
 ```
@@ -554,6 +555,52 @@ $ tanmi-dock clean
 [info] 扫描 Store...
 [ok] 没有需要清理的库
 ```
+
+---
+
+## calibrate - 空间校准
+
+根据 Store 当前实际内容修正空间登记数据。该命令负责更新变化的容量、移除目录已缺失的 Store 登记、合并重复的 `general` 与 `_shared` 共享记录。项目依赖记录始终保留，后续 `td link` 可以重新下载缺失内容。
+
+### 语法
+
+```bash
+tanmi-dock calibrate [options]
+```
+
+### 选项
+
+| 选项 | 说明 |
+|------|------|
+| `--dry-run` | 完全只读地检查并显示校准摘要 |
+| `--yes` | 使用默认选项并跳过最终确认；未登记平台默认保留 |
+
+### 未登记平台处理
+
+交互界面按整体提供两个选项：
+
+- `暂不处理`：保留全部未登记平台，默认选项。
+- `删除无项目引用的内容`：删除能够确认没有项目依赖或符号链接引用的平台；存在引用或无法确认引用状态的平台继续保留。
+
+界面只显示数量和总容量。库名、版本、项目引用来源和保护原因只在 `-v` 详细日志中输出。删除仍由统一清理执行器完成，并在执行前重新检查目录、容量和引用状态。
+
+```bash
+$ tanmi-dock calibrate
+
+[info] 扫描 Store 并核对登记数据...
+
+空间校准检查:
+  登记容量变化  50 项，合计 +3.2 GB
+  目录缺失      4 项，登记容量 29.2 MB
+  重复共享登记  3 项
+  未登记平台    7 项，合计 3.0 GB
+  引用保护      2 项
+  系统文件      7 项，将忽略并保留
+
+未登记平台处理: 暂不处理
+```
+
+`--dry-run` 不获取写锁，不执行配置或 Registry 迁移，不恢复清理日志，也不保存任何文件。
 
 ---
 
@@ -742,8 +789,9 @@ $ tanmi-dock migrate /Volumes/Data/.tanmi-dock/store
 
 ╭─ 迁移 Store ─╮
 
-[info] 当前位置: ~/.tanmi-dock/store (5.6 GB, 8 个库)
+[info] 当前位置: ~/.tanmi-dock/store (实际占用 5.6 GB, 8 个库)
 [info] 目标位置: /Volumes/Data/.tanmi-dock/store
+[info] 预计复制: 5.8 GB (保留符号链接)
 
 检查:
   [ok] 目标路径可写
@@ -760,8 +808,9 @@ $ tanmi-dock migrate /Volumes/Data/.tanmi-dock/store --force
 
 ╭─ 迁移 Store ─╮
 
-[info] 当前位置: ~/.tanmi-dock/store (5.6 GB, 8 个库)
+[info] 当前位置: ~/.tanmi-dock/store (实际占用 5.6 GB, 8 个库)
 [info] 目标位置: /Volumes/Data/.tanmi-dock/store
+[info] 预计复制: 5.8 GB (保留符号链接)
 
 检查:
   [ok] 目标路径可写
@@ -769,7 +818,7 @@ $ tanmi-dock migrate /Volumes/Data/.tanmi-dock/store --force
   [info] 3 个项目的符号链接需要更新
 
 ────────────────────
-[1/3] 复制文件...
+[1/3] 复制文件到迁移暂存目录...
 [████████████████████████████████████████] 100% | 5.6 GB / 5.6 GB
 
 [2/3] 更新符号链接...
@@ -782,6 +831,10 @@ $ tanmi-dock migrate /Volumes/Data/.tanmi-dock/store --force
 
 [ok] 迁移完成
 ```
+
+目标目录必须为空。迁移先复制到同磁盘的专用暂存目录，保留相对符号链接与指向 Store 外部的绝对链接；指向旧 Store 内部的绝对链接会更新到新 Store。复制验证通过后，暂存目录才会提升为目标 Store，再依次切换配置和项目链接。
+
+每个阶段都会写入原子迁移日志。进程中断后，再次运行 `migrate` 会清理专用暂存副本并重新复制，或从配置切换、项目链接更新、旧目录清理阶段继续。检测到目标目录含有非本次迁移内容时会停止并保留现场。
 
 #### 3. 保留旧目录
 

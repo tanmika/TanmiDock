@@ -17,8 +17,6 @@ import {
   createMockStoreDataV2,
   loadRegistry,
   runCommand,
-  verifyDirectoryExists,
-  verifyDirectoryDeleted,
   hashPath,
   type TestEnv,
 } from './setup.js';

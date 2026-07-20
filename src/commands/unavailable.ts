@@ -10,7 +10,7 @@ import {
   confirmWithCancel,
   searchSelectWithCancel,
 } from '../utils/prompt.js';
-import { blank, error, hint, info, success, title, warn } from '../utils/logger.js';
+import { info, success, title, warn } from '../utils/logger.js';
 
 interface ManualRuleView {
   key: string;

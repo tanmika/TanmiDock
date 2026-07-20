@@ -12,9 +12,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import {
   createTestEnv,
-  createMockStoreDataV2,
   verifySymlink,
-  verifyNotSymlink,
   type TestEnv,
 } from './setup.js';
 import { linkLib } from '../../src/core/linker.js';

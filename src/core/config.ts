@@ -6,6 +6,7 @@ import fs from 'fs/promises';
 import semver from 'semver';
 import { getConfigPath, getConfigDir, expandHome } from './platform.js';
 import { withFileLock } from '../utils/lock.js';
+import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import type { DockConfig, CleanStrategy, LogLevel, UnverifiedLocalStrategy } from '../types/index.js';
 import { DEFAULT_CONFIG, CURRENT_CONFIG_VERSION, MIN_SUPPORTED_VERSION } from '../types/index.js';
 
@@ -56,7 +57,7 @@ export function checkConfigVersion(config: DockConfig): ConfigVersionStatus {
  * 文件不存在时返回 null
  * 版本不兼容时抛出错误
  */
-export async function load(): Promise<DockConfig | null> {
+export async function load(options: { migrate?: boolean } = {}): Promise<DockConfig | null> {
   try {
     const configPath = getConfigPath();
     const content = await fs.readFile(configPath, 'utf-8');
@@ -69,6 +70,7 @@ export async function load(): Promise<DockConfig | null> {
       );
     }
     if (versionStatus === 'migrate') {
+      if (options.migrate === false) return config;
       return await migrateConfig(config);
     }
     return config;
@@ -149,7 +151,7 @@ export async function save(config: DockConfig): Promise<void> {
   await ensureConfigDir();
   const configPath = getConfigPath();
   await withFileLock(configPath, async () => {
-    await fs.writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
+    await writeTextFileAtomic(configPath, JSON.stringify(config, null, 2));
   });
 }
 
@@ -174,7 +176,7 @@ export async function set<K extends keyof DockConfig>(key: K, value: DockConfig[
     }
     const config = JSON.parse(content) as DockConfig;
     config[key] = value;
-    await fs.writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
+    await writeTextFileAtomic(configPath, JSON.stringify(config, null, 2));
   });
 }
 

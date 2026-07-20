@@ -27,7 +27,7 @@ import {
   hashPath,
   type TestEnv,
 } from './setup.js';
-import { isSymlink, readLink } from '../../src/core/linker.js';
+import { isSymlink } from '../../src/core/linker.js';
 
 /**
  * 创建已链接的测试项目

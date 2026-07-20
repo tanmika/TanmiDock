@@ -10,7 +10,17 @@ import { getDiskInfo, formatSize } from '../utils/disk.js';
 import * as config from '../core/config.js';
 import { getRegistry } from '../core/registry.js';
 import * as store from '../core/store.js';
-import { KNOWN_PLATFORM_VALUES } from '../core/platform.js';
+import { KNOWN_PLATFORM_VALUES, SHARED_PLATFORM } from '../core/platform.js';
+import { SpaceService } from '../core/space/service.js';
+import { CleanupJournal } from '../core/space/cleanup-journal.js';
+import { MigrationJournal } from '../core/space/migration-journal.js';
+import type {
+  CleanupExecutionResult,
+  CleanupSelection,
+  SpaceIssue,
+  StoreSpaceTotals,
+} from '../core/space/types.js';
+import { withGlobalLock } from '../utils/global-lock.js';
 import {
   info,
   warn,
@@ -69,11 +79,18 @@ interface IntegrityIssue {
 interface CheckResult {
   environment: EnvironmentCheck;
   integrity: IntegrityIssue;
+  space: {
+    snapshotId?: string;
+    totals?: StoreSpaceTotals;
+    issues: SpaceIssue[];
+    error?: string;
+  };
   summary: {
     envErrors: number;
     envWarnings: number;
     integrityIssues: number;
     reclaimableSize: number;
+    spaceIssues: number;
   };
 }
 
@@ -103,7 +120,17 @@ export function createCheckCommand(): Command {
 // ============ 主流程 ============
 
 async function runCheck(options: CheckOptions): Promise<void> {
-  const result = await collectAllIssues({ integrity: options.integrity });
+  if (options.dryRun) {
+    const cfg = await config.load({ migrate: false });
+    if (cfg && config.checkConfigVersion(cfg) === 'migrate') {
+      error('配置需要迁移；dry-run 不会修改配置，请先运行一次普通命令完成迁移');
+      return;
+    }
+  }
+  const result = await collectAllIssues({
+    integrity: options.integrity,
+    readOnly: options.dryRun,
+  });
 
   // JSON 输出
   if (options.json) {
@@ -114,7 +141,8 @@ async function runCheck(options: CheckOptions): Promise<void> {
   // 渲染报告
   renderReport(result);
 
-  const hasIssues = result.summary.integrityIssues > 0;
+  const hasIntegrityIssues = result.summary.integrityIssues > 0;
+  const hasIssues = hasIntegrityIssues || result.summary.spaceIssues > 0;
   const hasEnvErrors = result.summary.envErrors > 0;
 
   // dry-run 模式
@@ -138,6 +166,11 @@ async function runCheck(options: CheckOptions): Promise<void> {
     return;
   }
 
+  if (!hasIntegrityIssues) {
+    hint('空间差异需要通过详细检查确认，本次没有自动修改注册记录');
+    return;
+  }
+
   // --fix 模式：直接修复
   if (options.fix) {
     await fixAllIssues(result.integrity, { force: options.force });
@@ -150,9 +183,59 @@ async function runCheck(options: CheckOptions): Promise<void> {
 
 // ============ 数据收集 ============
 
-async function collectAllIssues(options?: { integrity?: boolean }): Promise<CheckResult> {
-  const environment = await checkEnvironment();
+async function collectAllIssues(options?: { integrity?: boolean; readOnly?: boolean }): Promise<CheckResult> {
+  const environment = await checkEnvironment(options?.readOnly);
   const integrity = await checkIntegrity(options);
+  const space: CheckResult['space'] = { issues: [] };
+  try {
+    const registry = getRegistry();
+    await registry.load({ migrate: !options?.readOnly });
+    const storePath = await store.getStorePath();
+    debug(`[space] audit 开始: store=${storePath}, source=td-check`);
+    const snapshot = await new SpaceService(registry, storePath).buildSnapshot('audit');
+    space.snapshotId = snapshot.id;
+    space.totals = snapshot.totals;
+    space.issues = snapshot.issues;
+    const cleanupLogs = await CleanupJournal.inspectPending();
+    for (const journal of cleanupLogs.journals) {
+      const data = journal.getData();
+      space.issues.push({
+        kind: 'recovery-log',
+        id: { libName: 'cleanup-journal', commit: data.planId },
+        message: `存在待恢复清理日志，组状态: ${data.groups.map((group) => `${group.index}:${group.state}`).join(', ')}`,
+      });
+    }
+    for (const filePath of cleanupLogs.corruptedFiles) {
+      space.issues.push({
+        kind: 'recovery-log',
+        id: { libName: 'cleanup-journal', commit: path.basename(filePath) },
+        message: `清理日志损坏，已保留原文件: ${filePath}`,
+      });
+    }
+    try {
+      const migrations = await MigrationJournal.listPending();
+      for (const migration of migrations) {
+        const data = migration.getData();
+        space.issues.push({
+          kind: 'recovery-log',
+          id: { libName: 'migration-journal', commit: data.id },
+          message: `存在待恢复迁移: ${data.sourcePath} -> ${data.destinationPath}，阶段 ${data.phase}`,
+        });
+      }
+    } catch (migrationError) {
+      space.issues.push({
+        kind: 'recovery-log',
+        id: { libName: 'migration-journal', commit: 'corrupted' },
+        message: (migrationError as Error).message,
+      });
+    }
+    debug(
+      `[space] audit 完成: snapshot=${snapshot.id}, physical=${snapshot.totals.physical.bytes}, registered=${snapshot.totals.registered.bytes}, difference=${snapshot.totals.differenceBytes}, issues=${space.issues.length}, pendingCleanupLogs=${cleanupLogs.journals.length}, corruptedCleanupLogs=${cleanupLogs.corruptedFiles.length}`
+    );
+  } catch (err) {
+    space.error = (err as Error).message;
+    debug(`[space] audit 失败: error=${space.error}`);
+  }
 
   // 计算汇总
   // 错误：检查项失败（ok === false），排除仅作为警告的项
@@ -173,24 +256,24 @@ async function collectAllIssues(options?: { integrity?: boolean }): Promise<Chec
     integrity.staleReferences.length +
     integrity.corruptedStores.length;
 
-  const reclaimableSize = integrity.orphanLibraries.reduce(
-    (sum, lib) => sum + lib.size,
-    0
-  );
+  const reclaimableSize = space.totals?.reclaimable.bytes
+    ?? integrity.orphanLibraries.reduce((sum, lib) => sum + lib.size, 0);
 
   return {
     environment,
     integrity,
+    space,
     summary: {
       envErrors,
       envWarnings,
       integrityIssues,
       reclaimableSize,
+      spaceIssues: space.issues.length,
     },
   };
 }
 
-async function checkEnvironment(): Promise<EnvironmentCheck> {
+async function checkEnvironment(readOnly = false): Promise<EnvironmentCheck> {
   const codepacEnvironment = await checkCodepacEnvironment();
   const result: EnvironmentCheck = {
     codepac: { ok: false, message: '', details: codepacEnvironment },
@@ -211,7 +294,7 @@ async function checkEnvironment(): Promise<EnvironmentCheck> {
   };
 
   // 2. 配置
-  const cfg = await config.load();
+  const cfg = await config.load({ migrate: !readOnly });
   result.config = {
     ok: !!cfg,
     message: cfg ? '已初始化' : '未初始化，运行 td init',
@@ -270,7 +353,7 @@ async function checkEnvironment(): Promise<EnvironmentCheck> {
   return result;
 }
 
-async function checkIntegrity(options?: { integrity?: boolean }): Promise<IntegrityIssue> {
+async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolean }): Promise<IntegrityIssue> {
   const result: IntegrityIssue = {
     invalidProjects: [],
     danglingLinks: [],
@@ -285,7 +368,7 @@ async function checkIntegrity(options?: { integrity?: boolean }): Promise<Integr
   let storePath: string;
   try {
     registry = getRegistry();
-    await registry.load();
+    await registry.load({ migrate: !options?.readOnly });
     storePath = await store.getStorePath();
   } catch (err) {
     // 未初始化，跳过完整性检查
@@ -533,6 +616,7 @@ function renderReport(result: CheckResult): void {
       : `${integ.invalidProjects.length} 个无效项目`,
     false
   );
+
   renderCheck(
     '符号链接',
     integ.danglingLinks.length === 0,
@@ -575,18 +659,44 @@ function renderReport(result: CheckResult): void {
   );
 
   blank();
+  info('空间一致性');
+  separator();
+  if (result.space.error) {
+    renderCheck('空间审计', false, result.space.error, false);
+  } else if (result.space.totals) {
+    const totals = result.space.totals;
+    renderCheck(
+      '空间审计',
+      result.space.issues.length === 0,
+      result.space.issues.length === 0
+        ? `实际占用 ${formatSize(totals.physical.bytes)}，登记容量一致`
+        : `${result.space.issues.length} 个差异，实际 ${formatSize(totals.physical.bytes)}，登记 ${formatSize(totals.registered.bytes)}`,
+      false
+    );
+    for (const issue of result.space.issues.slice(0, 20)) {
+      debug(
+        `[space] audit 差异: kind=${issue.kind}, lib=${issue.id.libName}, commit=${issue.id.commit}, platform=${issue.platform ?? 'all'}, registered=${issue.registeredBytes ?? 'unknown'}, measured=${issue.measuredBytes ?? 'unknown'}, message=${issue.message}`
+      );
+    }
+    if (result.space.issues.length > 20) {
+      debug(`[space] audit 差异省略: remaining=${result.space.issues.length - 20}`);
+    }
+  }
+
+  blank();
   separator();
 
   // 汇总
-  const { envErrors, envWarnings, integrityIssues, reclaimableSize } = result.summary;
+  const { envErrors, envWarnings, integrityIssues, reclaimableSize, spaceIssues } = result.summary;
 
-  if (envErrors === 0 && envWarnings === 0 && integrityIssues === 0) {
+  if (envErrors === 0 && envWarnings === 0 && integrityIssues === 0 && spaceIssues === 0) {
     success('系统健康，无问题');
   } else {
     const parts: string[] = [];
     if (envErrors > 0) parts.push(`${envErrors} 个环境错误`);
     if (envWarnings > 0) parts.push(`${envWarnings} 个警告`);
     if (integrityIssues > 0) parts.push(`${integrityIssues} 个数据问题`);
+    if (spaceIssues > 0) parts.push(`${spaceIssues} 个空间差异`);
     if (reclaimableSize > 0) parts.push(`可回收 ${formatSize(reclaimableSize)}`);
 
     warn(`发现问题: ${parts.join(', ')}`);
@@ -902,9 +1012,85 @@ async function fixAllIssues(
   info('正在修复...');
   blank();
 
+  await withGlobalLock(() => applyAllIssueFixes(issues));
+}
+
+function commitKey(libName: string, commit: string): string {
+  return JSON.stringify([libName, commit]);
+}
+
+function buildCorruptedSelections(
+  corrupted: IntegrityIssue['corruptedStores'],
+  includeShared: boolean
+): CleanupSelection[] {
+  const grouped = new Map<string, {
+    id: { libName: string; commit: string };
+    platforms: Set<string>;
+  }>();
+  for (const item of corrupted) {
+    const key = commitKey(item.libName, item.commit);
+    const group = grouped.get(key) ?? {
+      id: { libName: item.libName, commit: item.commit },
+      platforms: new Set<string>(),
+    };
+    if (!includeShared) group.platforms.add(item.platform);
+    grouped.set(key, group);
+  }
+  return [...grouped.values()].map((group) => ({
+    id: group.id,
+    platforms: includeShared ? 'all' : [...group.platforms],
+    ...(includeShared ? { includeShared: true } : {}),
+  }));
+}
+
+async function executeRepairPlan(
+  spaceService: SpaceService,
+  executor: ReturnType<SpaceService['createCleanupExecutor']>,
+  selections: CleanupSelection[],
+  options: { requireUnreferenced: boolean; allowUnknownContent: boolean; category: string }
+): Promise<CleanupExecutionResult | null> {
+  if (selections.length === 0) return null;
+  const plan = await spaceService.buildCleanupPlan({
+    reason: 'repair',
+    selections,
+    requireUnreferenced: options.requireUnreferenced,
+    allowUnknownContent: options.allowUnknownContent,
+  });
+  for (const warningMessage of plan.warnings) warn(`[space] ${warningMessage}`);
+  debug(
+    `[check] 调用统一清理执行器: category=${options.category}, plan=${plan.id}, selections=${selections.length}, groups=${plan.groups.length}, expected=${plan.expectedRelease.bytes}`
+  );
+  if (plan.groups.length === 0) return null;
+  const result = await executor.execute(plan);
+  debug(
+    `[check] 清理执行返回: category=${options.category}, plan=${plan.id}, status=${result.status}, succeeded=${result.succeeded.length}, failed=${result.failed.length}, released=${result.released.bytes}`
+  );
+  return result;
+}
+
+function resolvedIssueCount(
+  result: CleanupExecutionResult | null,
+  issues: Array<{ libName: string; commit: string; platform?: string }>
+): number {
+  if (!result) return 0;
+  return issues.filter((issue) => result.succeeded.some((group) =>
+    group.id.libName === issue.libName
+      && group.id.commit === issue.commit
+      && (group.platform == null || issue.platform == null || group.platform === issue.platform)
+  )).length;
+}
+
+async function applyAllIssueFixes(issues: IntegrityIssue): Promise<void> {
+
   const registry = getRegistry();
   await registry.load();
   const storePath = await store.getStorePath();
+  const spaceService = new SpaceService(registry, storePath);
+  const executor = spaceService.createCleanupExecutor();
+  const recovered = await executor.recoverPending();
+  debug(
+    `[check] 修复开始: invalidProjects=${issues.invalidProjects.length}, danglingLinks=${issues.danglingLinks.length}, orphanLibraries=${issues.orphanLibraries.length}, staleReferences=${issues.staleReferences.length}, corruptedStores=${issues.corruptedStores.length}, recovered=${recovered}`
+  );
 
   let fixed = 0;
 
@@ -939,23 +1125,28 @@ async function fixAllIssues(
     }
   }
 
-  // 3. 删除孤立库
-  for (const lib of issues.orphanLibraries) {
-    try {
-      await fs.rm(lib.path, { recursive: true, force: true });
-      // 如果删除后 libName 目录为空，也一并删除
-      const libDir = path.dirname(lib.path);
-      const remaining = await fs.readdir(libDir).catch(() => ['placeholder']);
-      if (remaining.length === 0) {
-        await fs.rm(libDir, { recursive: true, force: true }).catch(() => {});
-      }
-      success(`[ok] 删除孤立库: ${lib.libName}/${lib.commit.slice(0, 7)}`);
-      fixed++;
-    } catch (err) {
-      error(
-        `[err] 删除孤立库失败: ${lib.libName}/${lib.commit.slice(0, 7)} - ${(err as Error).message}`
-      );
+  // 3. 删除孤立库。显式修复允许清理该版本中的未登记内容。
+  const orphanSelections = [...new Map(
+    issues.orphanLibraries.map((lib) => [
+      commitKey(lib.libName, lib.commit),
+      { id: { libName: lib.libName, commit: lib.commit }, platforms: 'all' as const },
+    ])
+  ).values()];
+  try {
+    const result = await executeRepairPlan(spaceService, executor, orphanSelections, {
+      requireUnreferenced: true,
+      allowUnknownContent: true,
+      category: 'orphan-library',
+    });
+    fixed += resolvedIssueCount(result, issues.orphanLibraries);
+    for (const group of result?.succeeded ?? []) {
+      success(`[ok] 删除孤立库: ${group.id.libName}/${group.id.commit.slice(0, 7)}`);
     }
+    for (const failure of result?.failed ?? []) {
+      error(`[err] 删除孤立库失败: ${failure.id.libName}/${failure.id.commit.slice(0, 7)} - ${failure.message}`);
+    }
+  } catch (err) {
+    error(`[err] 删除孤立库失败: ${(err as Error).message}`);
   }
 
   // 4. 移除失效引用
@@ -981,27 +1172,51 @@ async function fixAllIssues(
     }
   }
 
-  // 5. 清理损坏的 Store 条目
-  for (const item of issues.corruptedStores) {
+  // 5. 清理损坏的 Store 条目。共享冲突整版本处理，其他问题按平台处理。
+  const orphanKeys = new Set(issues.orphanLibraries.map((item) => commitKey(item.libName, item.commit)));
+  const sharedCorruptions = issues.corruptedStores.filter(
+    (item) => (item.kind === 'shared_platform_conflict' || item.platform === SHARED_PLATFORM)
+      && !orphanKeys.has(commitKey(item.libName, item.commit))
+  );
+  const sharedCorruptionKeys = new Set(
+    sharedCorruptions.map((item) => commitKey(item.libName, item.commit))
+  );
+  const platformCorruptions = issues.corruptedStores.filter(
+    (item) => !orphanKeys.has(commitKey(item.libName, item.commit))
+      && !sharedCorruptionKeys.has(commitKey(item.libName, item.commit))
+  );
+  for (const cleanup of [
+    {
+      items: issues.corruptedStores.filter(
+        (item) => sharedCorruptionKeys.has(commitKey(item.libName, item.commit))
+      ),
+      selections: buildCorruptedSelections(sharedCorruptions, true),
+      allowUnknownContent: false,
+      category: 'shared-corruption',
+    },
+    {
+      items: platformCorruptions,
+      selections: buildCorruptedSelections(platformCorruptions, false),
+      allowUnknownContent: false,
+      category: 'corrupted-platform',
+    },
+  ]) {
     try {
-      if (item.kind === 'shared_platform_conflict') {
-        const storeKeys = registry.getLibraryStoreKeys(item.libName, item.commit);
-        for (const storeKey of storeKeys) {
-          registry.removeStore(storeKey);
-        }
-        const commitPath = path.join(storePath, item.libName, item.commit);
-        await fs.rm(commitPath, { recursive: true, force: true });
-        success(`清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)} (移除整个 commit 缓存)`);
-      } else {
-        const storeKey = registry.getStoreKey(item.libName, item.commit, item.platform);
-        registry.removeStore(storeKey);
-        const platformPath = path.join(storePath, item.libName, item.commit, item.platform);
-        await fs.rm(platformPath, { recursive: true, force: true });
-        success(`清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform}`);
+      const result = await executeRepairPlan(spaceService, executor, cleanup.selections, {
+        requireUnreferenced: false,
+        allowUnknownContent: cleanup.allowUnknownContent,
+        category: cleanup.category,
+      });
+      fixed += resolvedIssueCount(result, cleanup.items);
+      for (const group of result?.succeeded ?? []) {
+        const suffix = group.platform ? `/${group.platform}` : ' (移除整个 commit 缓存)';
+        success(`清理损坏 Store: ${group.id.libName}/${group.id.commit.slice(0, 7)}${suffix}`);
       }
-      fixed++;
+      for (const failure of result?.failed ?? []) {
+        error(`清理损坏 Store 失败: ${failure.id.libName}/${failure.id.commit.slice(0, 7)}/${failure.platform ?? 'all'} - ${failure.message}`);
+      }
     } catch (err) {
-      error(`清理损坏 Store 失败: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform} - ${(err as Error).message}`);
+      error(`清理损坏 Store 失败: category=${cleanup.category} - ${(err as Error).message}`);
     }
   }
 
@@ -1010,6 +1225,7 @@ async function fixAllIssues(
   blank();
   separator();
   success(`修复完成: ${fixed} 个问题已解决`);
+  debug(`[check] 修复完成: fixed=${fixed}`);
 }
 
 // ============ 工具函数 ============
@@ -1173,29 +1389,52 @@ export async function fixCorruptedStores(
 ): Promise<void> {
   if (corrupted.length === 0) return;
 
+  await withGlobalLock(() => applyCorruptedStoreFixes(corrupted));
+}
+
+async function applyCorruptedStoreFixes(
+  corrupted: IntegrityIssue['corruptedStores']
+): Promise<void> {
+
   const registry = getRegistry();
   await registry.load();
   const storePath = await store.getStorePath();
-
-  for (const item of corrupted) {
-    try {
-      if (item.kind === 'shared_platform_conflict') {
-        const storeKeys = registry.getLibraryStoreKeys(item.libName, item.commit);
-        for (const storeKey of storeKeys) {
-          registry.removeStore(storeKey);
-        }
-        const commitPath = path.join(storePath, item.libName, item.commit);
-        await fs.rm(commitPath, { recursive: true, force: true });
-        success(`清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)} (移除整个 commit 缓存)`);
-      } else {
-        const storeKey = registry.getStoreKey(item.libName, item.commit, item.platform);
-        registry.removeStore(storeKey);
-        const platformPath = path.join(storePath, item.libName, item.commit, item.platform);
-        await fs.rm(platformPath, { recursive: true, force: true });
-        success(`清理损坏 Store: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform}`);
-      }
-    } catch (err) {
-      error(`清理损坏 Store 失败: ${item.libName}/${item.commit.slice(0, 7)}/${item.platform} - ${(err as Error).message}`);
+  const spaceService = new SpaceService(registry, storePath);
+  const executor = spaceService.createCleanupExecutor();
+  const recovered = await executor.recoverPending();
+  debug(`[check] 兼容修复入口开始: corruptedStores=${corrupted.length}, recovered=${recovered}`);
+  const sharedCorruptions = corrupted.filter(
+    (item) => item.kind === 'shared_platform_conflict' || item.platform === SHARED_PLATFORM
+  );
+  const sharedCorruptionKeys = new Set(
+    sharedCorruptions.map((item) => commitKey(item.libName, item.commit))
+  );
+  const platformCorruptions = corrupted.filter(
+    (item) => !sharedCorruptionKeys.has(commitKey(item.libName, item.commit))
+  );
+  for (const cleanup of [
+    {
+      selections: buildCorruptedSelections(sharedCorruptions, true),
+      allowUnknownContent: false,
+      category: 'shared-corruption',
+    },
+    {
+      selections: buildCorruptedSelections(platformCorruptions, false),
+      allowUnknownContent: false,
+      category: 'corrupted-platform',
+    },
+  ]) {
+    const result = await executeRepairPlan(spaceService, executor, cleanup.selections, {
+      requireUnreferenced: false,
+      allowUnknownContent: cleanup.allowUnknownContent,
+      category: cleanup.category,
+    });
+    for (const group of result?.succeeded ?? []) {
+      const suffix = group.platform ? `/${group.platform}` : ' (移除整个 commit 缓存)';
+      success(`清理损坏 Store: ${group.id.libName}/${group.id.commit.slice(0, 7)}${suffix}`);
+    }
+    for (const failure of result?.failed ?? []) {
+      error(`清理损坏 Store 失败: ${failure.id.libName}/${failure.id.commit.slice(0, 7)}/${failure.platform ?? 'all'} - ${failure.message}`);
     }
   }
 

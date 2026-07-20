@@ -1,23 +1,26 @@
 /**
- * clean 命令 - 清理无引用库
+ * clean 命令 - 使用统一空间清单和清理计划删除 Store 内容。
  */
 import fs from 'fs/promises';
-import path from 'path';
 import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
 import { getRegistry } from '../core/registry.js';
-import * as store from '../core/store.js';
 import * as config from '../core/config.js';
-import { SHARED_PLATFORM } from '../core/platform.js';
+import { SpaceService } from '../core/space/service.js';
+import { buildUnreferencedSelectionSummary } from '../core/space/cleanup-selection.js';
+import type {
+  CleanupCandidate,
+  CleanupCandidatePlatform,
+  CleanupPlan,
+  CleanupSelection,
+  SpaceAmount,
+} from '../core/space/types.js';
 import { formatSize } from '../utils/disk.js';
-import { info, warn, success, hint, blank, separator, title, error } from '../utils/logger.js';
+import { debug, error, info, warn, success, hint, blank, separator, title } from '../utils/logger.js';
 import { withGlobalLock } from '../utils/global-lock.js';
 import { confirmAction, checkboxSelect, PROMPT_CANCELLED } from '../utils/prompt.js';
-import type { StoreEntry, LibraryInfo } from '../types/index.js';
 
-/**
- * 创建 clean 命令
- */
+/** 创建 clean 命令。 */
 export function createCleanCommand(): Command {
   return new Command('clean')
     .description('清理无引用的库')
@@ -39,57 +42,219 @@ interface CleanOptions {
   force: boolean;
 }
 
-/**
- * 清理 commit 目录和空的 library 目录
- * @param storePath Store 根路径
- * @param libName 库名
- * @param commit commit hash
- */
-async function cleanCommitDirectory(storePath: string, libName: string, commit: string): Promise<void> {
-  // 删除整个 commit 目录（包括 _shared）
-  const commitPath = path.join(storePath, libName, commit);
-  await fs.rm(commitPath, { recursive: true, force: true }).catch(() => {});
-
-  // 检查 library 目录是否为空，如果是则删除
-  const libPath = path.join(storePath, libName);
-  const entries = await fs.readdir(libPath).catch(() => []);
-  if (entries.length === 0) {
-    await fs.rm(libPath, { recursive: true, force: true }).catch(() => {});
-  }
+interface SelectionBuildResult {
+  selections: CleanupSelection[];
+  strategyName: string;
+  allowUnknownContent: boolean;
 }
 
-/**
- * 格式化无引用时间显示
- */
-function formatUnreferencedTime(entry: StoreEntry): string {
-  if (entry.unlinkedAt) {
-    const daysAgo = Math.floor((Date.now() - entry.unlinkedAt) / 86400000);
-    return `无引用 ${daysAgo} 天`;
-  }
-  // 没有 unlinkedAt，说明从未被引用过，使用 createdAt 计算
-  const createdAt = new Date(entry.createdAt).getTime();
-  const daysAgo = Math.floor((Date.now() - createdAt) / 86400000);
-  return `从未引用 (${daysAgo} 天前创建)`;
+function candidateKey(candidate: CleanupCandidate): string {
+  return JSON.stringify([candidate.id.libName, candidate.id.commit]);
 }
 
-/**
- * 清理库
- */
+function formatAmount(amount: SpaceAmount): string {
+  if (amount.quality === 'partial' && amount.bytes === 0) return '容量未知';
+  const prefix = amount.quality === 'exact' ? '' : '约 ';
+  return `${prefix}${formatSize(amount.bytes)}`;
+}
+
+function groupSelections(
+  candidates: CleanupCandidate[],
+  selectedPlatforms: Array<{ candidate: CleanupCandidate; platform?: string }>
+): CleanupSelection[] {
+  const grouped = new Map<string, { candidate: CleanupCandidate; platforms: Set<string>; all: boolean }>();
+  for (const selected of selectedPlatforms) {
+    const key = candidateKey(selected.candidate);
+    const group = grouped.get(key) ?? {
+      candidate: selected.candidate,
+      platforms: new Set<string>(),
+      all: false,
+    };
+    if (selected.platform == null) group.all = true;
+    else group.platforms.add(selected.platform);
+    grouped.set(key, group);
+  }
+  return [...grouped.values()].map(({ candidate, platforms, all }) => ({
+    id: candidate.id,
+    platforms: all || platforms.size === candidate.platforms.length ? 'all' : [...platforms],
+  }));
+}
+
+function automaticSelections(
+  candidates: CleanupCandidate[],
+  predicate: (platform: CleanupCandidatePlatform) => boolean
+): CleanupSelection[] {
+  const selected: Array<{ candidate: CleanupCandidate; platform?: string }> = [];
+  for (const candidate of candidates) {
+    const matched = candidate.platforms.filter(predicate);
+    for (const platform of matched) selected.push({ candidate, platform: platform.platform });
+    // 保留旧版孤立 LibraryInfo 的登记清理能力；有未知磁盘内容时 Planner 会安全跳过。
+    if (candidate.platforms.length === 0 && candidate.libraryRecordPresent) {
+      selected.push({ candidate });
+    }
+  }
+  return groupSelections(candidates, selected);
+}
+
+async function buildManualSelections(
+  candidates: CleanupCandidate[]
+): Promise<SelectionBuildResult | null> {
+  const targets: Array<{ candidate: CleanupCandidate; platform?: string }> = [];
+  const choices: Array<{ name: string; value: string; checked: boolean }> = [];
+
+  for (const candidate of candidates) {
+    if (candidate.platforms.length === 0) {
+      const index = targets.push({ candidate }) - 1;
+      choices.push({
+        name: `${candidate.id.libName}/${candidate.id.commit.slice(0, 7)} (登记记录或未登记目录)`,
+        value: String(index),
+        checked: false,
+      });
+      continue;
+    }
+    for (let platformIndex = 0; platformIndex < candidate.platforms.length; platformIndex++) {
+      const platform = candidate.platforms[platformIndex];
+      const index = targets.push({ candidate, platform: platform.platform }) - 1;
+      const sharedHint = platformIndex === 0 && candidate.sharedBytes > 0
+        ? `，版本共享 ${formatSize(candidate.sharedBytes)} 随最后一个平台处理`
+        : '';
+      const status = platform.referencedBy.length === 0
+        ? '无引用'
+        : `被 ${platform.referencedBy.length} 个项目使用`;
+      choices.push({
+        name: `${candidate.id.libName}/${candidate.id.commit.slice(0, 7)}/${platform.platform} ${formatSize(platform.registeredBytes)} (${status}${sharedHint})`,
+        value: String(index),
+        checked: platform.referencedBy.length === 0,
+      });
+    }
+  }
+
+  if (choices.length === 0) return null;
+  blank();
+  const selectedValues = await checkboxSelect('选择要清理的库:', choices);
+  if (selectedValues === PROMPT_CANCELLED) {
+    info('已取消');
+    return null;
+  }
+  const selectedTargets = selectedValues
+    .map((value) => targets[Number(value)])
+    .filter((target): target is { candidate: CleanupCandidate; platform?: string } => Boolean(target));
+  if (selectedTargets.length === 0) return { selections: [], strategyName: 'manual', allowUnknownContent: false };
+
+  const referenced = selectedTargets.filter((target) => {
+    if (!target.platform) return false;
+    return target.candidate.platforms
+      .find((platform) => platform.platform === target.platform)!
+      .referencedBy.length > 0;
+  });
+  if (referenced.length > 0) {
+    blank();
+    warn(`注意: ${referenced.length} 个平台仍被项目引用，删除后链接将失效`);
+    const confirmed = await confirmAction('确定继续?', false);
+    if (confirmed === PROMPT_CANCELLED || !confirmed) return null;
+  }
+
+  const selectedCandidates = new Set(selectedTargets.map((target) => candidateKey(target.candidate)));
+  const containsUnknown = candidates.some(
+    (candidate) => selectedCandidates.has(candidateKey(candidate)) && candidate.unknownChildren.length > 0
+  );
+  let allowUnknownContent = false;
+  if (containsUnknown) {
+    warn('选择中包含未登记内容，整版本删除会同时移除这些内容');
+    const confirmed = await confirmAction('确认删除选中版本中的未登记内容?', false);
+    if (confirmed === PROMPT_CANCELLED || !confirmed) return null;
+    allowUnknownContent = true;
+  }
+
+  return {
+    selections: groupSelections(candidates, selectedTargets),
+    strategyName: 'manual',
+    allowUnknownContent,
+  };
+}
+
+async function buildSelections(
+  candidates: CleanupCandidate[],
+  cleanStrategy: string,
+  unusedDays: number
+): Promise<SelectionBuildResult | null> {
+  if (cleanStrategy === 'manual') return buildManualSelections(candidates);
+  if (cleanStrategy === 'unused') {
+    const threshold = Date.now() - unusedDays * 86400000;
+    const pending = candidates.flatMap((candidate) => candidate.platforms)
+      .filter((platform) => platform.referencedBy.length === 0 && platform.unlinkedAt != null && platform.unlinkedAt >= threshold);
+    if (pending.length > 0) {
+      blank();
+      info(`无引用但尚未达到清理条件的库 (${pending.length} 个):`);
+      for (const platform of pending) {
+        const daysLeft = Math.ceil((platform.unlinkedAt! + unusedDays * 86400000 - Date.now()) / 86400000);
+        hint(`  - ${platform.platform} - 还剩 ${daysLeft} 天`);
+      }
+    }
+    return {
+      selections: automaticSelections(
+        candidates,
+        (platform) => platform.referencedBy.length === 0
+          && platform.unlinkedAt != null
+          && platform.unlinkedAt < threshold
+      ),
+      strategyName: `unused (超过 ${unusedDays} 天)`,
+      allowUnknownContent: false,
+    };
+  }
+  const unreferenced = buildUnreferencedSelectionSummary(candidates);
+  return {
+    selections: unreferenced.selections,
+    strategyName: cleanStrategy === 'capacity' ? 'capacity' : 'unreferenced',
+    allowUnknownContent: false,
+  };
+}
+
+function renderPlan(plan: CleanupPlan, strategyName: string): void {
+  blank();
+  title(`将清理 (${strategyName} 策略):`);
+  for (const group of plan.groups) {
+    const target = group.deleteKind === 'commit'
+      ? `${group.id.libName}/${group.id.commit.slice(0, 7)} (完整版本)`
+      : group.deleteKind === 'platform'
+        ? `${group.id.libName}/${group.id.commit.slice(0, 7)}/${group.platform}`
+        : group.deleteKind === 'shared'
+          ? `${group.id.libName}/${group.id.commit.slice(0, 7)}/_shared`
+        : `${group.id.libName}/${group.id.commit.slice(0, 7)} (失效记录)`;
+    info(`  - ${target} (${formatAmount(group.expectedRelease)})`);
+  }
+  for (const warning of plan.warnings) warn(`[space] ${warning}`);
+  blank();
+  info(`预计释放: ${formatAmount(plan.expectedRelease)}`);
+  debug(
+    `[space] 清理计划: plan=${plan.id}, reason=${plan.reason}, groups=${plan.groups.length}, expected=${plan.expectedRelease.bytes}, quality=${plan.expectedRelease.quality}`
+  );
+}
+
+/** 执行清理。调用方必须持有全局锁。 */
 export async function cleanLibraries(options: CleanOptions): Promise<void> {
+  const cfg = await config.load({ migrate: !options.dryRun });
+  if (!cfg) throw new Error('配置文件不存在，请先运行 tanmi-dock init');
+  if (options.dryRun && config.checkConfigVersion(cfg) === 'migrate') {
+    throw new Error('配置需要迁移；dry-run 不会修改配置，请先运行一次普通命令完成迁移');
+  }
   const registry = getRegistry();
-  await registry.load();
-
-  // 获取清理策略配置
-  const cleanStrategy = await config.get('cleanStrategy');
-  const unusedDays = (await config.get('unusedDays')) ?? 30;
-  const storePath = await store.getStorePath();
+  await registry.load({ migrate: !options.dryRun });
+  const cleanStrategy = cfg.cleanStrategy ?? 'unreferenced';
+  const unusedDays = cfg.unusedDays ?? 30;
+  const storePath = cfg.storePath;
+  const spaceService = new SpaceService(registry, storePath);
+  const executor = spaceService.createCleanupExecutor();
 
   info('扫描 Store...');
+  if (!options.dryRun) {
+    const recovered = await executor.recoverPending();
+    if (recovered > 0) info(`恢复了 ${recovered} 个中断清理记录`);
+  } else {
+    debug('[space] dry-run 跳过清理日志恢复，保证预演过程无写入');
+  }
 
-  // 元数据清理：清理无效项目和失效引用
-  // dry-run 模式下只统计不实际清理
   if (options.dryRun) {
-    // dry-run: 只统计会清理多少，不实际修改
     const projects = registry.listProjects();
     let staleProjectCount = 0;
     for (const project of projects) {
@@ -99,227 +264,72 @@ export async function cleanLibraries(options: CleanOptions): Promise<void> {
         staleProjectCount++;
       }
     }
-    if (staleProjectCount > 0) {
-      info(`将清理 ${staleProjectCount} 个无效项目记录`);
-    }
+    if (staleProjectCount > 0) info(`将清理 ${staleProjectCount} 个无效项目记录`);
   } else {
-    // 实际清理无效项目
     const staleHashes = await registry.cleanStaleProjects();
-    if (staleHashes.length > 0) {
-      info(`清理了 ${staleHashes.length} 个无效项目记录`);
-    }
-
-    // 实际清理失效引用
     const staleRefs = await registry.cleanStaleReferences();
-    if (staleRefs > 0) {
-      info(`清理了 ${staleRefs} 个失效引用`);
-    }
-
-    // 保存元数据清理结果
-    if (staleHashes.length > 0 || staleRefs > 0) {
-      await registry.save();
-    }
+    if (staleHashes.length > 0) info(`清理了 ${staleHashes.length} 个无效项目记录`);
+    if (staleRefs > 0) info(`清理了 ${staleRefs} 个失效引用`);
+    if (staleHashes.length > 0 || staleRefs > 0) await registry.save();
   }
 
-  // 获取孤立的 LibraryInfo（没有对应 StoreEntry 的库记录）
-  const orphanLibraries = registry.getOrphanLibraries();
-
-  // 根据策略获取待清理的 StoreEntry 列表
-  let toCleanStores: StoreEntry[] = [];
-  let strategyName: string;
-
-  if (cleanStrategy === 'unused') {
-    // unused 策略：基于 StoreEntry 和 unlinkedAt
-    toCleanStores = registry.getUnusedStores(unusedDays);
-    strategyName = `unused (超过 ${unusedDays} 天)`;
-
-    // 显示待清理的库
-    const pending = registry.getPendingUnusedStores(unusedDays);
-    if (pending.length > 0) {
-      blank();
-      info(`无引用但尚未达到清理条件的库 (${pending.length} 个):`);
-      for (const { entry, daysLeft } of pending) {
-        hint(`  - ${entry.libName}/${entry.commit.slice(0, 7)}/${entry.platform} - 还剩 ${daysLeft} 天`);
-      }
-    }
-  } else if (cleanStrategy === 'manual') {
-    // manual 策略：交互式选择要清理的库
-    const allStores = registry.listStores();
-
-    if (allStores.length === 0 && orphanLibraries.length === 0) {
-      success('Store 为空');
-      return;
-    }
-
-    // 构建选项列表
-    const choices = allStores.map((entry) => {
-      const key = registry.getStoreKey(entry.libName, entry.commit, entry.platform);
-      const status =
-        entry.usedBy.length === 0
-          ? '(无引用)'
-          : `(被 ${entry.usedBy.length} 个项目使用)`;
-      const size = formatSize(entry.size);
-
-      return {
-        name: `${entry.libName}/${entry.commit.slice(0, 7)}/${entry.platform} ${size} ${status}`,
-        value: key,
-        checked: entry.usedBy.length === 0, // 无引用的默认勾选
-      };
-    });
-
-    blank();
-    const selected = await checkboxSelect('选择要清理的库:', choices);
-
-    // ESC 取消
-    if (selected === PROMPT_CANCELLED) {
-      info('已取消');
-      return;
-    }
-
-    if (selected.length === 0) {
-      info('未选择任何库');
-      return;
-    }
-
-    // 警告有引用的库
-    const withRefs = selected.filter((key: string) => {
-      const entry = registry.getStore(key);
-      return entry && entry.usedBy.length > 0;
-    });
-
-    if (withRefs.length > 0) {
-      blank();
-      warn(`注意: ${withRefs.length} 个库仍被项目引用，删除后链接将失效`);
-      const confirmed = await confirmAction('确定继续?', false);
-      // ESC 取消或确认 No
-      if (confirmed === PROMPT_CANCELLED || !confirmed) {
-        info('已取消清理');
-        return;
-      }
-    }
-
-    // 将选中的转为 StoreEntry
-    for (const key of selected) {
-      const entry = registry.getStore(key);
-      if (entry) {
-        toCleanStores.push(entry);
-      }
-    }
-    strategyName = 'manual';
-  } else {
-    // unreferenced 或 capacity 策略：基于 StoreEntry 清理所有无引用库
-    toCleanStores = registry.getUnreferencedStores();
-    strategyName = cleanStrategy === 'capacity' ? 'capacity' : 'unreferenced';
-  }
-
-  // 检查是否有需要清理的内容
-  if (toCleanStores.length === 0 && orphanLibraries.length === 0) {
-    success('没有需要清理的库');
+  const summary = await spaceService.buildSnapshot('summary');
+  const candidates = spaceService.getCleanupCandidates(summary);
+  const selectionResult = await buildSelections(candidates, cleanStrategy, unusedDays);
+  if (!selectionResult) return;
+  if (selectionResult.selections.length === 0) {
+    success(cleanStrategy === 'manual' ? '未选择任何库' : '没有需要清理的库');
     return;
   }
 
-  // 计算总大小
-  let totalSize = 0;
-  for (const entry of toCleanStores) {
-    totalSize += entry.size;
+  const plan = await spaceService.buildCleanupPlan({
+    reason: cleanStrategy === 'manual'
+      ? 'manual'
+      : cleanStrategy === 'unused'
+        ? 'unused'
+        : cleanStrategy === 'capacity'
+          ? 'capacity'
+          : 'unreferenced',
+    selections: selectionResult.selections,
+    requireUnreferenced: cleanStrategy !== 'manual',
+    allowUnknownContent: selectionResult.allowUnknownContent,
+  });
+  if (plan.groups.length === 0) {
+    for (const warning of plan.warnings) warn(`[space] ${warning}`);
+    success('没有可安全清理的库');
+    return;
   }
-  for (const lib of orphanLibraries) {
-    totalSize += lib.size;
-  }
-
-  blank();
-  title(`将清理 (${strategyName} 策略):`);
-
-  // 显示待清理的 StoreEntry
-  for (const entry of toCleanStores) {
-    info(`  - ${entry.libName}/${entry.commit.slice(0, 7)}/${entry.platform} (${formatSize(entry.size)}) - ${formatUnreferencedTime(entry)}`);
-  }
-
-  // 显示待清理的孤立 LibraryInfo
-  if (orphanLibraries.length > 0) {
-    for (const lib of orphanLibraries) {
-      info(`  - ${lib.libName}/${lib.commit.slice(0, 7)} (${formatSize(lib.size)}) - 孤立记录`);
-    }
-  }
-
-  blank();
-  info(`总计释放: ${formatSize(totalSize)}`);
+  renderPlan(plan, selectionResult.strategyName);
 
   if (options.dryRun) {
     blank();
     hint('运行 tanmi-dock clean 执行清理');
     return;
   }
-
-  const cleanCount = toCleanStores.length + orphanLibraries.length;
-
   if (!options.force) {
     blank();
     const confirmed = await confirmAction(
-      `确认清理以上 ${cleanCount} 个库 (${formatSize(totalSize)})?`,
+      `确认执行计划 ${plan.id} 的 ${plan.groups.length} 项清理 (${formatAmount(plan.expectedRelease)})?`,
       false
     );
-    if (!confirmed) {
+    if (confirmed === PROMPT_CANCELLED || !confirmed) {
       info('已取消清理');
       return;
     }
   }
 
-  // 执行清理
   blank();
   separator();
-  info('正在清理...');
-
-  let cleaned = 0;
-  let freedSize = 0;
-
-  // 清理 StoreEntry
-  for (const entry of toCleanStores) {
-    try {
-      await store.remove(entry.libName, entry.commit, entry.platform);
-      const storeKey = registry.getStoreKey(entry.libName, entry.commit, entry.platform);
-      registry.removeStore(storeKey);
-
-      // 检查是否还有该库的其他平台，如果没有则清理整个 commit 目录
-      const remainingPlatforms = registry.getLibraryPlatforms(entry.libName, entry.commit);
-      if (remainingPlatforms.length === 0) {
-        // 删除 _shared 的 StoreEntry（如果存在）
-        const sharedKey = registry.getStoreKey(entry.libName, entry.commit, SHARED_PLATFORM);
-        const sharedEntry = registry.getStore(sharedKey);
-        if (sharedEntry) {
-          registry.removeStore(sharedKey);
-          freedSize += sharedEntry.size;
-        }
-        await cleanCommitDirectory(storePath, entry.libName, entry.commit);
-        // 移除 LibraryInfo
-        const libKey = registry.getLibraryKey(entry.libName, entry.commit);
-        registry.removeLibrary(libKey);
-      }
-
-      freedSize += entry.size;
-      cleaned++;
-    } catch (err) {
-      warn(`清理 ${entry.libName}/${entry.platform} 失败: ${(err as Error).message}`);
-    }
-  }
-
-  // 清理孤立的 LibraryInfo
-  for (const lib of orphanLibraries) {
-    try {
-      const libKey = registry.getLibraryKey(lib.libName, lib.commit);
-      registry.removeLibrary(libKey);
-      await cleanCommitDirectory(storePath, lib.libName, lib.commit);
-      freedSize += lib.size;
-      cleaned++;
-    } catch (err) {
-      warn(`清理孤立记录 ${lib.libName} 失败: ${(err as Error).message}`);
-    }
-  }
-
-  await registry.save();
-
+  info(`正在执行清理计划 ${plan.id}...`);
+  const result = await executor.execute(plan);
   blank();
-  success(`清理完成: 删除 ${cleaned} 个库，释放 ${formatSize(freedSize)}`);
+  if (result.status === 'completed') {
+    success(`清理完成: 删除 ${result.succeeded.length} 项，释放 ${formatAmount(result.released)}`);
+  } else {
+    warn(
+      `清理部分完成: 成功 ${result.succeeded.length} 项，失败 ${result.failed.length} 项，释放 ${formatAmount(result.released)}`
+    );
+  }
 }
 
 export default createCleanCommand;

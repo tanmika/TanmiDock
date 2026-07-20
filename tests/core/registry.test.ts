@@ -7,6 +7,9 @@ vi.mock('fs/promises', () => ({
     writeFile: vi.fn(),
     mkdir: vi.fn(),
     access: vi.fn(),
+    open: vi.fn(),
+    rename: vi.fn(),
+    rm: vi.fn(),
   },
 }));
 
@@ -26,6 +29,9 @@ describe('registry', () => {
     writeFile: ReturnType<typeof vi.fn>;
     mkdir: ReturnType<typeof vi.fn>;
     access: ReturnType<typeof vi.fn>;
+    open: ReturnType<typeof vi.fn>;
+    rename: ReturnType<typeof vi.fn>;
+    rm: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(async () => {
@@ -36,6 +42,15 @@ describe('registry', () => {
     fsMock.writeFile.mockReset();
     fsMock.mkdir.mockReset();
     fsMock.access.mockReset();
+    fsMock.open.mockReset();
+    fsMock.rename.mockReset();
+    fsMock.rm.mockReset();
+    fsMock.rm.mockResolvedValue(undefined);
+    fsMock.open.mockResolvedValue({
+      writeFile: fsMock.writeFile,
+      sync: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+    });
   });
 
   afterEach(() => {
@@ -85,6 +100,62 @@ describe('registry', () => {
       expect(registry.listProjects()).toHaveLength(1);
     });
 
+    it('should defer migrations during read-only load and apply them on a later normal load', async () => {
+      const existingRegistry = {
+        version: '1.0.0',
+        projects: {
+          project1: {
+            path: '/test',
+            configPath: '3rdparty/codepac-dep.json',
+            lastLinked: '2026-01-01',
+            platforms: ['macOS'],
+            dependencies: [],
+          },
+        },
+        libraries: {
+          'mylib:commit1': {
+            libName: 'mylib',
+            commit: 'commit1',
+            branch: 'main',
+            url: 'https://example.com/mylib.git',
+            platforms: ['macOS'],
+            size: 1024,
+            referencedBy: ['project1'],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+          },
+        },
+        stores: {
+          'mylib:commit1:macOS': {
+            libName: 'mylib',
+            commit: 'commit1',
+            platform: 'macOS',
+            branch: 'main',
+            url: 'https://example.com/mylib.git',
+            size: 1024,
+            usedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+          },
+        },
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(existingRegistry));
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+
+      expect(registry.getLibrary('mylib:commit1')?.referencedBy).toEqual(['project1']);
+      expect(registry.getStore('mylib:commit1:macOS')?.usedBy).toEqual([]);
+      expect(fsMock.rename).not.toHaveBeenCalled();
+
+      await registry.load();
+
+      expect(registry.getLibrary('mylib:commit1')?.referencedBy).toEqual([]);
+      expect(registry.getStore('mylib:commit1:macOS')?.usedBy).toEqual(['project1']);
+      expect(fsMock.rename).toHaveBeenCalled();
+    });
+
     it('should save registry', async () => {
       fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
       fsMock.writeFile.mockResolvedValue(undefined);
@@ -95,6 +166,46 @@ describe('registry', () => {
       await registry.save();
 
       expect(fsMock.writeFile).toHaveBeenCalled();
+      expect(fsMock.rename).toHaveBeenCalledWith(
+        expect.stringContaining('.tmp-'),
+        expect.stringContaining('registry.json')
+      );
+    });
+
+    it('keeps disk and memory state unchanged when atomic mutation cannot be saved', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {
+            'mylib:commit1:macOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 10,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+        })
+      );
+      fsMock.rename.mockRejectedValueOnce(new Error('rename failed'));
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+
+      await expect(
+        registry.mutateAtomically((draft) => {
+          draft.stores['mylib:commit1:macOS'].size = 20;
+        })
+      ).rejects.toThrow('rename failed');
+
+      expect(registry.getStore('mylib:commit1:macOS')?.size).toBe(10);
     });
 
     describe('hashPath', () => {
@@ -513,7 +624,12 @@ describe('registry', () => {
           lastLinked: '2026-01-05',
           platform: 'mac' as const,
           dependencies: [
-            { libName: 'mylib', commit: 'abc123', platform: 'macOS', linkedPath: '/test/project/3rdparty/mylib' },
+            {
+              libName: 'mylib',
+              commit: 'abc123',
+              platform: 'macOS',
+              linkedPath: '/test/project/3rdparty/mylib',
+            },
           ],
         };
         registry.addProject(project);

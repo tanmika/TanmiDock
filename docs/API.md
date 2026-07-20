@@ -9,6 +9,7 @@
 - [store - Store 存储操作](#store---store-存储操作)
 - [linker - 符号链接操作](#linker---符号链接操作)
 - [registry - 注册表管理](#registry---注册表管理)
+- [space - 统一空间能力](#space---统一空间能力)
 - [parser - codepac 解析器](#parser---codepac-解析器)
 - [platform - 跨平台适配](#platform---跨平台适配)
 - [transaction - 事务管理](#transaction---事务管理)
@@ -287,9 +288,67 @@ const hash = registry.hashPath('/path/to/project'); // => '1a2b3c4d5e6f'
 // 获取原始注册表对象
 const raw = registry.getRaw();
 
+// 在完整副本上批量修改；文件原子替换成功后才更新当前进程内存
+await registry.mutateAtomically((draft) => {
+  draft.stores['mylib:abc123:macOS'].size = measuredBytes;
+});
+
 // 清理过期项目（路径不存在的）
 const staleHashes = await registry.cleanStaleProjects();
 ```
+
+---
+
+## space - 统一空间能力
+
+`SpaceService` 是命令层查询空间、生成清理计划、执行空间校准和创建清理执行器的统一入口。
+
+```typescript
+const service = new SpaceService(registry, storePath);
+
+const summary = await service.buildSnapshot('summary');
+const audit = await service.buildSnapshot('audit');
+const targeted = await service.buildSnapshot('targeted', [
+  { libName: 'mylib', commit: 'abc123' },
+]);
+
+const calibrationPlan = service.buildCalibrationPlan(audit);
+const calibrationResult = await service.createCalibrationExecutor().execute(
+  calibrationPlan,
+  { deleteUnregistered: false }
+);
+```
+
+扫描模式：
+
+- `summary`：测量 Store 根目录，适用于 dashboard 和 status。
+- `targeted`：重新测量指定版本和平台，适用于清理确认。
+- `audit`：枚举磁盘与登记记录并检查差异，适用于 check。
+
+主要结果类型：
+
+```typescript
+interface SpaceAmount {
+  bytes: number;
+  basis: 'allocated' | 'logical' | 'recorded' | 'estimated';
+  quality: 'exact' | 'approximate' | 'partial' | 'stale';
+  observedAt: number;
+  reason?: string;
+}
+
+interface SpaceEstimate {
+  amount?: SpaceAmount;
+  status: 'available' | 'unknown';
+  evidence: string[];
+  warnings: string[];
+}
+```
+
+清理流程由 `buildCleanupPlan()` 生成不可变计划，再由 `CleanupExecutor.execute()` 删除文件并同步 Registry。文件删除不可逆，因此执行器使用前向恢复日志，不加入回滚型 Transaction。
+
+校准流程由 `buildCalibrationPlan()` 把容量变化、缺失登记、重复共享登记和未登记平台转换为结构化计划。`CalibrationExecutor.execute()` 在执行前重新生成审计快照；目录、容量或引用状态发生变化时拒绝使用旧计划。元数据动作通过 `RegistryManager.mutateAtomically()` 一次保存，未登记平台删除继续交给 `CleanupExecutor`，并启用平台边界保护，避免扩大为整个版本删除。
+
+`estimateDownloadSpace()` 按库、版本、平台和 `_shared` 去重使用历史登记值。`estimateMigrationSpace()` 按保留符号链接的复制规则估算目标需求。证据不足时返回 `unknown`，调用方不能转换为 `0 B`。
 
 ---
 

@@ -194,9 +194,15 @@ async function safeMoveDir(
       // 跨文件系统，只复制不删除（延迟删除以保证可回滚）
       const totalSize = progressOptions?.totalSize ?? 0;
       if (progressOptions?.onProgress && totalSize > 0) {
-        await copyDirWithProgress(sourcePath, targetPath, totalSize, progressOptions.onProgress);
+        await copyDirWithProgress(
+          sourcePath,
+          targetPath,
+          totalSize,
+          progressOptions.onProgress,
+          { preserveSymlinks: true }
+        );
       } else {
-        await copyDir(sourcePath, targetPath);
+        await copyDir(sourcePath, targetPath, { preserveSymlinks: true });
       }
       // 返回源路径，由调用方在全部成功后统一删除
       return { crossFs: true, sourcePath };
