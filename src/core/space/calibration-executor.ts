@@ -9,6 +9,7 @@ import type {
   CleanupGroupPlan,
   CleanupSelection,
   SpaceCalibrationPlan,
+  SpaceSnapshotProgress,
 } from './types.js';
 import { CleanupExecutor } from './cleanup-executor.js';
 
@@ -104,13 +105,20 @@ export class CalibrationExecutor {
    */
   async execute(
     plan: SpaceCalibrationPlan,
-    options: { deleteUnregistered: boolean }
+    options: {
+      deleteUnregistered: boolean;
+      onProgress?: (
+        stage: 'validate-plan' | 'verify-result',
+        progress: SpaceSnapshotProgress
+      ) => void;
+    }
   ): Promise<CalibrationExecutionResult> {
     debug(
       `[space] 校准执行开始: plan=${plan.id}, snapshot=${plan.snapshotId}, metadataActions=${plan.actions.length}, unregisteredChoice=${options.deleteUnregistered ? 'delete-unreferenced' : 'keep'}`
     );
     const currentSnapshot = await buildStoreSpaceSnapshot(this.registry, this.storePath, {
       mode: 'audit',
+      onProgress: (progress) => options.onProgress?.('validate-plan', progress),
     });
     const currentPlan = buildCalibrationPlan(currentSnapshot);
     if (calibrationPlanSignature(currentPlan) !== calibrationPlanSignature(plan)) {
@@ -175,6 +183,7 @@ export class CalibrationExecutor {
 
     const finalSnapshot = await buildStoreSpaceSnapshot(this.registry, this.storePath, {
       mode: 'audit',
+      onProgress: (progress) => options.onProgress?.('verify-result', progress),
     });
     debug(
       `[space] 校准执行完成: plan=${plan.id}, finalSnapshot=${finalSnapshot.id}, issues=${finalSnapshot.issues.length}, difference=${finalSnapshot.totals.differenceBytes}, metadataActions=${currentPlan.actions.length}, cleanupStatus=${cleanup?.status ?? 'skipped'}`

@@ -17,6 +17,7 @@ import type {
   ProjectSpaceReport,
   SharingSpaceReport,
   SpaceCalibrationPlan,
+  SpaceSnapshotProgress,
   StoreCommitId,
   StoreSpaceSnapshot,
 } from './types.js';
@@ -30,9 +31,10 @@ export class SpaceService {
 
   buildSnapshot(
     mode: 'summary' | 'targeted' | 'audit',
-    targets?: StoreCommitId[]
+    targets?: StoreCommitId[],
+    onProgress?: (progress: SpaceSnapshotProgress) => void
   ): Promise<StoreSpaceSnapshot> {
-    return buildStoreSpaceSnapshot(this.registry, this.storePath, { mode, targets });
+    return buildStoreSpaceSnapshot(this.registry, this.storePath, { mode, targets, onProgress });
   }
 
   getCleanupCandidates(snapshot: StoreSpaceSnapshot): CleanupCandidate[] {

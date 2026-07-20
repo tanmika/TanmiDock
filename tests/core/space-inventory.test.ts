@@ -10,6 +10,7 @@ import {
   buildStoreSpaceSnapshot,
 } from '../../src/core/space/inventory.js';
 import type { LibraryInfo, ProjectInfo, StoreEntry } from '../../src/types/index.js';
+import type { SpaceSnapshotProgress } from '../../src/core/space/types.js';
 
 function createRegistry(params: {
   stores: StoreEntry[];
@@ -74,6 +75,37 @@ describe('space inventory', () => {
     expect(snapshot.totals.registered.bytes).toBe(400);
     expect(snapshot.totals.reclaimable.bytes).toBe(400);
     expect(candidates[0].sharedBytes).toBe(300);
+  });
+
+  it('reports audit progress for every inspected commit and final measurement', async () => {
+    const root = await createStore();
+    const registry = createRegistry({
+      stores: [storeEntry('macOS', 100), storeEntry('_shared', 300)],
+    });
+    const progress: SpaceSnapshotProgress[] = [];
+
+    await buildStoreSpaceSnapshot(registry, root, {
+      mode: 'audit',
+      onProgress: (event) => progress.push(event),
+    });
+
+    expect(progress[0]).toMatchObject({
+      phase: 'inspect-commits',
+      completedCommits: 0,
+      totalCommits: 1,
+    });
+    expect(progress).toContainEqual(expect.objectContaining({
+      phase: 'inspect-commits',
+      completedCommits: 1,
+      totalCommits: 1,
+      current: { libName: 'libA', commit: 'commit-a' },
+    }));
+    expect(progress.at(-2)?.phase).toBe('measure-store');
+    expect(progress.at(-1)).toMatchObject({
+      phase: 'completed',
+      completedCommits: 1,
+      totalCommits: 1,
+    });
   });
 
   it('attributes shared content once per project and includes it in sharing savings', async () => {

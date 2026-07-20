@@ -18,6 +18,24 @@ const LOG_LEVELS: Record<LogLevel, number> = {
 
 // 当前日志级别（可通过 setLogLevel 修改）
 let currentLogLevel: LogLevel = 'info';
+let stdoutSuppressionDepth = 0;
+
+function canWriteStdout(): boolean {
+  return stdoutSuppressionDepth === 0;
+}
+
+/**
+ * 在要求标准输出保持机器可读格式的命令中，临时抑制所有日志标准输出。
+ * 错误日志仍写入标准错误，直接生成的 JSON 不受影响。
+ */
+export async function withStdoutLogsSuppressed<T>(operation: () => Promise<T>): Promise<T> {
+  stdoutSuppressionDepth++;
+  try {
+    return await operation();
+  } finally {
+    stdoutSuppressionDepth--;
+  }
+}
 
 /**
  * 设置日志级别
@@ -78,6 +96,7 @@ export function colorize(text: string, color: keyof typeof colors): string {
  * 普通信息
  */
 export function info(message: string): void {
+  if (!canWriteStdout()) return;
   console.log(message);
 }
 
@@ -85,6 +104,7 @@ export function info(message: string): void {
  * 成功信息 - 绿色 [ok]
  */
 export function success(message: string): void {
+  if (!canWriteStdout()) return;
   console.log(`${colorize('[ok]', 'green')} ${message}`);
 }
 
@@ -92,6 +112,7 @@ export function success(message: string): void {
  * 警告信息 - 黄色 [warn]
  */
 export function warn(message: string): void {
+  if (!canWriteStdout()) return;
   console.log(`${colorize('[warn]', 'yellow')} ${message}`);
 }
 
@@ -106,7 +127,7 @@ export function error(message: string): void {
  * 调试信息 - 灰色，根据日志级别输出
  */
 export function debug(message: string): void {
-  if (shouldLog('debug')) {
+  if (canWriteStdout() && shouldLog('debug')) {
     console.log(`${colorize('[debug]', 'gray')} ${message}`);
   }
 }
@@ -115,7 +136,7 @@ export function debug(message: string): void {
  * 详细信息 - 灰色，根据日志级别输出
  */
 export function verbose(message: string): void {
-  if (shouldLog('verbose')) {
+  if (canWriteStdout() && shouldLog('verbose')) {
     console.log(`${colorize('[verbose]', 'gray')} ${message}`);
   }
 }
@@ -124,7 +145,7 @@ export function verbose(message: string): void {
  * 详细 JSON 输出
  */
 export function verboseJson(label: string, data: unknown): void {
-  if (shouldLog('verbose')) {
+  if (canWriteStdout() && shouldLog('verbose')) {
     console.log(`${colorize('[verbose]', 'gray')} ${label}:`);
     console.log(JSON.stringify(data, null, 2));
   }
@@ -141,6 +162,7 @@ export function isVerbose(): boolean {
  * 提示信息 - 蓝色 [hint]
  */
 export function hint(message: string): void {
+  if (!canWriteStdout()) return;
   console.log(`${colorize('[hint]', 'blue')} ${message}`);
 }
 
@@ -148,6 +170,7 @@ export function hint(message: string): void {
  * 进度显示
  */
 export function progress(current: number, total: number, message: string): void {
+  if (!canWriteStdout()) return;
   console.log(`[${current}/${total}] ${message}`);
 }
 
@@ -155,6 +178,7 @@ export function progress(current: number, total: number, message: string): void 
  * 进度条显示
  */
 export function progressBar(current: number, total: number, width = 20): void {
+  if (!canWriteStdout()) return;
   const percent = Math.round((current / total) * 100);
   const filled = Math.round((current / total) * width);
   const empty = width - filled;
@@ -178,6 +202,7 @@ export interface TreeItem {
  * 树状结构输出
  */
 export function tree(items: TreeItem[], prefix = ''): void {
+  if (!canWriteStdout()) return;
   items.forEach((item, index) => {
     const isLast = index === items.length - 1;
     const connector = isLast ? '+-- ' : '+-- ';
@@ -200,6 +225,7 @@ export function tree(items: TreeItem[], prefix = ''): void {
  * 简单表格输出
  */
 export function table(rows: string[][], padding = 2): void {
+  if (!canWriteStdout()) return;
   if (rows.length === 0) return;
 
   // 计算每列最大宽度
@@ -221,6 +247,7 @@ export function table(rows: string[][], padding = 2): void {
  * 分隔线
  */
 export function separator(char = '-', length = 40): void {
+  if (!canWriteStdout()) return;
   console.log(char.repeat(length));
 }
 
@@ -228,6 +255,7 @@ export function separator(char = '-', length = 40): void {
  * 空行
  */
 export function blank(): void {
+  if (!canWriteStdout()) return;
   console.log();
 }
 
@@ -235,6 +263,7 @@ export function blank(): void {
  * 标题
  */
 export function title(text: string): void {
+  if (!canWriteStdout()) return;
   console.log(colorize(text, 'bold'));
 }
 
@@ -258,4 +287,5 @@ export default {
   setLogLevel,
   getLogLevel,
   colorize,
+  withStdoutLogsSuppressed,
 };

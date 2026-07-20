@@ -141,6 +141,22 @@ describe('config with fs mock', () => {
   });
 
   describe('load', () => {
+    it('should keep migration logs silent inside machine-readable output', async () => {
+      fsMock.readFile.mockResolvedValue(JSON.stringify({
+        version: '1.1.0',
+        initialized: true,
+        storePath: '/test/store',
+      }));
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const { withStdoutLogsSuppressed } = await import('../../src/utils/logger.js');
+      const { load } = await import('../../src/core/config.js');
+
+      const loaded = await withStdoutLogsSuppressed(() => load());
+
+      expect(loaded?.version).toBe('1.2.0');
+      expect(logSpy).not.toHaveBeenCalled();
+    });
+
     it('should return config when file exists', async () => {
       const mockConfig = {
         version: '1.2.0',

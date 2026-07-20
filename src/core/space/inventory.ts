@@ -17,6 +17,7 @@ import type {
   StoreCommitId,
   StoreCommitSpace,
   StoreSegmentSpace,
+  SpaceSnapshotProgress,
   StoreSpaceSnapshot,
 } from './types.js';
 import type { LibraryInfo, ProjectInfo, StoreEntry } from '../../types/index.js';
@@ -548,7 +549,11 @@ function calculateReclaimableTotal(commits: StoreCommitSpace[]): number {
 export async function buildStoreSpaceSnapshot(
   registry: RegistryManager,
   storePath: string,
-  options: { mode: 'summary' | 'targeted' | 'audit'; targets?: StoreCommitId[] }
+  options: {
+    mode: 'summary' | 'targeted' | 'audit';
+    targets?: StoreCommitId[];
+    onProgress?: (progress: SpaceSnapshotProgress) => void;
+  }
 ): Promise<StoreSpaceSnapshot> {
   const startedAt = Date.now();
   const createdAt = Date.now();
@@ -573,6 +578,12 @@ export async function buildStoreSpaceSnapshot(
         ? allCommits
         : allCommits.filter((commit) => targetKeys.has(commitMapKey(commit.id)));
     const limit = pLimit(4);
+    let completedCommits = 0;
+    options.onProgress?.({
+      phase: 'inspect-commits',
+      completedCommits,
+      totalCommits: commitsToInspect.length,
+    });
     const issueGroups = await Promise.all(
       commitsToInspect.map((commit) =>
         limit(async () => {
@@ -581,6 +592,13 @@ export async function buildStoreSpaceSnapshot(
           debug(
             `[space] 版本扫描完成: mode=${options.mode}, lib=${commit.id.libName}, commit=${commit.id.commit}, layout=${commit.layout}, state=${commit.state}, segments=${commit.segments.length}, unknownChildren=${commit.unknownChildren.length}, measured=${commit.measured?.bytes ?? 'unknown'}, issues=${commitIssues.length}`
           );
+          completedCommits++;
+          options.onProgress?.({
+            phase: 'inspect-commits',
+            completedCommits,
+            totalCommits: commitsToInspect.length,
+            current: commit.id,
+          });
           return { commitIssues, commitIgnoredArtifacts };
         })
       )
@@ -591,6 +609,11 @@ export async function buildStoreSpaceSnapshot(
     }
   }
 
+  options.onProgress?.({
+    phase: 'measure-store',
+    completedCommits: allCommits.length,
+    totalCommits: allCommits.length,
+  });
   await enrichProjectReferences(
     registry,
     allCommits,
@@ -621,6 +644,11 @@ export async function buildStoreSpaceSnapshot(
   debug(
     `[space] 快照扫描完成: snapshot=${snapshot.id}, store=${storePath}, mode=${options.mode}, commits=${allCommits.length}, physical=${physical.bytes}, registered=${registeredBytes}, difference=${snapshot.totals.differenceBytes}, reclaimable=${reclaimableBytes}, issues=${issues.length}, durationMs=${Date.now() - startedAt}, basis=${physical.basis}, quality=${physical.quality}`
   );
+  options.onProgress?.({
+    phase: 'completed',
+    completedCommits: allCommits.length,
+    totalCommits: allCommits.length,
+  });
   return snapshot;
 }
 

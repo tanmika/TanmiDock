@@ -7,6 +7,7 @@ import semver from 'semver';
 import { getConfigPath, getConfigDir, expandHome } from './platform.js';
 import { withFileLock } from '../utils/lock.js';
 import { writeTextFileAtomic } from '../utils/atomic-file.js';
+import { info } from '../utils/logger.js';
 import type { DockConfig, CleanStrategy, LogLevel, UnverifiedLocalStrategy } from '../types/index.js';
 import { DEFAULT_CONFIG, CURRENT_CONFIG_VERSION, MIN_SUPPORTED_VERSION } from '../types/index.js';
 
@@ -126,7 +127,7 @@ async function migrateConfig(config: DockConfig): Promise<DockConfig> {
         throw new Error(`无法从版本 ${version} 迁移，缺少迁移函数`);
       }
 
-      console.log(`[info] 迁移配置: ${version} → ...`);
+      info(`[info] 迁移配置: ${version} → ...`);
       current = migrateFn(current);
       version = current.version as string;
     }
@@ -134,12 +135,12 @@ async function migrateConfig(config: DockConfig): Promise<DockConfig> {
     // 保存迁移后的配置
     const migrated = current as unknown as DockConfig;
     await save(migrated);
-    console.log(`[ok] 配置已从 ${originalVersion} 迁移到 ${CURRENT_CONFIG_VERSION}`);
+    info(`[ok] 配置已从 ${originalVersion} 迁移到 ${CURRENT_CONFIG_VERSION}`);
 
     return migrated;
   } catch (err) {
     console.error(`[err] 配置迁移失败: ${(err as Error).message}`);
-    console.log('[info] 保留原配置不覆盖');
+    info('[info] 保留原配置不覆盖');
     return config;
   }
 }

@@ -95,6 +95,14 @@ export interface StoreSpaceSnapshot {
   }>;
 }
 
+/** Store 快照扫描进度。命令层可据此展示进度，空间模块不直接操作终端。 */
+export interface SpaceSnapshotProgress {
+  phase: 'inspect-commits' | 'measure-store' | 'completed';
+  completedCommits: number;
+  totalCommits: number;
+  current?: StoreCommitId;
+}
+
 export interface ProjectSpaceReport {
   projectHash: string;
   total: SpaceAmount;
