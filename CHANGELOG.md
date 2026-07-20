@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-07-20
+
 ### Added
 
 - 新增统一空间清单、目录测量、项目容量、共享收益、下载与迁移估算能力，所有结果区分实际占用、登记容量、预计释放和估算容量。
