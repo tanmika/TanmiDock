@@ -12,6 +12,7 @@ vi.mock('fs/promises', () => ({
     rename: vi.fn(),
     rm: vi.fn(),
     symlink: vi.fn(),
+    realpath: vi.fn(),
   },
 }));
 
@@ -31,6 +32,7 @@ describe('Transaction', () => {
     rename: ReturnType<typeof vi.fn>;
     rm: ReturnType<typeof vi.fn>;
     symlink: ReturnType<typeof vi.fn>;
+    realpath: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(async () => {
@@ -46,6 +48,7 @@ describe('Transaction', () => {
     fsMock.rename.mockReset();
     fsMock.rm.mockReset();
     fsMock.symlink.mockReset();
+    fsMock.realpath.mockReset();
   });
 
   afterEach(() => {
@@ -96,7 +99,7 @@ describe('Transaction', () => {
   });
 
   describe('recordOp', () => {
-    it('should record operation without persisting', async () => {
+    it('should persist operation before the filesystem change executes', async () => {
       fsMock.mkdir.mockResolvedValue(undefined);
       fsMock.writeFile.mockResolvedValue(undefined);
 
@@ -105,10 +108,9 @@ describe('Transaction', () => {
       await tx.begin();
 
       fsMock.writeFile.mockClear();
-      tx.recordOp('link', '/target/path', '/source/path');
+      await tx.recordOp('link', '/target/path', '/source/path');
 
-      // recordOp doesn't persist immediately
-      expect(fsMock.writeFile).not.toHaveBeenCalled();
+      expect(fsMock.writeFile).toHaveBeenCalledOnce();
     });
 
     it('should record multiple operations', async () => {
@@ -119,11 +121,9 @@ describe('Transaction', () => {
       const tx = new Transaction('/test/project');
       await tx.begin();
 
-      tx.recordOp('unlink', '/path1');
-      tx.recordOp('link', '/path2', '/source');
-      tx.recordOp('absorb', '/path3', '/store/path');
-
-      await tx.save();
+      await tx.recordOp('unlink', '/path1');
+      await tx.recordOp('link', '/path2', '/source');
+      await tx.recordOp('absorb', '/path3', '/store/path');
 
       const writtenContent = JSON.parse(fsMock.writeFile.mock.calls.slice(-1)[0][1]);
       expect(writtenContent.operations).toHaveLength(3);
@@ -142,10 +142,101 @@ describe('Transaction', () => {
       const tx = new Transaction('/test/project');
       await tx.begin();
 
-      tx.recordOp('link', '/target', '/source');
+      await tx.recordOp('link', '/target', '/source');
       await tx.save();
 
-      expect(fsMock.writeFile).toHaveBeenCalledTimes(2); // begin + save
+      expect(fsMock.writeFile).toHaveBeenCalledTimes(3); // begin + recordOp + save
+    });
+
+    it('should serialize concurrent saves and keep the newest transaction snapshot', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project');
+      await tx.begin();
+
+      let releaseFirstWrite!: () => void;
+      const firstWriteBlocked = new Promise<void>((resolve) => {
+        releaseFirstWrite = resolve;
+      });
+      fsMock.writeFile.mockClear();
+      fsMock.rename.mockClear();
+      fsMock.writeFile.mockImplementationOnce(() => firstWriteBlocked).mockResolvedValue(undefined);
+
+      const firstRecord = tx.recordOp('unlink', '/path1');
+      await vi.waitFor(() => expect(fsMock.writeFile).toHaveBeenCalledTimes(1));
+
+      const secondRecord = tx.recordOp('unlink', '/path2');
+      await Promise.resolve();
+      expect(fsMock.writeFile).toHaveBeenCalledTimes(1);
+
+      releaseFirstWrite();
+      await Promise.all([firstRecord, secondRecord]);
+
+      expect(fsMock.writeFile).toHaveBeenCalledTimes(2);
+      const latestSnapshot = JSON.parse(fsMock.writeFile.mock.calls[1][1]);
+      expect(latestSnapshot.operations).toHaveLength(2);
+      expect(latestSnapshot.operations.map((op: { target: string }) => op.target)).toEqual([
+        '/path1',
+        '/path2',
+      ]);
+    });
+
+    it('should continue saving after a queued persistence failure', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      fsMock.rm.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project');
+      await tx.begin();
+
+      fsMock.writeFile.mockClear();
+      fsMock.rename.mockClear();
+      fsMock.rename.mockRejectedValueOnce(new Error('first persistence failed'));
+
+      await expect(tx.recordOp('unlink', '/path1')).rejects.toThrow('first persistence failed');
+      await expect(tx.recordOp('unlink', '/path2')).resolves.toBeUndefined();
+
+      expect(fsMock.writeFile).toHaveBeenCalledTimes(2);
+      const recoveredSnapshot = JSON.parse(fsMock.writeFile.mock.calls[1][1]);
+      expect(recoveredSnapshot.operations.map((op: { target: string }) => op.target)).toEqual([
+        '/path1',
+        '/path2',
+      ]);
+    });
+
+    it('should return the insertion index for concurrent operation records', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project');
+      await tx.begin();
+
+      let releaseFirstWrite!: () => void;
+      const firstWriteBlocked = new Promise<void>((resolve) => {
+        releaseFirstWrite = resolve;
+      });
+      fsMock.writeFile.mockClear();
+      fsMock.writeFile.mockImplementationOnce(() => firstWriteBlocked).mockResolvedValue(undefined);
+
+      const firstRecord = tx.recordOperation({
+        type: 'materialize',
+        target: '/project/first',
+      });
+      await vi.waitFor(() => expect(fsMock.writeFile).toHaveBeenCalledTimes(1));
+      const secondRecord = tx.recordOperation({
+        type: 'materialize',
+        target: '/project/second',
+      });
+
+      releaseFirstWrite();
+      await expect(Promise.all([firstRecord, secondRecord])).resolves.toEqual([0, 1]);
     });
   });
 
@@ -161,6 +252,86 @@ describe('Transaction', () => {
       await tx.commit();
 
       expect(fsMock.unlink).toHaveBeenCalled();
+    });
+
+    it('should remove materialization backup and temp paths on commit', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project');
+      await tx.begin();
+      await tx.recordOperation({
+        type: 'materialize',
+        target: '/project/dependencies',
+        source: '/store/lib/commit/_shared/dependencies',
+        backup: '/project/.dependencies.backup',
+        temp: '/project/.dependencies.temp',
+      });
+      await tx.markCompleted(tx.getLastOperationIndex());
+
+      await tx.commit();
+
+      expect(fsMock.rm).toHaveBeenCalledWith('/project/.dependencies.backup', {
+        recursive: true,
+        force: true,
+      });
+      expect(fsMock.rm).toHaveBeenCalledWith('/project/.dependencies.temp', {
+        recursive: true,
+        force: true,
+      });
+    });
+
+    it('should persist committed state before removing materialization artifacts', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project');
+      await tx.begin();
+      await tx.recordOperation({
+        type: 'materialize',
+        target: '/project/dependencies',
+        source: '/store/lib/commit/_shared/dependencies',
+        backup: '/project/.dependencies.backup',
+        temp: '/project/.dependencies.temp',
+      });
+      await tx.markCompleted(tx.getLastOperationIndex());
+
+      fsMock.writeFile.mockClear();
+      fsMock.rename.mockClear();
+      fsMock.rm.mockClear();
+      await tx.commit();
+
+      const committedLog = JSON.parse(fsMock.writeFile.mock.calls[0][1]);
+      expect(committedLog.status).toBe('committed');
+      expect(fsMock.rename.mock.invocationCallOrder[0]).toBeLessThan(
+        fsMock.rm.mock.invocationCallOrder[0]
+      );
+    });
+
+    it('should restore pending state when committed status cannot be persisted', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project');
+      await tx.begin();
+      fsMock.rename.mockRejectedValueOnce(new Error('cannot persist committed status'));
+
+      await expect(tx.commit()).rejects.toThrow('cannot persist committed status');
+      expect(tx.getStatus()).toBe('pending');
+
+      await expect(tx.rollback()).resolves.toEqual([]);
+      expect(tx.getStatus()).toBe('rolledback');
     });
   });
 
@@ -237,9 +408,74 @@ describe('Transaction', () => {
       expect(tx).not.toBeNull();
       expect(tx!.id).toBe('pending1');
     });
+
+    it('should finalize committed transactions without rolling back project content', async () => {
+      const committedLog = {
+        id: 'committed-materialize',
+        startTime: '2024-01-01T00:00:00Z',
+        projectPath: '/test/project',
+        operations: [
+          {
+            type: 'materialize',
+            target: '/project/dependencies',
+            source: '/store/lib/commit/_shared/dependencies',
+            backup: '/project/.dependencies.backup',
+            temp: '/project/.dependencies.temp',
+            completed: true,
+          },
+        ],
+        status: 'committed',
+      };
+      fsMock.readdir.mockResolvedValue(['committed-materialize.json']);
+      fsMock.readFile.mockResolvedValue(JSON.stringify(committedLog));
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = await Transaction.findPending();
+
+      expect(tx).toBeNull();
+      expect(fsMock.rm).toHaveBeenCalledWith('/project/.dependencies.backup', {
+        recursive: true,
+        force: true,
+      });
+      expect(fsMock.rm).toHaveBeenCalledWith('/project/.dependencies.temp', {
+        recursive: true,
+        force: true,
+      });
+      expect(fsMock.unlink).toHaveBeenCalledWith(
+        '/mock/.tanmi-dock/transactions/committed-materialize.json'
+      );
+      expect(fsMock.symlink).not.toHaveBeenCalled();
+    });
   });
 
   describe('rollback', () => {
+    it('should refuse to roll back a committed transaction', async () => {
+      const committedLog = {
+        id: 'committed-no-rollback',
+        startTime: '2024-01-01T00:00:00Z',
+        projectPath: '/test/project',
+        operations: [
+          {
+            type: 'materialize',
+            target: '/project/dependencies',
+            source: '/store/lib/commit/_shared/dependencies',
+            completed: true,
+          },
+        ],
+        status: 'committed',
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(committedLog));
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = await Transaction.recover('committed-no-rollback');
+
+      await expect(tx!.rollback()).rejects.toThrow('已提交，拒绝回滚项目内容');
+      expect(fsMock.rm).not.toHaveBeenCalled();
+      expect(fsMock.symlink).not.toHaveBeenCalled();
+    });
+
     it('should rollback link operation by removing symlink', async () => {
       const mockLog = {
         id: 'rollback1',
@@ -260,6 +496,40 @@ describe('Transaction', () => {
 
       expect(errors).toHaveLength(0);
       expect(fsMock.unlink).toHaveBeenCalledWith('/target/link');
+    });
+
+    it('should remove a link wrapper directory created by the failed transaction', async () => {
+      const mockLog = {
+        id: 'rollback-link-wrapper',
+        startTime: '2024-01-01T00:00:00Z',
+        projectPath: '/test/project',
+        operations: [
+          {
+            type: 'link',
+            target: '/project/libParent',
+            source: '/store/libParent/commit',
+            targetExisted: false,
+            completed: true,
+          },
+        ],
+        status: 'pending',
+      };
+      fsMock.readdir.mockResolvedValue(['rollback-link-wrapper.json']);
+      fsMock.readFile.mockResolvedValue(JSON.stringify(mockLog));
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = await Transaction.findPending();
+      const errors = await tx!.rollback();
+
+      expect(errors).toEqual([]);
+      expect(fsMock.rm).toHaveBeenCalledWith('/project/libParent', {
+        recursive: true,
+        force: true,
+      });
     });
 
     it('should rollback unlink operation by recreating symlink', async () => {
@@ -327,6 +597,46 @@ describe('Transaction', () => {
       await tx!.rollback();
 
       expect(fsMock.rm).toHaveBeenCalledWith('/store/newlib', { recursive: true, force: true });
+    });
+
+    it('should restore materialized link from backup after an interrupted replacement', async () => {
+      const mockLog = {
+        id: 'rollback-materialize',
+        startTime: '2024-01-01T00:00:00Z',
+        projectPath: '/test/project',
+        operations: [
+          {
+            type: 'materialize',
+            target: '/project/dependencies',
+            source: '/store/lib/commit/_shared/dependencies',
+            backup: '/project/.dependencies.backup',
+            temp: '/project/.dependencies.temp',
+            completed: false,
+          },
+        ],
+        status: 'pending',
+      };
+      fsMock.readdir.mockResolvedValue(['rollback-materialize.json']);
+      fsMock.readFile.mockResolvedValue(JSON.stringify(mockLog));
+      fsMock.lstat.mockResolvedValue({ isSymbolicLink: () => true });
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = await Transaction.findPending();
+      const errors = await tx!.rollback();
+
+      expect(errors).toHaveLength(0);
+      expect(fsMock.rm).toHaveBeenCalledWith('/project/dependencies', {
+        recursive: true,
+        force: true,
+      });
+      expect(fsMock.rename).toHaveBeenCalledWith(
+        '/project/.dependencies.backup',
+        '/project/dependencies'
+      );
     });
 
     it('should skip incomplete operations during rollback', async () => {

@@ -3,6 +3,7 @@
  */
 import path from 'path';
 import fs from 'fs/promises';
+import crypto from 'crypto';
 import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
 import * as config from '../core/config.js';
@@ -56,6 +57,11 @@ import { selectPlatforms, parsePlatformArgs, selectOption, selectOptionalConfigs
 import type { SelectOptionalConfigsOptions } from '../utils/prompt.js';
 import pLimit from 'p-limit';
 import { EXIT_CODES } from '../utils/exit-codes.js';
+import {
+  assertPathOutsideStore,
+  isMaterializedStoreDirectory,
+  prepareWritableDirectory,
+} from '../core/store-write-protection.js';
 
 /**
  * 创建 link 命令
@@ -1060,7 +1066,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 dependency, requestedPlatforms, configVars
               );
               clearSatisfiedAutoUnavailablePlatforms(registry, dependency, satisfiedRequested);
-              tx.recordOp('link', localPath, linkedCommitPath);
+            await tx.recordOp('link', localPath, linkedCommitPath);
               await linker.linkLib(localPath, linkedCommitPath, allExisting);
               await ensureLinkedRegistryState(
                 dependency.libName,
@@ -1087,6 +1093,9 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
             projectHash,
             isLinkedGeneral
           );
+        if (isLinkedGeneral) {
+          generalLibs.add(dependency.libName);
+        }
           break;
         }
 
@@ -1099,10 +1108,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
           const isRelinkGeneral = await resolveLibraryGeneralState(dependency, requestedPlatforms, configVars);
 
           if (isRelinkGeneral) {
-            tx.recordOp('unlink', localPath);
+          await tx.recordOp('unlink', localPath);
             await linker.unlink(localPath);
             const sharedPath = path.join(relinkCommitPath, '_shared');
-            tx.recordOp('link', localPath, sharedPath);
+          await tx.recordOp('link', localPath, sharedPath);
             await linker.linkGeneral(localPath, sharedPath);
             await ensureLinkedRegistryState(
               dependency.libName,
@@ -1156,9 +1165,9 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               break;
             }
 
-            tx.recordOp('unlink', localPath);
+          await tx.recordOp('unlink', localPath);
             await linker.unlink(localPath);
-            tx.recordOp('link', localPath, relinkCommitPath);
+          await tx.recordOp('link', localPath, relinkCommitPath);
             await linker.linkLib(localPath, relinkCommitPath, relinkExisting);
             await ensureLinkedRegistryState(
               dependency.libName,
@@ -1190,7 +1199,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
 
           if (isReplaceGeneral) {
             const sharedPath = path.join(replaceCommitPath, '_shared');
-            tx.recordOp('replace', localPath, sharedPath);
+          await tx.recordOp('replace', localPath, sharedPath);
             await linker.linkGeneral(localPath, sharedPath);
             savedBytes += replaceSize;
             await ensureLinkedRegistryState(
@@ -1245,7 +1254,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               break;
             }
 
-            tx.recordOp('replace', localPath, replaceCommitPath);
+          await tx.recordOp('replace', localPath, replaceCommitPath);
             await linker.linkLib(localPath, replaceCommitPath, replaceExisting);
             savedBytes += replaceSize;
             await ensureLinkedRegistryState(
@@ -1315,7 +1324,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
             name: `  移入 Store`, total: absorbSize, showSpeed: true,
           });
 
-          tx.recordOp('absorb', storeCommitPath, localPath);
+        await tx.recordOp('absorb', storeCommitPath, localPath);
           let progressStarted = false;
           const absorbResult = await store.absorbLib(
             localPath, finalPlatforms, dependency.libName, dependency.commit, {
@@ -1368,7 +1377,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               absorbLinkPlatforms = [...absorbLinkPlatforms, ...absorbSupplementResult.downloaded];
             }
 
-            tx.recordOp('link', localPath, storeCommitPath);
+          await tx.recordOp('link', localPath, storeCommitPath);
             await linker.linkLib(localPath, storeCommitPath, absorbLinkPlatforms);
 
             for (const platform of absorbLinkPlatforms) {
@@ -1391,7 +1400,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 break;
               }
               const { GENERAL_PLATFORM } = await import('../core/platform.js');
-              tx.recordOp('link', localPath, sharedPath);
+            await tx.recordOp('link', localPath, sharedPath);
               await linker.linkGeneral(localPath, sharedPath);
 
               const storeKey = registry.getStoreKey(dependency.libName, dependency.commit, GENERAL_PLATFORM);
@@ -1494,7 +1503,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               clearSatisfiedAutoUnavailablePlatforms(registry, dependency, assessment.satisfiedRequested);
               const filteredDownloaded = assessment.downloadedRequested;
               if (filteredDownloaded.length > 0) {
-                tx.recordOp('absorb', linkNewCommitPath, downloadResult.libDir);
+              await tx.recordOp('absorb', linkNewCommitPath, downloadResult.libDir);
                 const linkNewAbsorbResult = await store.absorbLib(
                   downloadResult.libDir, filteredDownloaded, dependency.libName, dependency.commit
                 );
@@ -1518,7 +1527,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
 
           if (isLinkNewGeneral) {
             const sharedPath = path.join(linkNewCommitPath, '_shared');
-            tx.recordOp('link', localPath, sharedPath);
+          await tx.recordOp('link', localPath, sharedPath);
             await linker.linkGeneral(localPath, sharedPath);
             await ensureLinkedRegistryState(
               dependency.libName,
@@ -1559,7 +1568,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
             }
             break;
           } else {
-            tx.recordOp('link', localPath, linkNewCommitPath);
+          await tx.recordOp('link', localPath, linkNewCommitPath);
             await linker.linkLib(localPath, linkNewCommitPath, linkNewExisting);
             await ensureLinkedRegistryState(
               dependency.libName,
@@ -1659,7 +1668,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                   };
                 }
                 pLog.info(`${dependency.libName} 所有平台已存在，直接链接...`);
-                tx.recordOp('link', localPath, storeCommitPath);
+              await tx.recordOp('link', localPath, storeCommitPath);
                 await linker.linkLib(localPath, storeCommitPath, existing);
                 await ensureLinkedRegistryState(
                   dependency.libName,
@@ -1739,10 +1748,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                     platforms: [GENERAL_PLATFORM],
                     isGeneral: true,
                   });
-                  tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
+                  await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
                   await store.absorbGeneral(downloadResult.libDir, dependency.libName, dependency.commit);
                   const sharedPath = path.join(storeCommitPath, '_shared');
-                  tx.recordOp('link', localPath, sharedPath);
+                  await tx.recordOp('link', localPath, sharedPath);
                   await linker.linkGeneral(localPath, sharedPath);
                   await ensureLinkedRegistryState(
                     dependency.libName,
@@ -1776,7 +1785,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 }
 
                 if (filteredDownloaded.length > 0) {
-                  tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
+                await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
                   const downloadAbsorbResult = await store.absorbLib(
                     downloadResult.libDir, filteredDownloaded, dependency.libName, dependency.commit
                   );
@@ -1799,7 +1808,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                   };
                 }
 
-                tx.recordOp('link', localPath, storeCommitPath);
+              await tx.recordOp('link', localPath, storeCommitPath);
                 await linker.linkLib(localPath, storeCommitPath, linkPlatforms);
                 await ensureLinkedRegistryState(
                   dependency.libName,
@@ -1911,7 +1920,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
 
       for (const action of actions) {
         await processAction(action, nestedContext, configPath, thirdPartyDir, {
-          tx, registry, projectHash, projectRoot, dryRun, download, yes,
+          tx, registry, projectHash, projectRoot, storePath, dryRun, download, yes,
           gitLightweightDownload, skipActions: new Set(params.skipActions ?? []),
           generalLibs, downloadedLibs, nestedLinkedDeps,
         });
@@ -1920,7 +1929,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
 
     // 10. 同步 cache 文件
     for (const cacheConfigPath of cacheConfigPaths) {
-      await syncCacheFile(cacheConfigPath);
+    await syncCacheFile(cacheConfigPath, storePath, dryRun);
     }
 
     // 11. 构建返回结果
@@ -2705,7 +2714,10 @@ export async function classifyLinkStatus(
       case 'linked': return 'linked';
       case 'wrong_link':
       case 'broken_link': return 'relink';
-      case 'directory': return 'replace';
+      case 'directory':
+        return (await isMaterializedStoreDirectory(localPath, expectedTarget))
+          ? 'linked'
+          : 'replace';
       case 'missing':
       default: return 'link_new';
     }
@@ -3018,7 +3030,7 @@ async function supplementMissingPlatforms(
         const storePath = await store.getStorePath();
         const storeCommitPath = path.join(storePath, dependency.libName, dependency.commit);
 
-        tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
+        await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
         const supplementAbsorbResult = await store.absorbLib(
           downloadResult.libDir,
           downloaded,
@@ -3136,25 +3148,75 @@ function getStatusKey(status: DependencyStatus): StatsKey {
  * 同步配置文件到 cache 目录
  * 使 cmake 的 checkValid.js 检测能够通过
  */
-async function syncCacheFile(configPath: string): Promise<void> {
+async function syncCacheFile(configPath: string, storePath: string, dryRun = false): Promise<void> {
   const configDir = path.dirname(configPath);
   const cacheDir = path.join(configDir, '.cache');
   const configFileName = path.basename(configPath);
   const cachePath = path.join(cacheDir, configFileName);
+  const tempCachePath = path.join(
+    cacheDir,
+    `.${configFileName}.tanmi-dock-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`
+  );
+  let tempCacheCreated = false;
 
+  debug(
+    `[link-cache] 同步检查: config=${configPath}, cache=${cachePath}, store=${storePath}, dryRun=${dryRun}`
+  );
+  if (dryRun) {
+    debug(`[link-cache] 预演跳过写入: config=${configPath}, cache=${cachePath}`);
+    return;
+  }
   try {
+    await assertPathOutsideStore(cacheDir, storePath, 'sync-action-cache-directory');
     // 确保 .cache 目录存在
     await fs.mkdir(cacheDir, { recursive: true });
 
-    // 复制配置文件到 cache
-    await fs.copyFile(configPath, cachePath);
+    // 文件级符号链接必须先删除链接本身，避免 copyFile 跟随链接覆盖 Store。
+    try {
+      const cacheStat = await fs.lstat(cachePath);
+      if (cacheStat.isDirectory()) {
+        throw new Error(`cache 目标是目录: ${cachePath}`);
+      }
+      if (cacheStat.isSymbolicLink()) {
+        const previousTarget = await fs.readlink(cachePath).catch(() => '(unreadable)');
+        await fs.unlink(cachePath);
+        debug(
+          `[link-cache] 已移除旧 cache 符号链接: cache=${cachePath}, previousTarget=${previousTarget}`
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+
+    await assertPathOutsideStore(cachePath, storePath, 'sync-action-cache-file');
+    const tempHandle = await fs.open(tempCachePath, 'wx');
+    await tempHandle.close();
+    tempCacheCreated = true;
+    await fs.copyFile(configPath, tempCachePath);
+    try {
+      await fs.rename(tempCachePath, cachePath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST' && code !== 'EPERM') throw err;
+      await fs.rm(cachePath, { force: true });
+      await fs.rename(tempCachePath, cachePath);
+    }
 
     if (process.env.VERBOSE) {
       info(`已同步 cache: ${configFileName} -> ${path.relative(configDir, cachePath)}`);
     }
+    debug(`[link-cache] 同步完成: config=${configPath}, cache=${cachePath}, state=written`);
   } catch (err) {
     // cache 同步失败不应阻塞主流程，仅警告
     warn(`cache 同步失败: ${configFileName} -> ${path.relative(configDir, cachePath)}: ${(err as Error).message}`);
+  } finally {
+    if (tempCacheCreated) {
+      await fs.rm(tempCachePath, { force: true }).catch((err) => {
+        debug(
+          `[link-cache] 临时文件清理失败: temp=${tempCachePath}, message=${(err as Error).message}`
+        );
+      });
+    }
   }
 }
 
@@ -3178,6 +3240,7 @@ interface ProcessActionOptions {
   registry: ReturnType<typeof getRegistry>;
   projectHash: string;
   projectRoot: string;  // 项目根目录，用于计算 linkedPath
+  storePath: string;
   dryRun: boolean;
   download: boolean;
   yes: boolean;
@@ -3273,7 +3336,21 @@ async function processAction(
   // 5. 合并变量
   const mergedVars = { ...context.vars, ...vars };
 
-  // 6. 处理这些依赖（targetDir 指定嵌套依赖的目标目录）
+  // 6. 写入前分别保护配置目录和目标目录。
+  const configPreparation = await prepareWritableDirectory(path.dirname(plan.nestedConfigPath), {
+    projectRoot: options.projectRoot,
+    storePath: options.storePath,
+    reason: `action-config:${plan.actionName ?? 'unnamed'}:depth-${context.depth}`,
+    transaction: options.tx,
+    dryRun: options.dryRun,
+  });
+  const targetPreparation = await prepareWritableDirectory(plan.nestedTargetDir, {
+    projectRoot: options.projectRoot,
+    storePath: options.storePath,
+    reason: `action-target:${plan.actionName ?? 'unnamed'}:depth-${context.depth}`,
+    transaction: options.tx,
+    dryRun: options.dryRun,
+  });
   await linkNestedDependencies(dependencies, {
     targetDir: plan.nestedTargetDir,
     nestedConfigPath: plan.nestedConfigPath,
@@ -3283,7 +3360,7 @@ async function processAction(
   });
 
   // 同步嵌套配置文件的 cache（兼容 checkValid.js 检测）
-  await syncCacheFile(plan.nestedConfigPath);
+  await syncCacheFile(plan.nestedConfigPath, options.storePath, options.dryRun);
 
   // 7. 递归处理嵌套 actions（如果没有 disable_action）
   if (!plan.parsed.disableAction && nestedActions.length > 0) {
@@ -3301,6 +3378,13 @@ async function processAction(
   } else if (plan.parsed.disableAction && nestedActions.length > 0) {
     info(`${indent}  跳过后续嵌套 action: name=${plan.actionName ?? '(未命名)'}, 原因=disable_action`);
   }
+
+  const materializedPaths = [
+    ...new Set([...configPreparation.materializedPaths, ...targetPreparation.materializedPaths]),
+  ];
+  debug(
+    `${indent}CodePac action 完成: name=${plan.actionName ?? '(未命名)'}, dependencies=${dependencies.length}, nestedActions=${nestedActions.length}, materialized=${materializedPaths.join(',') || 'none'}, output=${plan.nestedTargetDir}`
+  );
 }
 
 function formatActionPlatforms(platforms: string[] | undefined): string {
@@ -3386,6 +3470,7 @@ async function resolveLocalAndAbsorb(
       }
     }
   }
+
 }
 
 /**
@@ -3404,6 +3489,10 @@ async function linkNestedDependencies(
   const { targetDir: nestedTargetDir, context, options, indent } = params;
   const { tx, registry, projectHash, projectRoot, dryRun, download, generalLibs, downloadedLibs, nestedLinkedDeps } = options;
   const { platforms, vars } = context;
+
+  if (!dryRun) {
+    await assertPathOutsideStore(nestedTargetDir, options.storePath, 'link-nested-dependencies');
+  }
 
   for (const dep of dependencies) {
     const localPath = path.join(nestedTargetDir, dep.libName);
@@ -3547,7 +3636,7 @@ async function linkNestedDependencies(
 
               if (assessment.downloadedRequested.length > 0) {
                 // 有平台内容 → 吸收平台目录，重新分类为平台库
-                tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
+                await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
                 const nestedAbsorbResult = await store.absorbLib(
                   downloadResult.libDir,
                   assessment.downloadedRequested,
@@ -3613,7 +3702,7 @@ async function linkNestedDependencies(
             const allPlatforms = [...existingPlatforms, ...supplementResult.downloaded];
             linkedPlatforms = allPlatforms;
             if (!dryRun) {
-              tx.recordOp('link', localPath, storeCommitPath);
+              await tx.recordOp('link', localPath, storeCommitPath);
               await linker.linkLib(localPath, storeCommitPath, allPlatforms);
             }
 
@@ -3668,7 +3757,7 @@ async function linkNestedDependencies(
 
       if (isGeneral) {
         const sharedPath = path.join(storeCommitPath, '_shared');
-        tx.recordOp('link', localPath, sharedPath);
+        await tx.recordOp('link', localPath, sharedPath);
         await linker.linkGeneral(localPath, sharedPath);
         await ensureLinkedRegistryState(
           dep.libName,
@@ -3711,7 +3800,7 @@ async function linkNestedDependencies(
           success(`${indent}  ${dep.libName} - 补充平台 [${supplementResult.downloaded.join(', ')}]`);
         }
 
-        tx.recordOp('link', localPath, storeCommitPath);
+        await tx.recordOp('link', localPath, storeCommitPath);
         await linker.linkLib(localPath, storeCommitPath, allPlatforms);
         await ensureLinkedRegistryState(
           dep.libName,
@@ -3793,11 +3882,11 @@ async function linkNestedDependencies(
             platforms: [GENERAL_PLATFORM],
             isGeneral: true,
           });
-          tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
+          await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
           await store.absorbGeneral(downloadResult.libDir, dep.libName, dep.commit);
 
           const sharedPath = path.join(storeCommitPath, '_shared');
-          tx.recordOp('link', localPath, sharedPath);
+          await tx.recordOp('link', localPath, sharedPath);
           await linker.linkGeneral(localPath, sharedPath);
           await ensureLinkedRegistryState(
             dep.libName,
@@ -3824,7 +3913,7 @@ async function linkNestedDependencies(
           }
         } else if (assessment.downloadedRequested.length > 0) {
           // 平台库处理
-          tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
+          await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
           const nestedAbsorbResult = await store.absorbLib(
             downloadResult.libDir,
             assessment.downloadedRequested,
@@ -3833,7 +3922,7 @@ async function linkNestedDependencies(
           );
           await registerNestedLibraries(nestedAbsorbResult.nestedLibraries, projectHash);
 
-          tx.recordOp('link', localPath, storeCommitPath);
+          await tx.recordOp('link', localPath, storeCommitPath);
           await linker.linkLib(localPath, storeCommitPath, assessment.downloadedRequested);
           await ensureLinkedRegistryState(
             dep.libName,

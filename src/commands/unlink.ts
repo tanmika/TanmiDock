@@ -12,6 +12,7 @@ import * as linker from '../core/linker.js';
 import { shrinkHome } from '../core/platform.js';
 import { info, warn, success, error, hint, blank, separator, debug } from '../utils/logger.js';
 import { withGlobalLock } from '../utils/global-lock.js';
+import { removeMaterializationMarker } from '../core/store-write-protection.js';
 
 /**
  * 创建 unlink 命令
@@ -146,6 +147,14 @@ export async function unlinkProject(projectPath: string, options: UnlinkOptions)
       } catch (err) {
         warn(`${dep.libName} 还原失败: ${(err as Error).message}`);
       }
+    }
+
+    try {
+      if (await removeMaterializationMarker(dep.localPath)) {
+        info(`${dep.libName} (${dep.commit.slice(0, 7)}) - 项目副本已解除管理`);
+      }
+    } catch (err) {
+      warn(`${dep.libName} 项目副本标记移除失败: ${(err as Error).message}`);
     }
   }
 

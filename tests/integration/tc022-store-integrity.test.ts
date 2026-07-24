@@ -590,6 +590,51 @@ describe('TC-022: Store 完整性校验', () => {
       expect(result.corrupted).toContain('macOS');
       expect(result.valid).toHaveLength(0);
     });
+
+    it('真实修改平台库 _shared 后仍应清除并重新下载', async () => {
+      env = await createTestEnv();
+      const libName = 'libSharedActuallyCorrupted';
+      const commit = 'sharedcorrupted1234567890123456789012345';
+
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['macOS'],
+        includeIntegrity: true,
+      });
+      await createProjectConfig(env, [{ libName, commit }]);
+
+      const sharedDir = path.join(env.storeDir, libName, commit, '_shared');
+      await fs.writeFile(
+        path.join(sharedDir, 'tampered.txt'),
+        'unexpected Store modification',
+        'utf-8'
+      );
+      const downloadSpy = await mockDownloadToTemp(env, libName, ['macOS'], undefined, {
+        'fresh-shared.h': '// fresh shared header',
+      });
+      const warnSpy = vi.spyOn(logger, 'warn');
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], download: true, yes: true },
+        env,
+        env.projectDir
+      );
+
+      expect(downloadSpy).toHaveBeenCalledOnce();
+      await expect(fs.access(path.join(sharedDir, 'tampered.txt'))).rejects.toThrow();
+      await expect(fs.access(path.join(sharedDir, 'fresh-shared.h'))).resolves.toBeUndefined();
+      expect(
+        warnSpy.mock.calls.some(([message]) => String(message).includes('_shared: 完整性校验失败'))
+      ).toBe(true);
+
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      const storeMod = await import('../../src/core/store.js');
+      const actualIntegrity = await storeMod.captureIntegrity(libName, commit, '_shared');
+      const sharedEntry = await getStoreEntry(env, libName, commit, '_shared');
+      expect(sharedEntry).toMatchObject(actualIntegrity);
+    });
   });
 
   // ============ S-4: check --integrity 报告缺记录 ============

@@ -35,6 +35,57 @@ function rewriteSymlinkTarget(linkTarget: string, options: CopyDirOptions): stri
   return path.join(path.resolve(rewrite.destinationRoot), relative);
 }
 
+interface PreservedSymlinkSpec {
+  target: string;
+  type?: 'junction' | 'file';
+}
+
+async function getPreservedSymlinkSpec(
+  sourcePath: string,
+  options: CopyDirOptions,
+  originalTarget?: string
+): Promise<PreservedSymlinkSpec> {
+  const linkTarget = originalTarget ?? (await fs.readlink(sourcePath));
+  const rewrittenTarget = rewriteSymlinkTarget(linkTarget, options);
+
+  if (process.platform !== 'win32') {
+    return { target: rewrittenTarget };
+  }
+
+  let targetStat: Awaited<ReturnType<typeof fs.stat>>;
+  try {
+    targetStat = await fs.stat(sourcePath);
+  } catch (err) {
+    // 断开的链接无法判断目录类型，保留旧行为并交给系统创建。
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { target: rewrittenTarget };
+    }
+    throw err;
+  }
+  if (targetStat.isDirectory()) {
+    // Windows 的目录链接使用 junction，避免依赖开发者模式或管理员权限。
+    const junctionTarget = path.isAbsolute(rewrittenTarget)
+      ? rewrittenTarget
+      : path.resolve(path.dirname(sourcePath), rewrittenTarget);
+    return { target: junctionTarget, type: 'junction' };
+  }
+
+  return { target: rewrittenTarget, type: 'file' };
+}
+
+async function copyPreservedSymlink(
+  sourcePath: string,
+  destinationPath: string,
+  options: CopyDirOptions
+): Promise<void> {
+  const spec = await getPreservedSymlinkSpec(sourcePath, options);
+  if (spec.type) {
+    await fs.symlink(spec.target, destinationPath, spec.type);
+  } else {
+    await fs.symlink(spec.target, destinationPath);
+  }
+}
+
 function fileType(stat: Awaited<ReturnType<typeof fs.lstat>>): string {
   if (stat.isSymbolicLink()) return 'symbolic-link';
   if (stat.isDirectory()) return 'directory';
@@ -66,8 +117,7 @@ export async function copyDir(
       await copyDir(srcPath, destPath, options);
     } else if (preserveSymlinks && entry.isSymbolicLink()) {
       // 保持符号链接
-      const linkTarget = await fs.readlink(srcPath);
-      await fs.symlink(rewriteSymlinkTarget(linkTarget, options), destPath);
+      await copyPreservedSymlink(srcPath, destPath, options);
     } else {
       await fs.copyFile(srcPath, destPath);
     }
@@ -101,11 +151,8 @@ export async function copyDirWithProgress(
       if (entry.isDirectory()) {
         await copyRecursive(srcPath, destPath);
       } else if (options.preserveSymlinks && entry.isSymbolicLink()) {
-        const [linkTarget, linkStat] = await Promise.all([
-          fs.readlink(srcPath),
-          fs.lstat(srcPath),
-        ]);
-        await fs.symlink(rewriteSymlinkTarget(linkTarget, options), destPath);
+        const linkStat = await fs.lstat(srcPath);
+        await copyPreservedSymlink(srcPath, destPath, options);
         copiedBytes += linkStat.size;
         onProgress?.(copiedBytes, totalSize);
       } else {
@@ -149,9 +196,15 @@ export async function verifyCopiedDirectory(
         fs.readlink(destinationPath),
       ]);
       const expectedTarget = options.preserveSymlinks
-        ? rewriteSymlinkTarget(sourceTarget, options)
+        ? (await getPreservedSymlinkSpec(sourcePath, options, sourceTarget)).target
         : sourceTarget;
-      return destinationTarget === expectedTarget
+      const comparableDestination = process.platform === 'win32'
+        ? path.toNamespacedPath(path.resolve(destinationTarget)).toLowerCase()
+        : destinationTarget;
+      const comparableExpected = process.platform === 'win32'
+        ? path.toNamespacedPath(path.resolve(expectedTarget)).toLowerCase()
+        : expectedTarget;
+      return comparableDestination === comparableExpected
         ? null
         : `符号链接目标不一致: ${destinationPath}`;
     }

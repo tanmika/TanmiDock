@@ -10,6 +10,7 @@ vi.mock('fs/promises', () => ({
     readdir: vi.fn(),
     copyFile: vi.fn(),
     stat: vi.fn(),
+    lstat: vi.fn(),
     readlink: vi.fn(),
     symlink: vi.fn(),
     rm: vi.fn(),
@@ -22,6 +23,7 @@ describe('fs-utils', () => {
     readdir: ReturnType<typeof vi.fn>;
     copyFile: ReturnType<typeof vi.fn>;
     stat: ReturnType<typeof vi.fn>;
+    lstat: ReturnType<typeof vi.fn>;
     readlink: ReturnType<typeof vi.fn>;
     symlink: ReturnType<typeof vi.fn>;
     rm: ReturnType<typeof vi.fn>;
@@ -35,13 +37,14 @@ describe('fs-utils', () => {
     fsMock.readdir.mockReset();
     fsMock.copyFile.mockReset();
     fsMock.stat.mockReset();
+    fsMock.lstat.mockReset();
     fsMock.readlink.mockReset();
     fsMock.symlink.mockReset();
     fsMock.rm.mockReset();
   });
 
   afterEach(() => {
-    vi.clearAllMocks();
+    vi.restoreAllMocks();
   });
 
   describe('copyDir', () => {
@@ -80,6 +83,55 @@ describe('fs-utils', () => {
 
       expect(fsMock.readlink).toHaveBeenCalledWith('/src/link');
       expect(fsMock.symlink).toHaveBeenCalledWith('/target', '/dest/link');
+    });
+
+    it('should preserve directory links as junctions on Windows', async () => {
+      vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.readdir.mockResolvedValue([
+        { name: 'link', isDirectory: () => false, isSymbolicLink: () => true },
+      ]);
+      fsMock.readlink.mockResolvedValue('../target');
+      fsMock.stat.mockResolvedValue({ isDirectory: () => true });
+      fsMock.symlink.mockResolvedValue(undefined);
+
+      const { copyDir } = await import('../../src/utils/fs-utils.js');
+      await copyDir('C:\\src', 'C:\\dest', { preserveSymlinks: true });
+
+      expect(fsMock.symlink).toHaveBeenCalledWith(
+        path.resolve('C:\\src', '../target'),
+        path.join('C:\\dest', 'link'),
+        'junction'
+      );
+    });
+
+    it('should verify the absolute junction target produced on Windows', async () => {
+      vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+      const directoryStat = {
+        isSymbolicLink: () => false,
+        isDirectory: () => true,
+        isFile: () => false,
+      };
+      const linkStat = {
+        isSymbolicLink: () => true,
+        isDirectory: () => false,
+        isFile: () => false,
+      };
+      fsMock.lstat.mockImplementation(async (targetPath: string) =>
+        targetPath.endsWith('link') ? linkStat : directoryStat
+      );
+      fsMock.readdir.mockResolvedValue(['link']);
+      fsMock.readlink.mockImplementation(async (targetPath: string) =>
+        targetPath.startsWith('/src') ? '../target' : path.resolve('/src', '../target')
+      );
+      fsMock.stat.mockResolvedValue({ isDirectory: () => true });
+
+      const { verifyCopiedDirectory } = await import('../../src/utils/fs-utils.js');
+      const result = await verifyCopiedDirectory('/src', '/dest', {
+        preserveSymlinks: true,
+      });
+
+      expect(result).toEqual({ valid: true });
     });
 
     it('should copy symlink as file when preserveSymlinks is false', async () => {

@@ -3,20 +3,31 @@
  * 支持 link 操作的原子性，中断后可恢复
  */
 import fs from 'fs/promises';
+import { lstatSync } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { getConfigDir } from './platform.js';
+import { debug, warn } from '../utils/logger.js';
 
 /**
  * 操作类型
  */
-export type OperationType = 'link' | 'unlink' | 'move' | 'absorb' | 'replace' | 'download';
+export type OperationType =
+  | 'link'
+  | 'unlink'
+  | 'move'
+  | 'absorb'
+  | 'replace'
+  | 'download'
+  | 'materialize';
 
 export interface Operation {
   type: OperationType;
   target: string;
   source?: string;
   backup?: string;
+  temp?: string;
+  targetExisted?: boolean;
   completed: boolean;
 }
 
@@ -29,6 +40,11 @@ export interface TransactionLog {
   projectPath: string;
   operations: Operation[];
   status: 'pending' | 'committed' | 'rolledback';
+}
+
+interface StoredTransactionLog {
+  log: TransactionLog;
+  logPath: string;
 }
 
 /**
@@ -52,12 +68,22 @@ function generateTransactionId(): string {
   return crypto.randomBytes(8).toString('hex');
 }
 
+function transactionPathsEqual(left: string, right: string): boolean {
+  const resolvedLeft = path.resolve(left);
+  const resolvedRight = path.resolve(right);
+  if (process.platform === 'win32') {
+    return resolvedLeft.toLowerCase() === resolvedRight.toLowerCase();
+  }
+  return resolvedLeft === resolvedRight;
+}
+
 /**
  * 事务管理器
  */
 export class Transaction {
   private log: TransactionLog;
   private logPath: string;
+  private saveQueue: Promise<void>;
   readonly id: string;
 
   /**
@@ -74,6 +100,7 @@ export class Transaction {
       status: 'pending',
     };
     this.logPath = getTransactionPath(id);
+    this.saveQueue = Promise.resolve();
   }
 
   /**
@@ -83,6 +110,7 @@ export class Transaction {
     const tx = Object.create(Transaction.prototype) as Transaction;
     tx.log = log;
     tx.logPath = logPath;
+    tx.saveQueue = Promise.resolve();
     (tx as { id: string }).id = log.id;
     return tx;
   }
@@ -93,7 +121,7 @@ export class Transaction {
   async begin(): Promise<void> {
     const txDir = getTransactionDir();
     await fs.mkdir(txDir, { recursive: true });
-    await fs.writeFile(this.logPath, JSON.stringify(this.log, null, 2), 'utf-8');
+    await this.save();
   }
 
   /**
@@ -109,7 +137,21 @@ export class Transaction {
    * 查找第一个未完成事务
    */
   static async findPending(): Promise<Transaction | null> {
-    const pending = await Transaction.getPendingTransactions();
+    const storedLogs = await Transaction.readStoredLogs();
+    for (const stored of storedLogs) {
+      if (stored.log.status !== 'committed') continue;
+      const committedTx = Transaction.fromLog(stored.log, stored.logPath);
+      const cleanupErrors = await committedTx.finalizeCommitted();
+      if (cleanupErrors.length > 0) {
+        warn(
+          `[transaction] 已提交事务清理未完成: transaction=${stored.log.id}, errors=${cleanupErrors.join(' | ')}`
+        );
+      }
+    }
+
+    const pending = storedLogs
+      .map((stored) => stored.log)
+      .filter((log) => log.status === 'pending');
     if (pending.length === 0) return null;
     const log = pending[0];
     const logPath = getTransactionPath(log.id);
@@ -134,8 +176,13 @@ export class Transaction {
    * 获取所有未完成事务
    */
   static async getPendingTransactions(): Promise<TransactionLog[]> {
+    const storedLogs = await Transaction.readStoredLogs();
+    return storedLogs.map((stored) => stored.log).filter((log) => log.status === 'pending');
+  }
+
+  private static async readStoredLogs(): Promise<StoredTransactionLog[]> {
     const txDir = getTransactionDir();
-    const pending: TransactionLog[] = [];
+    const logs: StoredTransactionLog[] = [];
 
     try {
       const files = await fs.readdir(txDir);
@@ -144,9 +191,7 @@ export class Transaction {
         try {
           const content = await fs.readFile(path.join(txDir, file), 'utf-8');
           const log = JSON.parse(content) as TransactionLog;
-          if (log.status === 'pending') {
-            pending.push(log);
-          }
+          logs.push({ log, logPath: path.join(txDir, file) });
         } catch {
           // 忽略损坏的日志文件
         }
@@ -155,15 +200,16 @@ export class Transaction {
       // 目录不存在
     }
 
-    return pending;
+    return logs;
   }
 
   /**
    * 记录操作（执行前调用）
    */
-  async recordOperation(op: Omit<Operation, 'completed'>): Promise<void> {
-    this.log.operations.push({ ...op, completed: false });
+  async recordOperation(op: Omit<Operation, 'completed'>): Promise<number> {
+    const operationIndex = this.log.operations.push({ ...op, completed: false }) - 1;
     await this.save();
+    return operationIndex;
   }
 
   /**
@@ -172,8 +218,19 @@ export class Transaction {
    * @param target 目标路径
    * @param source 来源路径（可选）
    */
-  recordOp(type: OperationType, target: string, source?: string): void {
-    this.log.operations.push({ type, target, source, completed: true });
+  async recordOp(type: OperationType, target: string, source?: string): Promise<void> {
+    let targetExisted: boolean | undefined;
+    if (type === 'link') {
+      try {
+        lstatSync(target);
+        targetExisted = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        targetExisted = false;
+      }
+    }
+    this.log.operations.push({ type, target, source, targetExisted, completed: true });
+    await this.save();
   }
 
   /**
@@ -199,22 +256,73 @@ export class Transaction {
   async commit(): Promise<void> {
     this.log.status = 'committed';
     try {
-      await fs.unlink(this.logPath);
-    } catch {
-      // 日志已删除
+      await this.save();
+    } catch (err) {
+      this.log.status = 'pending';
+      throw err;
     }
+    debug(`[transaction] 提交状态已保存: transaction=${this.id}, state=committed`);
+
+    const cleanupErrors = await this.finalizeCommitted();
+    if (cleanupErrors.length > 0) {
+      warn(
+        `[transaction] 提交完成，事务产物将在下次运行继续清理: transaction=${this.id}, errors=${cleanupErrors.join(' | ')}`
+      );
+    }
+  }
+
+  /**
+   * 清理已经提交事务遗留的物化备份。此阶段只删除事务专属产物，
+   * 不再回滚项目目录，因此进程中断后可以安全重试。
+   */
+  private async finalizeCommitted(): Promise<string[]> {
+    const errors: string[] = [];
+    for (const op of this.log.operations) {
+      if (op.type !== 'materialize') continue;
+      for (const artifact of [op.backup, op.temp]) {
+        if (!artifact) continue;
+        try {
+          await fs.rm(artifact, { recursive: true, force: true });
+          debug(`[transaction] 已提交事务产物清理完成: transaction=${this.id}, target=${artifact}`);
+        } catch (err) {
+          const message = `清理 ${artifact} 失败: ${(err as Error).message}`;
+          errors.push(message);
+          warn(`[transaction] ${message}, transaction=${this.id}`);
+        }
+      }
+    }
+
+    if (errors.length === 0) {
+      try {
+        await fs.unlink(this.logPath);
+        debug(`[transaction] 已提交事务日志清理完成: transaction=${this.id}`);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          errors.push(`删除事务日志失败: ${(err as Error).message}`);
+        }
+      }
+    }
+    return errors;
   }
 
   /**
    * 回滚事务
    */
   async rollback(): Promise<string[]> {
+    if (this.log.status === 'committed') {
+      throw new Error(`事务 ${this.id} 已提交，拒绝回滚项目内容`);
+    }
+    if (this.log.status === 'rolledback') {
+      return [];
+    }
+
     const errors: string[] = [];
 
     // 逆序回滚已完成的操作
     for (let i = this.log.operations.length - 1; i >= 0; i--) {
       const op = this.log.operations[i];
-      if (!op.completed) continue;
+      // materialize 在替换链接前就持久化，进程可能在标记完成前中断。
+      if (!op.completed && op.type !== 'materialize') continue;
 
       try {
         await this.rollbackOperation(op);
@@ -223,7 +331,7 @@ export class Transaction {
       }
     }
 
-    this.log.status = 'rolledback';
+    this.log.status = errors.length === 0 ? 'rolledback' : 'pending';
     await this.save();
 
     // 回滚完成后删除日志
@@ -244,6 +352,11 @@ export class Transaction {
   private async rollbackOperation(op: Operation): Promise<void> {
     switch (op.type) {
       case 'link':
+        if (op.targetExisted === false) {
+          await fs.rm(op.target, { recursive: true, force: true });
+          debug(`[transaction] 新建链接容器回滚完成: transaction=${this.id}, target=${op.target}`);
+          break;
+        }
         // 删除创建的符号链接
         try {
           const stat = await fs.lstat(op.target);
@@ -303,6 +416,51 @@ export class Transaction {
           // 目录不存在
         }
         break;
+
+      case 'materialize': {
+        const backupExists = op.backup
+          ? await fs
+              .lstat(op.backup)
+              .then(() => true)
+              .catch(() => false)
+          : false;
+
+        if (backupExists && op.backup) {
+          await fs.rm(op.target, { recursive: true, force: true });
+          await fs.rename(op.backup, op.target);
+          debug(
+            `[transaction] 物化回滚完成: transaction=${this.id}, target=${op.target}, restored=backup`
+          );
+        } else if (op.source) {
+          let originalLinkPresent = false;
+          try {
+            const stat = await fs.lstat(op.target);
+            if (stat.isSymbolicLink()) {
+              const actualSource = await fs.realpath(op.target);
+              originalLinkPresent = transactionPathsEqual(actualSource, op.source);
+            }
+          } catch {
+            originalLinkPresent = false;
+          }
+
+          if (!originalLinkPresent) {
+            await fs.rm(op.target, { recursive: true, force: true });
+            await fs.symlink(
+              op.source,
+              op.target,
+              process.platform === 'win32' ? 'junction' : 'dir'
+            );
+          }
+          debug(
+            `[transaction] 物化回滚完成: transaction=${this.id}, target=${op.target}, restored=source`
+          );
+        }
+
+        if (op.temp) {
+          await fs.rm(op.temp, { recursive: true, force: true });
+        }
+        break;
+      }
     }
   }
 
@@ -310,7 +468,21 @@ export class Transaction {
    * 保存事务日志
    */
   async save(): Promise<void> {
-    await fs.writeFile(this.logPath, JSON.stringify(this.log, null, 2), 'utf-8');
+    const snapshot = JSON.stringify(this.log, null, 2);
+    const persist = async (): Promise<void> => {
+      const tempPath = `${this.logPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await fs.writeFile(tempPath, snapshot, 'utf-8');
+        await fs.rename(tempPath, this.logPath);
+      } catch (err) {
+        await fs.rm(tempPath, { force: true }).catch(() => {});
+        throw err;
+      }
+    };
+
+    const queuedSave = this.saveQueue.then(persist, persist);
+    this.saveQueue = queuedSave.catch(() => {});
+    await queuedSave;
   }
 
   /**

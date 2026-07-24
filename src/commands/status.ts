@@ -27,6 +27,7 @@ import { info, warn, success, hint, blank, separator, title, colorize, tree as p
 import { selectWithCancel, PROMPT_CANCELLED } from '../utils/prompt.js';
 import { findSubmoduleConfigs } from '../utils/git.js';
 import type { TreeItem } from '../utils/logger.js';
+import { isMaterializedStoreDirectory } from '../core/store-write-protection.js';
 
 interface ManualRuleStatus {
   key: string;
@@ -181,6 +182,7 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
   // 加载注册表
   const registry = getRegistry();
   await registry.load();
+  const statusStorePath = await store.getStorePath();
 
   const projectInfo = registry.getProject(registry.hashPath(normalizedPath));
   const registeredPath = normalizedPath;
@@ -232,7 +234,10 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
   const unlinkedList: string[] = [];
 
   for (const dep of dependencies) {
-    const linkStatus = await checkLinkStatus(dep.localPath);
+    const linkStatus = await checkLinkStatus(
+      dep.localPath,
+      path.join(statusStorePath, dep.libName, dep.commit, '_shared')
+    );
 
     if (linkStatus.isLinked) {
       if (linkStatus.isValid) {
@@ -286,7 +291,10 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
         );
 
         for (const dep of subDeps) {
-          const linkStatus = await checkLinkStatus(dep.localPath);
+          const linkStatus = await checkLinkStatus(
+            dep.localPath,
+            path.join(statusStorePath, dep.libName, dep.commit, '_shared')
+          );
 
           if (linkStatus.isLinked) {
             if (linkStatus.isValid) {
@@ -722,7 +730,10 @@ interface LinkStatus {
 /**
  * 检查目录的链接状态
  */
-async function checkLinkStatus(localPath: string): Promise<LinkStatus> {
+async function checkLinkStatus(
+  localPath: string,
+  expectedGeneralSource?: string
+): Promise<LinkStatus> {
   try {
     await fs.access(localPath);
   } catch {
@@ -733,6 +744,13 @@ async function checkLinkStatus(localPath: string): Promise<LinkStatus> {
   if (isTopLevelLink) {
     const isValid = await linker.isValidLink(localPath);
     return { isLinked: true, isValid, reason: '' };
+  }
+
+  if (
+    expectedGeneralSource &&
+    (await isMaterializedStoreDirectory(localPath, expectedGeneralSource))
+  ) {
+    return { isLinked: true, isValid: true, reason: '' };
   }
 
   try {

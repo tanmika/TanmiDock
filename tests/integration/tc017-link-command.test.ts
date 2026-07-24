@@ -19,6 +19,7 @@ import path from 'path';
 import fs from 'fs/promises';
 import * as codepac from '../../src/core/codepac.js';
 import * as logger from '../../src/utils/logger.js';
+import { getDirectoryIntegrity } from '../../src/utils/fs-utils.js';
 import {
   createTestEnv,
   createMockStoreDataV2,
@@ -869,6 +870,912 @@ describe('TC-017: link 命令测试', () => {
   });
 
   describe('S-2.2.5: action 嵌套依赖损坏 Store', () => {
+    it('should keep parent shared Store immutable when nested action writes through a shared folder', async () => {
+      env = await createTestEnv();
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      const config = await import('../../src/core/config.js');
+      await config.set('sharedSymlinkFolders', true);
+
+      const parentLib = {
+        libName: 'libParentWithNestedAction',
+        commit: 'parentnestedaction1234567890123456789012',
+      };
+      const nestedLib = {
+        libName: 'libChildFromSharedFolder',
+        commit: 'childsharedfolder123456789012345678901',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const parentSharedDir = path.join(
+        env.storeDir,
+        parentLib.libName,
+        parentLib.commit,
+        '_shared'
+      );
+      const parentDependenciesDir = path.join(parentSharedDir, 'dependencies');
+
+      await createMockStoreDataV2(env, {
+        ...parentLib,
+        platforms: ['macOS'],
+      });
+      await createMockStoreDataV2(env, {
+        ...nestedLib,
+        platforms: ['macOS'],
+        sharedFiles: {
+          'child-shared.h': '// child shared header',
+        },
+      });
+
+      await fs.mkdir(parentDependenciesDir, { recursive: true });
+      const nestedConfigPath = path.join(parentDependenciesDir, 'codepac-dep.json');
+      const nestedConfigContent = JSON.stringify(
+        {
+          version: '1.0.0',
+          vars: {},
+          repos: {
+            common: [
+              {
+                url: `https://github.com/test/${nestedLib.libName}.git`,
+                commit: nestedLib.commit,
+                branch: 'main',
+                dir: nestedLib.libName,
+              },
+            ],
+          },
+        },
+        null,
+        2
+      );
+      await fs.writeFile(nestedConfigPath, nestedConfigContent, 'utf-8');
+      const sourceCacheDir = path.join(parentDependenciesDir, '.cache');
+      const sourceCachePath = path.join(sourceCacheDir, 'codepac-dep.json');
+      await fs.mkdir(sourceCacheDir, { recursive: true });
+      await fs.symlink(nestedConfigPath, sourceCachePath);
+
+      const parentIntegrityBefore = await getDirectoryIntegrity(parentSharedDir);
+      const registryBefore = await loadRegistry(env);
+      registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`] = {
+        ...registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`],
+        ...parentIntegrityBefore,
+      };
+      await saveRegistry(env, registryBefore);
+
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${parentLib.libName}.git`,
+                  commit: parentLib.commit,
+                  branch: 'main',
+                  dir: parentLib.libName,
+                },
+              ],
+            },
+            actions: {
+              common: [
+                {
+                  name: 'installChildFromSharedFolder',
+                  command: `codepac install ${nestedLib.libName} --configdir ${parentLib.libName}/dependencies`,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      const downloadSpy = vi.spyOn(codepac, 'downloadToTemp');
+      const warnSpy = vi.spyOn(logger, 'warn');
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      const projectDependenciesDir = path.join(thirdPartyDir, parentLib.libName, 'dependencies');
+      expect((await fs.lstat(projectDependenciesDir)).isSymbolicLink()).toBe(false);
+      await verifySymlink(
+        path.join(projectDependenciesDir, nestedLib.libName, 'macOS'),
+        path.join(env.storeDir, nestedLib.libName, nestedLib.commit, 'macOS')
+      );
+      await expect(
+        fs.access(path.join(projectDependenciesDir, nestedLib.libName, 'child-shared.h'))
+      ).resolves.toBeUndefined();
+      await expect(
+        fs.access(path.join(projectDependenciesDir, '.cache', 'codepac-dep.json'))
+      ).resolves.toBeUndefined();
+      expect(
+        (
+          await fs.lstat(path.join(projectDependenciesDir, '.cache', 'codepac-dep.json'))
+        ).isSymbolicLink()
+      ).toBe(false);
+      await expect(
+        fs.access(path.join(parentDependenciesDir, nestedLib.libName))
+      ).rejects.toThrow();
+      expect((await fs.lstat(sourceCachePath)).isSymbolicLink()).toBe(true);
+      await expect(fs.readFile(nestedConfigPath, 'utf-8')).resolves.toBe(nestedConfigContent);
+      expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrityBefore);
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      expect(downloadSpy).not.toHaveBeenCalled();
+      expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrityBefore);
+      await expect(
+        fs.access(path.join(env.storeDir, parentLib.libName, parentLib.commit, 'macOS'))
+      ).resolves.toBeUndefined();
+      expect(
+        warnSpy.mock.calls.some(([message]) => String(message).includes('完整性校验失败'))
+      ).toBe(false);
+
+      const registryAfter = await loadRegistry(env);
+      expect(
+        registryAfter.stores[`${parentLib.libName}:${parentLib.commit}:_shared`]
+      ).toMatchObject(parentIntegrityBefore);
+    });
+
+    it('should preserve copied shared folders when sharedSymlinkFolders is disabled', async () => {
+      env = await createTestEnv();
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      const config = await import('../../src/core/config.js');
+      await config.set('sharedSymlinkFolders', false);
+
+      const parentLib = {
+        libName: 'libParentWithCopiedSharedFolder',
+        commit: 'parentcopiedshared123456789012345678901',
+      };
+      const nestedLib = {
+        libName: 'libChildFromCopiedSharedFolder',
+        commit: 'childcopiedshared1234567890123456789012',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const parentSharedDir = path.join(
+        env.storeDir,
+        parentLib.libName,
+        parentLib.commit,
+        '_shared'
+      );
+      const parentDependenciesDir = path.join(parentSharedDir, 'dependencies');
+
+      await createMockStoreDataV2(env, { ...parentLib, platforms: ['macOS'] });
+      await createMockStoreDataV2(env, { ...nestedLib, platforms: ['macOS'] });
+      await fs.mkdir(parentDependenciesDir, { recursive: true });
+      await fs.writeFile(
+        path.join(parentDependenciesDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${nestedLib.libName}.git`,
+                  commit: nestedLib.commit,
+                  branch: 'main',
+                  dir: nestedLib.libName,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+      const parentIntegrityBefore = await getDirectoryIntegrity(parentSharedDir);
+      const registryBefore = await loadRegistry(env);
+      registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`] = {
+        ...registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`],
+        ...parentIntegrityBefore,
+      };
+      await saveRegistry(env, registryBefore);
+
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${parentLib.libName}.git`,
+                  commit: parentLib.commit,
+                  branch: 'main',
+                  dir: parentLib.libName,
+                },
+              ],
+            },
+            actions: {
+              common: [
+                {
+                  name: 'installChildFromCopiedFolder',
+                  command: `codepac install ${nestedLib.libName} --configdir ${parentLib.libName}/dependencies`,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      for (let run = 0; run < 2; run++) {
+        await runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        );
+      }
+
+      const projectDependenciesDir = path.join(thirdPartyDir, parentLib.libName, 'dependencies');
+      expect((await fs.lstat(projectDependenciesDir)).isSymbolicLink()).toBe(false);
+      await verifySymlink(
+        path.join(projectDependenciesDir, nestedLib.libName, 'macOS'),
+        path.join(env.storeDir, nestedLib.libName, nestedLib.commit, 'macOS')
+      );
+      expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrityBefore);
+      await expect(
+        fs.access(path.join(parentDependenciesDir, nestedLib.libName))
+      ).rejects.toThrow();
+    });
+
+    it('should protect separate action config and target directories backed by parent Store', async () => {
+      env = await createTestEnv();
+
+      const parentLib = {
+        libName: 'libParentWithSplitActionDirs',
+        commit: 'parentsplitaction12345678901234567890123',
+      };
+      const nestedLib = {
+        libName: 'libChildFromSplitActionDirs',
+        commit: 'childsplitaction123456789012345678901234',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const parentSharedDir = path.join(
+        env.storeDir,
+        parentLib.libName,
+        parentLib.commit,
+        '_shared'
+      );
+      const storeConfigDir = path.join(parentSharedDir, 'action-config');
+      const storeTargetDir = path.join(parentSharedDir, 'action-output');
+
+      await createMockStoreDataV2(env, {
+        ...parentLib,
+        platforms: ['macOS'],
+      });
+      await createMockStoreDataV2(env, {
+        ...nestedLib,
+        platforms: ['macOS'],
+      });
+      await fs.mkdir(storeConfigDir, { recursive: true });
+      await fs.mkdir(storeTargetDir, { recursive: true });
+      await fs.writeFile(path.join(storeTargetDir, 'seed.txt'), 'source seed', 'utf-8');
+      await fs.writeFile(
+        path.join(storeConfigDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${nestedLib.libName}.git`,
+                  commit: nestedLib.commit,
+                  branch: 'main',
+                  dir: nestedLib.libName,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      const parentIntegrityBefore = await getDirectoryIntegrity(parentSharedDir);
+      const registryBefore = await loadRegistry(env);
+      registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`] = {
+        ...registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`],
+        ...parentIntegrityBefore,
+      };
+      await saveRegistry(env, registryBefore);
+
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${parentLib.libName}.git`,
+                  commit: parentLib.commit,
+                  branch: 'main',
+                  dir: parentLib.libName,
+                },
+              ],
+            },
+            actions: {
+              common: [
+                {
+                  name: 'installChildIntoSeparateTarget',
+                  command: `codepac install ${nestedLib.libName} --configdir ${parentLib.libName}/action-config --targetdir ${parentLib.libName}/action-output`,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      const projectParentDir = path.join(thirdPartyDir, parentLib.libName);
+      const projectConfigDir = path.join(projectParentDir, 'action-config');
+      const projectTargetDir = path.join(projectParentDir, 'action-output');
+      expect((await fs.lstat(projectConfigDir)).isSymbolicLink()).toBe(false);
+      expect((await fs.lstat(projectTargetDir)).isSymbolicLink()).toBe(false);
+      await expect(
+        fs.access(path.join(projectConfigDir, '.cache', 'codepac-dep.json'))
+      ).resolves.toBeUndefined();
+      await verifySymlink(
+        path.join(projectTargetDir, nestedLib.libName, 'macOS'),
+        path.join(env.storeDir, nestedLib.libName, nestedLib.commit, 'macOS')
+      );
+      await expect(fs.readFile(path.join(projectTargetDir, 'seed.txt'), 'utf-8')).resolves.toBe(
+        'source seed'
+      );
+      await expect(fs.access(path.join(storeConfigDir, '.cache'))).rejects.toThrow();
+      await expect(fs.access(path.join(storeTargetDir, nestedLib.libName))).rejects.toThrow();
+      expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrityBefore);
+    });
+
+    it('should keep a General parent Store immutable across repeated nested actions', async () => {
+      env = await createTestEnv();
+
+      const parentLib = {
+        libName: 'libGeneralParentWithAction',
+        commit: 'generalparentaction123456789012345678901',
+      };
+      const nestedLib = {
+        libName: 'libChildFromGeneralParent',
+        commit: 'childgeneralparent1234567890123456789012',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const parentSharedDir = path.join(
+        env.storeDir,
+        parentLib.libName,
+        parentLib.commit,
+        '_shared'
+      );
+      const parentDependenciesDir = path.join(parentSharedDir, 'dependencies');
+
+      await createMockGeneralStoreData(env, parentLib.libName, parentLib.commit, {
+        registerInRegistry: true,
+      });
+      await createMockStoreDataV2(env, {
+        ...nestedLib,
+        platforms: ['macOS'],
+      });
+      await fs.mkdir(parentDependenciesDir, { recursive: true });
+      await fs.writeFile(
+        path.join(parentDependenciesDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${nestedLib.libName}.git`,
+                  commit: nestedLib.commit,
+                  branch: 'main',
+                  dir: nestedLib.libName,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      const parentIntegrityBefore = await getDirectoryIntegrity(parentSharedDir);
+      const registryBefore = await loadRegistry(env);
+      registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:general`] = {
+        ...registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:general`],
+        ...parentIntegrityBefore,
+      };
+      await saveRegistry(env, registryBefore);
+
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${parentLib.libName}.git`,
+                  commit: parentLib.commit,
+                  branch: 'main',
+                  dir: parentLib.libName,
+                },
+              ],
+            },
+            actions: {
+              common: [
+                {
+                  name: 'installChildFromGeneralParent',
+                  command: `codepac install ${nestedLib.libName} --configdir ${parentLib.libName}/dependencies`,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+      const downloadSpy = vi.spyOn(codepac, 'downloadToTemp');
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      const projectParentDir = path.join(thirdPartyDir, parentLib.libName);
+      const nestedPlatformLink = path.join(
+        projectParentDir,
+        'dependencies',
+        nestedLib.libName,
+        'macOS'
+      );
+      expect((await fs.lstat(projectParentDir)).isSymbolicLink()).toBe(false);
+      await expect(
+        fs.access(path.join(projectParentDir, '.tanmi-dock-materialized.json'))
+      ).resolves.toBeUndefined();
+      await verifySymlink(
+        nestedPlatformLink,
+        path.join(env.storeDir, nestedLib.libName, nestedLib.commit, 'macOS')
+      );
+
+      await runCommand(
+        'link',
+        {
+          platform: ['macOS'],
+          yes: true,
+          download: false,
+          skipAction: ['installChildFromGeneralParent'],
+        },
+        env,
+        env.projectDir
+      );
+
+      expect((await fs.lstat(projectParentDir)).isSymbolicLink()).toBe(false);
+      await verifySymlink(
+        nestedPlatformLink,
+        path.join(env.storeDir, nestedLib.libName, nestedLib.commit, 'macOS')
+      );
+      expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrityBefore);
+
+      const registryAfter = await loadRegistry(env);
+      const projectHash = hashPath(env.projectDir);
+      const projectAfter = registryAfter.projects[projectHash];
+      expect(
+        projectAfter.dependencies.find((dep) => dep.libName === parentLib.libName)?.platform
+      ).toBe('general');
+      expect(
+        registryAfter.stores[`${parentLib.libName}:${parentLib.commit}:general`].usedBy
+      ).toContain(projectHash);
+      expect(
+        registryAfter.stores[`${parentLib.libName}:${parentLib.commit}:macOS`]
+      ).toBeUndefined();
+
+      const statusOutput: string[] = [];
+      const consoleSpy = vi.spyOn(console, 'log').mockImplementation((message) => {
+        statusOutput.push(String(message));
+      });
+      await runCommand('status', { json: true }, env, env.projectDir);
+      consoleSpy.mockRestore();
+      const statusJson = JSON.parse(statusOutput.at(-1)!);
+      expect(statusJson.dependencies).toMatchObject({ broken: 0, unlinked: 0 });
+      expect(statusJson.dependencies.linked).toBe(statusJson.dependencies.total);
+
+      expect(downloadSpy).not.toHaveBeenCalled();
+      await expect(
+        fs.access(path.join(parentDependenciesDir, nestedLib.libName))
+      ).rejects.toThrow();
+
+      await runCommand('unlink', { remove: false }, env, env.projectDir);
+      await expect(
+        fs.access(path.join(projectParentDir, '.tanmi-dock-materialized.json'))
+      ).rejects.toThrow();
+      expect((await fs.lstat(projectParentDir)).isDirectory()).toBe(true);
+    });
+
+    it('should isolate Store-backed directories at every recursive action level', async () => {
+      env = await createTestEnv();
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      const config = await import('../../src/core/config.js');
+      await config.set('sharedSymlinkFolders', true);
+
+      const parentLib = {
+        libName: 'libRecursiveParent',
+        commit: 'recursiveparent123456789012345678901234',
+      };
+      const middleLib = {
+        libName: 'libRecursiveMiddle',
+        commit: 'recursivemiddle123456789012345678901234',
+      };
+      const leafLib = {
+        libName: 'libRecursiveLeaf',
+        commit: 'recursiveleaf12345678901234567890123456',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const parentSharedDir = path.join(
+        env.storeDir,
+        parentLib.libName,
+        parentLib.commit,
+        '_shared'
+      );
+      const middleSharedDir = path.join(
+        env.storeDir,
+        middleLib.libName,
+        middleLib.commit,
+        '_shared'
+      );
+      const levelOneDir = path.join(parentSharedDir, 'level-one');
+      const levelTwoDir = path.join(middleSharedDir, 'level-two');
+
+      await createMockStoreDataV2(env, { ...parentLib, platforms: ['macOS'] });
+      await createMockStoreDataV2(env, { ...middleLib, platforms: ['macOS'] });
+      await createMockStoreDataV2(env, { ...leafLib, platforms: ['macOS'] });
+      await fs.mkdir(levelOneDir, { recursive: true });
+      await fs.mkdir(levelTwoDir, { recursive: true });
+      await fs.writeFile(
+        path.join(levelOneDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${middleLib.libName}.git`,
+                  commit: middleLib.commit,
+                  branch: 'main',
+                  dir: middleLib.libName,
+                },
+              ],
+            },
+            actions: {
+              common: [
+                {
+                  name: 'installRecursiveLeaf',
+                  command: `codepac install ${leafLib.libName} --configdir ${middleLib.libName}/level-two`,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(levelTwoDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${leafLib.libName}.git`,
+                  commit: leafLib.commit,
+                  branch: 'main',
+                  dir: leafLib.libName,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      const parentIntegrityBefore = await getDirectoryIntegrity(parentSharedDir);
+      const middleIntegrityBefore = await getDirectoryIntegrity(middleSharedDir);
+      const registryBefore = await loadRegistry(env);
+      registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`] = {
+        ...registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`],
+        ...parentIntegrityBefore,
+      };
+      registryBefore.stores[`${middleLib.libName}:${middleLib.commit}:_shared`] = {
+        ...registryBefore.stores[`${middleLib.libName}:${middleLib.commit}:_shared`],
+        ...middleIntegrityBefore,
+      };
+      await saveRegistry(env, registryBefore);
+
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${parentLib.libName}.git`,
+                  commit: parentLib.commit,
+                  branch: 'main',
+                  dir: parentLib.libName,
+                },
+              ],
+            },
+            actions: {
+              common: [
+                {
+                  name: 'installRecursiveMiddle',
+                  command: `codepac install ${middleLib.libName} --configdir ${parentLib.libName}/level-one`,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      for (let run = 0; run < 2; run++) {
+        await runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        );
+      }
+
+      const projectLevelOne = path.join(thirdPartyDir, parentLib.libName, 'level-one');
+      const projectLevelTwo = path.join(projectLevelOne, middleLib.libName, 'level-two');
+      expect((await fs.lstat(projectLevelOne)).isSymbolicLink()).toBe(false);
+      expect((await fs.lstat(projectLevelTwo)).isSymbolicLink()).toBe(false);
+      await verifySymlink(
+        path.join(projectLevelTwo, leafLib.libName, 'macOS'),
+        path.join(env.storeDir, leafLib.libName, leafLib.commit, 'macOS')
+      );
+      expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrityBefore);
+      expect(await getDirectoryIntegrity(middleSharedDir)).toEqual(middleIntegrityBefore);
+      await expect(fs.access(path.join(levelTwoDir, leafLib.libName))).rejects.toThrow();
+    });
+
+    it('should leave a shared config link unchanged when action parsing fails', async () => {
+      env = await createTestEnv();
+
+      const parentLib = {
+        libName: 'libParentWithInvalidActionConfig',
+        commit: 'parentinvalidaction12345678901234567890',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const parentSharedDir = path.join(
+        env.storeDir,
+        parentLib.libName,
+        parentLib.commit,
+        '_shared'
+      );
+      const invalidConfigDir = path.join(parentSharedDir, 'invalid-action');
+
+      await createMockStoreDataV2(env, {
+        ...parentLib,
+        platforms: ['macOS'],
+      });
+      await fs.mkdir(invalidConfigDir, { recursive: true });
+      await fs.writeFile(
+        path.join(invalidConfigDir, 'codepac-dep.json'),
+        '{ invalid-json',
+        'utf-8'
+      );
+
+      const parentIntegrityBefore = await getDirectoryIntegrity(parentSharedDir);
+      const registryBefore = await loadRegistry(env);
+      registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`] = {
+        ...registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`],
+        ...parentIntegrityBefore,
+      };
+      await saveRegistry(env, registryBefore);
+
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${parentLib.libName}.git`,
+                  commit: parentLib.commit,
+                  branch: 'main',
+                  dir: parentLib.libName,
+                },
+              ],
+            },
+            actions: {
+              common: [
+                {
+                  name: 'readInvalidConfig',
+                  command: `codepac install --configdir ${parentLib.libName}/invalid-action`,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+      const warnSpy = vi.spyOn(logger, 'warn');
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      const projectConfigDir = path.join(thirdPartyDir, parentLib.libName, 'invalid-action');
+      expect((await fs.lstat(projectConfigDir)).isSymbolicLink()).toBe(true);
+      expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrityBefore);
+      expect(
+        warnSpy.mock.calls.some(([message]) => String(message).includes('原因=解析配置失败'))
+      ).toBe(true);
+    });
+
+    it('should restore the original project state when a later action target is rejected', async () => {
+      env = await createTestEnv();
+
+      const parentLib = {
+        libName: 'libParentWithRejectedPlatformTarget',
+        commit: 'parentrejectedtarget1234567890123456789',
+      };
+      const nestedLib = {
+        libName: 'libChildForRejectedTarget',
+        commit: 'childrejectedtarget123456789012345678901',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const parentSharedDir = path.join(
+        env.storeDir,
+        parentLib.libName,
+        parentLib.commit,
+        '_shared'
+      );
+      const actionConfigDir = path.join(parentSharedDir, 'action-config');
+
+      await createMockStoreDataV2(env, {
+        ...parentLib,
+        platforms: ['macOS'],
+      });
+      await createMockStoreDataV2(env, {
+        ...nestedLib,
+        platforms: ['macOS'],
+      });
+      await fs.mkdir(actionConfigDir, { recursive: true });
+      await fs.writeFile(
+        path.join(actionConfigDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${nestedLib.libName}.git`,
+                  commit: nestedLib.commit,
+                  branch: 'main',
+                  dir: nestedLib.libName,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      const parentIntegrityBefore = await getDirectoryIntegrity(parentSharedDir);
+      const registryBefore = await loadRegistry(env);
+      registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`] = {
+        ...registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`],
+        ...parentIntegrityBefore,
+      };
+      await saveRegistry(env, registryBefore);
+
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${parentLib.libName}.git`,
+                  commit: parentLib.commit,
+                  branch: 'main',
+                  dir: parentLib.libName,
+                },
+              ],
+            },
+            actions: {
+              common: [
+                {
+                  name: 'rejectPlatformTarget',
+                  command: `codepac install ${nestedLib.libName} --configdir ${parentLib.libName}/action-config --targetdir ${parentLib.libName}/macOS`,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      await expect(
+        runCommand('link', { platform: ['macOS'], yes: true, download: false }, env, env.projectDir)
+      ).rejects.toThrow();
+
+      const projectParentDir = path.join(thirdPartyDir, parentLib.libName);
+      await expect(fs.lstat(projectParentDir)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrityBefore);
+
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      const { Transaction } = await import('../../src/core/transaction.js');
+      expect(await Transaction.getPendingTransactions()).toEqual([]);
+      const registryAfter = await loadRegistry(env);
+      expect(registryAfter.projects[hashPath(env.projectDir)]).toBeUndefined();
+    });
+
     it('should link nested local platform library after absorbing matched commit', async () => {
       env = await createTestEnv();
 
