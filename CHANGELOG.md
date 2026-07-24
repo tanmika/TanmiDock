@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-07-24
+
+### Fixed
+
+- 修复嵌套 action 通过项目符号链接写入 Store `_shared` 内容，继而触发完整性校验失败、整组缓存删除和重新下载的问题；action 写入前会创建受事务管理的项目副本。
+- 修复 action cache 文件本身为符号链接时可能跟随链接覆盖 Store 文件的问题，cache 改为使用独立临时文件原子替换。
+- 修复 General 项目副本在重复 link、status 和 unlink 流程中的识别与登记不一致问题。
+- 修复并行下载期间事务日志快照可能乱序覆盖，以及中断或保存失败时无法完整恢复项目链接的问题。
+- 修复 Windows 复制目录符号链接时未使用 junction，导致项目副本创建或验证失败的问题。
+
 ## [1.0.5-beta] - 2026-07-20
 
 ### Changed
