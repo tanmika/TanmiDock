@@ -18,6 +18,8 @@ export interface PrepareWritableDirectoriesOptions {
   reason: string;
   transaction: Transaction;
   dryRun?: boolean;
+  /** 项目副本中是否保留来源目录的链接；可变缓存需要展开链接以隔离 Store。 */
+  preserveMaterializedSymlinks?: boolean;
 }
 
 export interface WritablePreparationResult {
@@ -124,9 +126,10 @@ export async function isMaterializedStoreDirectory(
     );
     const marker = JSON.parse(markerContent) as MaterializationMarker;
     if (marker.version !== 1 || marker.kind !== 'store-shared-root') return false;
+    // 项目副本只有在登记来源和当前期望来源都仍然存在时才是有效链接状态。
     const [recordedSource, expectedSource] = await Promise.all([
-      resolveStorePath(marker.sourcePath),
-      resolveStorePath(expectedSourcePath),
+      fs.realpath(marker.sourcePath),
+      fs.realpath(expectedSourcePath),
     ]);
     return (
       isPathInsideOrEqual(recordedSource, expectedSource) &&
@@ -196,7 +199,8 @@ async function materializeStoreLink(
   sourcePath: string,
   reason: string,
   transaction: Transaction,
-  markSharedRoot: boolean
+  markSharedRoot: boolean,
+  preserveSymlinks: boolean
 ): Promise<void> {
   const parentDir = path.dirname(linkPath);
   const baseName = path.basename(linkPath);
@@ -221,7 +225,7 @@ async function materializeStoreLink(
   info(`正在创建嵌套 action 项目副本: ${linkPath}`);
 
   try {
-    await copyDir(sourcePath, tempPath, { preserveSymlinks: true });
+    await copyDir(sourcePath, tempPath, { preserveSymlinks });
     if (markSharedRoot) {
       const marker: MaterializationMarker = {
         version: 1,
@@ -363,7 +367,8 @@ export async function prepareWritableDirectory(
       storeBackedLink.sourcePath,
       options.reason,
       options.transaction,
-      isSharedRoot(resolvedStorePath, storeBackedLink.sourcePath)
+      isSharedRoot(resolvedStorePath, storeBackedLink.sourcePath),
+      options.preserveMaterializedSymlinks ?? true
     );
     materializedPaths.push(storeBackedLink.linkPath);
   }

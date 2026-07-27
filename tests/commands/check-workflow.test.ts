@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
     getLibraryStoreKeys: vi.fn(),
     getStore: vi.fn(),
     getProject: vi.fn(),
+    findStaleProjects: vi.fn(),
     updateProject: vi.fn(),
     save: vi.fn(),
   },
@@ -19,6 +20,9 @@ const mocks = vi.hoisted(() => ({
   buildCalibrationPlan: vi.fn(),
   executeCalibration: vi.fn(),
   recoverPending: vi.fn(),
+  repairProjectReferences: vi.fn(),
+  inspectStoreImports: vi.fn(),
+  recoverProjectTransactions: vi.fn(),
   info: vi.fn(),
   warn: vi.fn(),
   success: vi.fn(),
@@ -29,6 +33,7 @@ const mocks = vi.hoisted(() => ({
   checkboxWithCancel: vi.fn(),
   confirmWithCancel: vi.fn(),
   storeExists: vi.fn(),
+  isMaterializedStoreDirectory: vi.fn(),
 }));
 
 vi.mock('fs/promises', () => ({
@@ -74,6 +79,10 @@ vi.mock('../../src/core/store.js', () => ({
   fullVerify: vi.fn(),
 }));
 
+vi.mock('../../src/core/store-write-protection.js', () => ({
+  isMaterializedStoreDirectory: mocks.isMaterializedStoreDirectory,
+}));
+
 vi.mock('../../src/core/space/service.js', () => ({
   SpaceService: class {
     buildSnapshot = mocks.buildSnapshot;
@@ -82,6 +91,8 @@ vi.mock('../../src/core/space/service.js', () => ({
     createCleanupExecutor() {
       return { recoverPending: mocks.recoverPending };
     }
+
+    repairProjectReferences = mocks.repairProjectReferences;
 
     createCalibrationExecutor() {
       return { execute: mocks.executeCalibration };
@@ -98,6 +109,18 @@ vi.mock('../../src/core/space/cleanup-journal.js', () => ({
 vi.mock('../../src/core/space/migration-journal.js', () => ({
   MigrationJournal: {
     listPending: vi.fn().mockResolvedValue([]),
+  },
+}));
+
+vi.mock('../../src/core/store-import-journal.js', () => ({
+  StoreImportJournal: {
+    inspectPending: mocks.inspectStoreImports,
+  },
+}));
+
+vi.mock('../../src/core/transaction.js', () => ({
+  Transaction: {
+    recoverPendingTransactions: mocks.recoverProjectTransactions,
   },
 }));
 
@@ -270,13 +293,23 @@ describe('check workflow', () => {
     mocks.registry.getLibraryStoreKeys.mockReturnValue([]);
     mocks.registry.getStore.mockReturnValue(undefined);
     mocks.registry.getProject.mockReturnValue(undefined);
+    mocks.registry.findStaleProjects.mockResolvedValue([]);
     mocks.registry.updateProject.mockReset();
     mocks.registry.save.mockResolvedValue(undefined);
     mocks.storeExists.mockResolvedValue(false);
+    mocks.isMaterializedStoreDirectory.mockResolvedValue(false);
     vi.mocked(fs.access).mockResolvedValue(undefined);
     vi.mocked(fs.readdir).mockResolvedValue([]);
     vi.mocked(fs.lstat).mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
     mocks.recoverPending.mockResolvedValue(0);
+    mocks.inspectStoreImports.mockResolvedValue({ journals: [], corruptedFiles: [] });
+    mocks.recoverProjectTransactions.mockResolvedValue(0);
+    mocks.repairProjectReferences.mockResolvedValue({
+      projectsUpdated: 0,
+      dependenciesAdded: 0,
+      storeReferencesAdded: 0,
+      details: [],
+    });
 
     const snapshot = createSnapshot();
     const plan = createPlan();
@@ -321,6 +354,50 @@ describe('check workflow', () => {
     expect(progress.at(-1)).toEqual({ stage: 'space', state: 'completed' });
   });
 
+  it('保留暂时无法访问的项目链接和引用', async () => {
+    const projectPath = '/Volumes/offline/project';
+    const linkPath = `${projectPath}/3rdparty/libA`;
+    mocks.registry.listProjects.mockReturnValue([
+      {
+        path: projectPath,
+        dependencies: [
+          {
+            libName: 'libA',
+            commit: 'commit-a',
+            platform: 'wasm',
+            linkedPath: '3rdparty/libA',
+          },
+        ],
+      },
+    ]);
+    mocks.registry.getLibrary.mockReturnValue({ platforms: ['wasm'], isGeneral: false });
+    mocks.registry.getLibraryStoreKeys.mockReturnValue(['libA:commit-a:wasm']);
+    mocks.registry.getStore.mockReturnValue({ platform: 'wasm' });
+    mocks.storeExists.mockResolvedValue(true);
+    vi.mocked(fs.lstat).mockImplementation(async (target) => {
+      if (String(target) === linkPath) {
+        return { isSymbolicLink: () => true } as never;
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    vi.mocked(fs.readlink).mockResolvedValue('/store/libA/commit-a/wasm');
+    vi.mocked(fs.access).mockImplementation(async (target) => {
+      if (String(target) === '/store/libA/commit-a/wasm') {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+    });
+
+    const result = await collectCheckResultForTest({ integrity: true, readOnly: true });
+
+    expect(result.integrity.invalidProjects).toEqual([]);
+    expect(result.integrity.danglingLinks).toEqual([]);
+    expect(mocks.warn).toHaveBeenCalledWith(
+      expect.stringContaining(
+        `project=hash:${projectPath}, link=${linkPath}, target=/store/libA/commit-a/wasm, code=EACCES`
+      )
+    );
+  });
+
   it('keeps JSON stdout free of progress messages', async () => {
     const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     try {
@@ -331,6 +408,69 @@ describe('check workflow', () => {
     } finally {
       consoleLog.mockRestore();
     }
+  });
+
+  it('completes write preparation inside the lock before a normal read-only scan', async () => {
+    await runCheckForTest(checkOptions);
+
+    expect(mocks.registry.load.mock.calls[0]).toEqual([]);
+    expect(mocks.registry.load).toHaveBeenCalledWith({
+      migrate: false,
+      recoverStoreImports: false,
+    });
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('写入型前置恢复完成')
+    );
+  });
+
+  it('reports pending and corrupted Store import journals as space issues', async () => {
+    mocks.inspectStoreImports.mockResolvedValue({
+      journals: [
+        {
+          getData: () => ({
+            id: 'import-a',
+            libName: 'libA',
+            commit: 'commit-a',
+            phase: 'promoted',
+            sourcePath: '/tmp/libA',
+            storePath: '/store',
+            registryPlatforms: ['wasm'],
+          }),
+        },
+      ],
+      corruptedFiles: ['/config/store-imports/broken.json'],
+    });
+
+    const result = await collectCheckResultForTest({ readOnly: true });
+
+    expect(result.space.issues).toContainEqual(
+      expect.objectContaining({
+        kind: 'recovery-log',
+        id: { libName: 'libA', commit: 'commit-a' },
+        platform: 'wasm',
+      })
+    );
+    expect(result.space.issues).toContainEqual(
+      expect.objectContaining({
+        kind: 'recovery-log',
+        id: { libName: 'store-import-journal', commit: 'broken.json' },
+      })
+    );
+  });
+
+  it('keeps a corrupted Store import journal and only recovers project transactions', async () => {
+    mocks.inspectStoreImports.mockResolvedValue({
+      journals: [],
+      corruptedFiles: ['/config/store-imports/broken.json'],
+    });
+
+    await runCheckForTest(checkOptions);
+
+    expect(mocks.recoverProjectTransactions).toHaveBeenCalledOnce();
+    expect(mocks.registry.load.mock.calls.some((call) => call.length === 0)).toBe(false);
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('保留损坏 Store 导入日志')
+    );
   });
 
   it('treats a locally uncached dependency as a warning without opening repair actions', async () => {
@@ -427,6 +567,54 @@ describe('check workflow', () => {
     );
   });
 
+  it('keeps a historical General reference when the project uses a managed copy', async () => {
+    const project = {
+      path: '/project',
+      platforms: ['macOS'],
+      dependencies: [
+        {
+          libName: 'libGeneral',
+          commit: 'commit-general',
+          platform: 'general',
+          linkedPath: '3rdparty/libGeneral',
+        },
+      ],
+    };
+    mocks.registry.listProjects.mockReturnValue([project]);
+    mocks.registry.listLibraries.mockReturnValue([
+      {
+        libName: 'libGeneral',
+        commit: 'commit-general',
+        platforms: ['general'],
+        isGeneral: true,
+        referencedBy: ['hash:/project'],
+      },
+    ]);
+    mocks.registry.getProject.mockReturnValue(project);
+    mocks.registry.getLibrary.mockReturnValue({
+      libName: 'libGeneral',
+      commit: 'commit-general',
+      platforms: ['general'],
+      isGeneral: true,
+    });
+    mocks.registry.getLibraryStoreKeys.mockReturnValue(['libGeneral:commit-general:general']);
+    mocks.registry.getStore.mockReturnValue({ platform: 'general' });
+    mocks.storeExists.mockResolvedValue(true);
+    mocks.isMaterializedStoreDirectory.mockResolvedValue(true);
+    vi.mocked(fs.lstat).mockResolvedValue({
+      isSymbolicLink: () => false,
+      isDirectory: () => true,
+    } as Awaited<ReturnType<typeof fs.lstat>>);
+
+    const result = await collectCheckResultForTest();
+
+    expect(result.integrity.staleReferences).toEqual([]);
+    expect(mocks.isMaterializedStoreDirectory).toHaveBeenCalledWith(
+      '/project/3rdparty/libGeneral',
+      '/store/libGeneral/commit-general/_shared'
+    );
+  });
+
   it('removes only the confirmed dangling dependency when the same commit has multiple links', async () => {
     const project = {
       path: '/project',
@@ -473,7 +661,9 @@ describe('check workflow', () => {
       String(linkPath).endsWith('/macOS') ? '/broken-target' : '/store/libA/commit-a/iOS'
     );
     vi.mocked(fs.access).mockImplementation(async (targetPath) => {
-      if (String(targetPath) === '/broken-target') throw new Error('missing');
+      if (String(targetPath) === '/broken-target') {
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      }
     });
     vi.mocked(fs.unlink).mockResolvedValue(undefined);
     mocks.selectWithCancel.mockResolvedValue('fix-all');
@@ -530,6 +720,32 @@ describe('check workflow', () => {
       plan,
       expect.objectContaining({ deleteUnregistered: false })
     );
+  });
+
+  it('repairs historical multi-platform references during space calibration', async () => {
+    const result = createCheckResult();
+    result.space.issues = [{
+      kind: 'reference-mismatch',
+      id: { libName: 'libTSCoreBase', commit: 'commit-a' },
+      platform: 'wasm',
+      message: '真实链接未完整登记',
+    }];
+    result.space.calibrationPlan!.actions = [];
+    result.space.calibrationPlan!.unregistered.deletableCount = 0;
+    mocks.repairProjectReferences.mockResolvedValue({
+      projectsUpdated: 1,
+      dependenciesAdded: 1,
+      storeReferencesAdded: 1,
+      details: ['project=project-a, lib=libTSCoreBase, commit=commit-a, platform=wasm'],
+    });
+    mocks.selectWithCancel.mockResolvedValue('fix-all');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.repairProjectReferences).toHaveBeenCalledOnce();
+    expect(mocks.registry.save).toHaveBeenCalledOnce();
+    expect(mocks.info).toHaveBeenCalledWith(expect.stringContaining('补充 1 项平台依赖'));
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('platform=wasm'));
   });
 
   it('returns a failing exit status when calibration cleanup is incomplete', async () => {

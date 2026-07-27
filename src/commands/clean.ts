@@ -1,7 +1,6 @@
 /**
  * clean 命令 - 使用统一空间清单和清理计划删除 Store 内容。
  */
-import fs from 'fs/promises';
 import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
 import { getRegistry } from '../core/registry.js';
@@ -118,13 +117,15 @@ async function buildManualSelections(
       const sharedHint = platformIndex === 0 && candidate.sharedBytes > 0
         ? `，版本共享 ${formatSize(candidate.sharedBytes)} 随最后一个平台处理`
         : '';
-      const status = platform.referencedBy.length === 0
-        ? '无引用'
-        : `被 ${platform.referencedBy.length} 个项目使用`;
+      const status = platform.referenceStatus === 'uncertain'
+        ? '引用状态无法确认'
+        : platform.referencedBy.length === 0
+          ? '无引用'
+          : `被 ${platform.referencedBy.length} 个项目使用`;
       choices.push({
         name: `${candidate.id.libName}/${candidate.id.commit.slice(0, 7)}/${platform.platform} ${formatSize(platform.registeredBytes)} (${status}${sharedHint})`,
         value: String(index),
-        checked: platform.referencedBy.length === 0,
+        checked: platform.referenceStatus === 'unreferenced',
       });
     }
   }
@@ -182,7 +183,12 @@ async function buildSelections(
   if (cleanStrategy === 'unused') {
     const threshold = Date.now() - unusedDays * 86400000;
     const pending = candidates.flatMap((candidate) => candidate.platforms)
-      .filter((platform) => platform.referencedBy.length === 0 && platform.unlinkedAt != null && platform.unlinkedAt >= threshold);
+      .filter(
+        (platform) =>
+          platform.referenceStatus === 'unreferenced' &&
+          platform.unlinkedAt != null &&
+          platform.unlinkedAt >= threshold
+      );
     if (pending.length > 0) {
       blank();
       info(`无引用但尚未达到清理条件的库 (${pending.length} 个):`);
@@ -194,7 +200,7 @@ async function buildSelections(
     return {
       selections: automaticSelections(
         candidates,
-        (platform) => platform.referencedBy.length === 0
+        (platform) => platform.referenceStatus === 'unreferenced'
           && platform.unlinkedAt != null
           && platform.unlinkedAt < threshold
       ),
@@ -255,15 +261,7 @@ export async function cleanLibraries(options: CleanOptions): Promise<void> {
   }
 
   if (options.dryRun) {
-    const projects = registry.listProjects();
-    let staleProjectCount = 0;
-    for (const project of projects) {
-      try {
-        await fs.access(project.path);
-      } catch {
-        staleProjectCount++;
-      }
-    }
+    const staleProjectCount = (await registry.findStaleProjects()).length;
     if (staleProjectCount > 0) info(`将清理 ${staleProjectCount} 个无效项目记录`);
   } else {
     const staleHashes = await registry.cleanStaleProjects();

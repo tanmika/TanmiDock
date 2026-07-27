@@ -42,12 +42,36 @@ function selectedPlatformSegments(
   );
 }
 
-function validateUnreferenced(segments: StoreSegmentSpace[]): void {
-  const referenced = segments.filter((segment) => segment.projectRefs.length > 0);
-  if (referenced.length > 0) {
-    const names = referenced.map((segment) => segment.platform ?? SHARED_PLATFORM).join(', ');
-    throw new Error(`清理目标仍被项目引用: ${names}`);
+function measurementUnavailable(amount: SpaceAmount | undefined): boolean {
+  return !amount || amount.quality === 'partial';
+}
+
+function measurementWarning(
+  commit: StoreCommitSpace,
+  segment?: StoreSegmentSpace
+): string {
+  const platform = segment?.platform ?? (segment?.kind === 'shared' ? SHARED_PLATFORM : 'all');
+  const reason = segment?.measured?.reason ?? commit.measured?.reason ?? '测量未完成';
+  return `${commit.id.libName}/${commit.id.commit}/${platform} 空间测量未完成，已跳过；reason=${reason}`;
+}
+
+function protectedReferenceWarning(commit: StoreCommitSpace, segment: StoreSegmentSpace): string {
+  const platform = segment.platform ?? SHARED_PLATFORM;
+  const evidence = segment.referenceEvidence
+    .filter((item) => segment.projectRefs.includes(item.projectHash))
+    .map(
+      (item) =>
+        `${item.source}:project=${item.projectHash}${item.path ? `:path=${item.path}` : ''}`
+    )
+    .join(',');
+  if (segment.referenceStatus === 'uncertain') {
+    return (
+      `${commit.id.libName}/${commit.id.commit}/${platform} 引用状态无法确认，已跳过；` +
+      `warnings=${segment.referenceWarnings.join(' | ') || 'unknown'}`
+    );
   }
+  return `${commit.id.libName}/${commit.id.commit}/${platform} 仍被项目引用，已跳过；` +
+    `projects=${segment.projectRefs.join(',')}; evidence=${evidence || 'registry'}`;
 }
 
 function buildCommitGroup(
@@ -129,6 +153,10 @@ export function buildCleanupPlan(
     const commit = snapshot.commits.find((item) => sameCommit(item, selection.id));
     if (!commit) throw new Error(`找不到清理目标: ${selection.id.libName}/${selection.id.commit}`);
     if (commit.segments.length === 0) {
+      if (measurementUnavailable(commit.measured)) {
+        warnings.push(measurementWarning(commit));
+        continue;
+      }
       if (commit.unknownChildren.length > 0 && !request.allowUnknownContent) {
         warnings.push(
           `${commit.id.libName}/${commit.id.commit.slice(0, 8)} 只有未登记内容，自动清理已跳过`
@@ -138,45 +166,86 @@ export function buildCleanupPlan(
       groups.push(buildCommitGroup(snapshot, commit, request.requireUnreferenced));
       continue;
     }
-    const selected = selectedPlatformSegments(commit, selection.platforms);
+    let selected = selectedPlatformSegments(commit, selection.platforms);
     if (selected.length === 0 && commit.segments.length > 0) continue;
 
     const platformSegments = commit.segments.filter((segment) => segment.kind === 'platform');
-    const selectsWholeCommit =
+    const requestedWholeCommit =
       commit.layout === 'general' ||
       (platformSegments.length > 0 && selected.length === platformSegments.length);
-    if (selection.includeShared && !selectsWholeCommit) {
+    if (selection.includeShared && !requestedWholeCommit) {
       throw new Error('shared 段只能与整版本平台选择一起清理');
     }
     const sharedSegment = commit.segments.find((segment) => segment.kind === 'shared');
-    const requestedSegments = [...selected];
-    if (selection.includeShared && sharedSegment && !requestedSegments.includes(sharedSegment)) {
-      requestedSegments.push(sharedSegment);
+    if (selection.includeShared && sharedSegment && !selected.includes(sharedSegment)) {
+      selected.push(sharedSegment);
     }
-    if (request.requireUnreferenced) validateUnreferenced(requestedSegments);
+    const unmeasuredSegments = selected.filter((segment) =>
+      measurementUnavailable(segment.measured)
+    );
+    warnings.push(...unmeasuredSegments.map((segment) => measurementWarning(commit, segment)));
+    if (requestedWholeCommit) {
+      const unselectedUnmeasuredSegments = commit.segments.filter(
+        (segment) =>
+          !selected.includes(segment) && measurementUnavailable(segment.measured)
+      );
+      warnings.push(
+        ...unselectedUnmeasuredSegments.map((segment) => measurementWarning(commit, segment))
+      );
+    }
+    selected = selected.filter((segment) => !measurementUnavailable(segment.measured));
+    if (request.requireUnreferenced) {
+      const protectedSegments = selected.filter(
+        (segment) => segment.referenceStatus !== 'unreferenced'
+      );
+      warnings.push(
+        ...protectedSegments.map((segment) => protectedReferenceWarning(commit, segment))
+      );
+      selected = selected.filter((segment) => segment.referenceStatus === 'unreferenced');
+    }
+    if (selected.length === 0) continue;
+    const selectedPlatformCount = selected.filter((segment) => segment.kind === 'platform').length;
+    const selectsWholeCommit =
+      commit.layout === 'general' ||
+      (platformSegments.length > 0 && selectedPlatformCount === platformSegments.length);
     if (
       selectsWholeCommit &&
+      !measurementUnavailable(commit.measured) &&
+      commit.segments.every((segment) => !measurementUnavailable(segment.measured)) &&
       commit.unknownChildren.length === 0 &&
       !request.preservePlatformBoundaries
     ) {
       groups.push(buildCommitGroup(snapshot, commit, request.requireUnreferenced));
       continue;
     }
-    if (selectsWholeCommit && commit.unknownChildren.length > 0) {
+    if (
+      selectsWholeCommit &&
+      (commit.unknownChildren.length > 0 ||
+        measurementUnavailable(commit.measured) ||
+        commit.segments.some((segment) => measurementUnavailable(segment.measured)))
+    ) {
+      if (measurementUnavailable(commit.measured)) {
+        warnings.push(measurementWarning(commit));
+      }
       warnings.push(
-        `${commit.id.libName}/${commit.id.commit.slice(0, 8)} 包含未登记内容，保留 shared 与未知内容`
+        `${commit.id.libName}/${commit.id.commit.slice(0, 8)} 无法安全执行整版本删除，保留 shared 与未登记内容`
       );
-      if (request.allowUnknownContent && !request.preservePlatformBoundaries) {
+      if (
+        request.allowUnknownContent &&
+        !measurementUnavailable(commit.measured) &&
+        commit.segments.every((segment) => !measurementUnavailable(segment.measured)) &&
+        !request.preservePlatformBoundaries
+      ) {
         groups.push(buildCommitGroup(snapshot, commit, request.requireUnreferenced));
         continue;
       }
     }
-    const segmentGroups = requestedSegments.map((segment) =>
+    const segmentGroups = selected.map((segment) =>
       buildSegmentGroup(snapshot, commit, segment, request.requireUnreferenced)
     );
     const removesAllKnownSegments =
-      requestedSegments.length === commit.segments.length &&
-      commit.segments.every((segment) => requestedSegments.includes(segment));
+      selected.length === commit.segments.length &&
+      commit.segments.every((segment) => selected.includes(segment));
     if (
       removesAllKnownSegments &&
       segmentGroups.length > 0 &&

@@ -109,6 +109,7 @@ describe('CleanupExecutor', () => {
     const targetPath = path.join(root, 'outside');
     const journalDir = path.join(root, 'journals');
     await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
     const storeKey = 'mylib:abc123:macOS';
     const libraryKey = 'mylib:abc123';
     const { registry, state } = createRegistry(storeKey, libraryKey);
@@ -124,12 +125,120 @@ describe('CleanupExecutor', () => {
     expect(result.failed[0].message).toContain('Store 目录外');
   });
 
+  it('执行前复测不完整时保留文件和注册记录', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey);
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+    const realAccess = fs.access.bind(fs);
+    vi.spyOn(fs, 'access').mockImplementation(async (target, mode) => {
+      if (path.resolve(String(target)) === path.resolve(targetPath)) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+      return realAccess(target, mode);
+    });
+
+    const result = await executor.execute(createPlan(storePath, targetPath, storeKey, libraryKey));
+
+    await expect(fs.lstat(targetPath)).resolves.toBeDefined();
+    expect(state.stores.has(storeKey)).toBe(true);
+    expect(state.libraries.has(libraryKey)).toBe(true);
+    expect(state.save).not.toHaveBeenCalled();
+    expect(result.status).toBe('failed');
+    expect(result.failed[0].message).toContain('删除前空间测量未完成');
+  });
+
+  it('执行前容量变化时保留文件和注册记录', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey);
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+    const plan = createPlan(storePath, targetPath, storeKey, libraryKey);
+    plan.groups[0].expectedRelease.bytes = 1;
+
+    const result = await executor.execute(plan);
+
+    await expect(fs.lstat(targetPath)).resolves.toBeDefined();
+    expect(state.stores.has(storeKey)).toBe(true);
+    expect(state.save).not.toHaveBeenCalled();
+    expect(result.failed[0].message).toContain('计划后发生变化');
+  });
+
+  it('Registry-only 目标重新出现时保留目录和注册记录', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey);
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+    const plan = createPlan(storePath, targetPath, storeKey, libraryKey);
+    plan.groups[0].deleteKind = 'registry-only';
+    delete plan.groups[0].targetPath;
+    plan.groups[0].expectedRelease = createSpaceAmount(0, 'allocated', 'exact', '目录不存在');
+
+    const result = await executor.execute(plan);
+
+    await expect(fs.lstat(targetPath)).resolves.toBeDefined();
+    expect(state.stores.has(storeKey)).toBe(true);
+    expect(state.save).not.toHaveBeenCalled();
+    expect(result.failed[0].message).toContain('Registry-only 目标重新出现');
+  });
+
+  it('删除返回后存在性检查异常时保留恢复日志', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey);
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+    const plan = createPlan(storePath, targetPath, storeKey, libraryKey);
+    const realRm = fs.rm.bind(fs);
+    const realLstat = fs.lstat.bind(fs);
+    let targetRemoved = false;
+    vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+      await realRm(target, options);
+      if (path.resolve(String(target)) === path.resolve(targetPath)) targetRemoved = true;
+    });
+    vi.spyOn(fs, 'lstat').mockImplementation(async (target, options) => {
+      if (targetRemoved && path.resolve(String(target)) === path.resolve(targetPath)) {
+        throw Object.assign(new Error('post-delete I/O error'), { code: 'EIO' });
+      }
+      return realLstat(target, options);
+    });
+
+    await expect(executor.execute(plan)).rejects.toThrow('post-delete I/O error');
+    expect(state.stores.has(storeKey)).toBe(true);
+    expect(state.save).not.toHaveBeenCalled();
+    expect(await fs.readdir(journalDir)).toEqual([`${plan.id}.json`]);
+  });
+
   it('注册保存失败后保留日志并通过前向恢复补齐注册更新', async () => {
     const root = await createRoot();
     const storePath = path.join(root, 'store');
     const targetPath = path.join(storePath, 'mylib', 'abc123');
     const journalDir = path.join(root, 'journals');
     await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
     const storeKey = 'mylib:abc123:macOS';
     const libraryKey = 'mylib:abc123';
     const { registry, state } = createRegistry(storeKey, libraryKey);
@@ -155,6 +264,7 @@ describe('CleanupExecutor', () => {
     const targetPath = path.join(storePath, 'mylib', 'abc123');
     const journalDir = path.join(root, 'journals');
     await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
     const storeKey = 'mylib:abc123:macOS';
     const libraryKey = 'mylib:abc123';
     const { registry, state } = createRegistry(storeKey, libraryKey);

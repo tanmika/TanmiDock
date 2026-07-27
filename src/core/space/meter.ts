@@ -5,6 +5,7 @@ import { promisify } from 'util';
 import { createSpaceAmount } from './types.js';
 import type { MeasureOptions, SpaceAmount } from './types.js';
 import { debug } from '../../utils/logger.js';
+import { isPathMissingError } from '../../utils/fs-utils.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -49,10 +50,16 @@ export async function measureDirectory(
   const timeoutMs = options.timeoutMs ?? 30000;
   try {
     await fs.access(targetPath);
-  } catch {
-    const amount = createSpaceAmount(0, options.preferredBasis, 'exact', '目录不存在');
+  } catch (err) {
+    const missing = isPathMissingError(err);
+    const amount = createSpaceAmount(
+      0,
+      options.preferredBasis,
+      missing ? 'exact' : 'partial',
+      missing ? '目录不存在' : `目录访问失败: ${(err as Error).message}`
+    );
     debug(
-      `[space] 目录测量完成: target=${targetPath}, basis=${amount.basis}, quality=${amount.quality}, bytes=0, symlinkPolicy=${options.symlinkPolicy}, durationMs=${Date.now() - startedAt}, reason=missing`
+      `[space] 目录测量完成: target=${targetPath}, basis=${amount.basis}, quality=${amount.quality}, bytes=0, symlinkPolicy=${options.symlinkPolicy}, durationMs=${Date.now() - startedAt}, reason=${missing ? 'missing' : 'unavailable'}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
     );
     return amount;
   }
@@ -104,8 +111,9 @@ export async function pathExists(targetPath: string): Promise<boolean> {
   try {
     await fs.lstat(targetPath);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if (isPathMissingError(err)) return false;
+    throw err;
   }
 }
 

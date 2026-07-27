@@ -19,6 +19,7 @@ vi.mock('fs/promises', () => ({
 // Mock platform
 vi.mock('../../src/core/platform.js', () => ({
   getConfigDir: vi.fn().mockReturnValue('/mock/.tanmi-dock'),
+  getRegistryPath: vi.fn().mockReturnValue('/mock/.tanmi-dock/registry.json'),
 }));
 
 describe('Transaction', () => {
@@ -49,11 +50,37 @@ describe('Transaction', () => {
     fsMock.rm.mockReset();
     fsMock.symlink.mockReset();
     fsMock.realpath.mockReset();
+    fsMock.realpath.mockImplementation(async (target: string) => target);
   });
 
   afterEach(() => {
     vi.clearAllMocks();
   });
+
+  function cacheOperation(tx: { id: string }, name = 'codepac-dep.json') {
+    const cacheDir = '/test/project/.cache';
+    const prefix = `.${name}.tanmi-dock-${tx.id}`;
+    return {
+      type: 'replace-file' as const,
+      target: `${cacheDir}/${name}`,
+      source: `/test/project/${name}`,
+      backup: `${cacheDir}/${prefix}-cache-backup`,
+      temp: `${cacheDir}/${prefix}-cache-writing`,
+      targetExisted: false,
+    };
+  }
+
+  function materializeOperation(tx: { id: string }, name = 'dependencies') {
+    const target = `/test/project/${name}`;
+    const prefix = `.${name}.tanmi-dock-${tx.id}`;
+    return {
+      type: 'materialize' as const,
+      target,
+      source: `/store/lib/commit/_shared/${name}`,
+      backup: `/test/project/${prefix}-link-backup`,
+      temp: `/test/project/${prefix}-materializing`,
+    };
+  }
 
   describe('constructor and begin', () => {
     it('should create a new transaction with pending status', async () => {
@@ -61,7 +88,7 @@ describe('Transaction', () => {
       fsMock.writeFile.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
 
       expect(tx.id).toBeDefined();
       expect(tx.id).toHaveLength(16); // 8 bytes hex = 16 chars
@@ -72,7 +99,7 @@ describe('Transaction', () => {
       fsMock.writeFile.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
       await tx.begin();
 
       expect(fsMock.mkdir).toHaveBeenCalledWith(expect.stringContaining('transactions'), {
@@ -81,7 +108,11 @@ describe('Transaction', () => {
       expect(fsMock.writeFile).toHaveBeenCalled();
       const writtenContent = JSON.parse(fsMock.writeFile.mock.calls[0][1]);
       expect(writtenContent.status).toBe('pending');
-      expect(writtenContent.projectPath).toBe('/test/project');
+      expect(writtenContent).toMatchObject({
+        version: 1,
+        projectRoot: '/test/project',
+        storeRoot: '/store',
+      });
     });
   });
 
@@ -91,24 +122,24 @@ describe('Transaction', () => {
       fsMock.writeFile.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = await Transaction.start('/test/project');
+      const tx = await Transaction.start('/test/project', '/store');
 
       expect(tx.id).toBeDefined();
       expect(fsMock.writeFile).toHaveBeenCalled();
     });
   });
 
-  describe('recordOp', () => {
+  describe('recordOperation', () => {
     it('should persist operation before the filesystem change executes', async () => {
       fsMock.mkdir.mockResolvedValue(undefined);
       fsMock.writeFile.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
       await tx.begin();
 
       fsMock.writeFile.mockClear();
-      await tx.recordOp('link', '/target/path', '/source/path');
+      await tx.recordOperation(cacheOperation(tx));
 
       expect(fsMock.writeFile).toHaveBeenCalledOnce();
     });
@@ -118,18 +149,16 @@ describe('Transaction', () => {
       fsMock.writeFile.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
       await tx.begin();
 
-      await tx.recordOp('unlink', '/path1');
-      await tx.recordOp('link', '/path2', '/source');
-      await tx.recordOp('absorb', '/path3', '/store/path');
+      await tx.recordOperation(cacheOperation(tx, 'first.json'));
+      await tx.recordOperation(cacheOperation(tx, 'second.json'));
 
       const writtenContent = JSON.parse(fsMock.writeFile.mock.calls.slice(-1)[0][1]);
-      expect(writtenContent.operations).toHaveLength(3);
-      expect(writtenContent.operations[0].type).toBe('unlink');
-      expect(writtenContent.operations[1].type).toBe('link');
-      expect(writtenContent.operations[2].type).toBe('absorb');
+      expect(writtenContent.operations).toHaveLength(2);
+      expect(writtenContent.operations[0].type).toBe('replace-file');
+      expect(writtenContent.operations[1].type).toBe('replace-file');
     });
   });
 
@@ -139,10 +168,10 @@ describe('Transaction', () => {
       fsMock.writeFile.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
       await tx.begin();
 
-      await tx.recordOp('link', '/target', '/source');
+      await tx.recordOperation(cacheOperation(tx));
       await tx.save();
 
       expect(fsMock.writeFile).toHaveBeenCalledTimes(3); // begin + recordOp + save
@@ -154,7 +183,7 @@ describe('Transaction', () => {
       fsMock.rename.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
       await tx.begin();
 
       let releaseFirstWrite!: () => void;
@@ -165,10 +194,10 @@ describe('Transaction', () => {
       fsMock.rename.mockClear();
       fsMock.writeFile.mockImplementationOnce(() => firstWriteBlocked).mockResolvedValue(undefined);
 
-      const firstRecord = tx.recordOp('unlink', '/path1');
+      const firstRecord = tx.recordOperation(cacheOperation(tx, 'first.json'));
       await vi.waitFor(() => expect(fsMock.writeFile).toHaveBeenCalledTimes(1));
 
-      const secondRecord = tx.recordOp('unlink', '/path2');
+      const secondRecord = tx.recordOperation(cacheOperation(tx, 'second.json'));
       await Promise.resolve();
       expect(fsMock.writeFile).toHaveBeenCalledTimes(1);
 
@@ -179,8 +208,8 @@ describe('Transaction', () => {
       const latestSnapshot = JSON.parse(fsMock.writeFile.mock.calls[1][1]);
       expect(latestSnapshot.operations).toHaveLength(2);
       expect(latestSnapshot.operations.map((op: { target: string }) => op.target)).toEqual([
-        '/path1',
-        '/path2',
+        '/test/project/.cache/first.json',
+        '/test/project/.cache/second.json',
       ]);
     });
 
@@ -191,21 +220,23 @@ describe('Transaction', () => {
       fsMock.rm.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
       await tx.begin();
 
       fsMock.writeFile.mockClear();
       fsMock.rename.mockClear();
       fsMock.rename.mockRejectedValueOnce(new Error('first persistence failed'));
 
-      await expect(tx.recordOp('unlink', '/path1')).rejects.toThrow('first persistence failed');
-      await expect(tx.recordOp('unlink', '/path2')).resolves.toBeUndefined();
+      await expect(tx.recordOperation(cacheOperation(tx, 'first.json'))).rejects.toThrow(
+        'first persistence failed'
+      );
+      await expect(tx.recordOperation(cacheOperation(tx, 'second.json'))).resolves.toBe(1);
 
       expect(fsMock.writeFile).toHaveBeenCalledTimes(2);
       const recoveredSnapshot = JSON.parse(fsMock.writeFile.mock.calls[1][1]);
       expect(recoveredSnapshot.operations.map((op: { target: string }) => op.target)).toEqual([
-        '/path1',
-        '/path2',
+        '/test/project/.cache/first.json',
+        '/test/project/.cache/second.json',
       ]);
     });
 
@@ -215,7 +246,7 @@ describe('Transaction', () => {
       fsMock.rename.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
       await tx.begin();
 
       let releaseFirstWrite!: () => void;
@@ -225,15 +256,9 @@ describe('Transaction', () => {
       fsMock.writeFile.mockClear();
       fsMock.writeFile.mockImplementationOnce(() => firstWriteBlocked).mockResolvedValue(undefined);
 
-      const firstRecord = tx.recordOperation({
-        type: 'materialize',
-        target: '/project/first',
-      });
+      const firstRecord = tx.recordOperation(cacheOperation(tx, 'first.json'));
       await vi.waitFor(() => expect(fsMock.writeFile).toHaveBeenCalledTimes(1));
-      const secondRecord = tx.recordOperation({
-        type: 'materialize',
-        target: '/project/second',
-      });
+      const secondRecord = tx.recordOperation(cacheOperation(tx, 'second.json'));
 
       releaseFirstWrite();
       await expect(Promise.all([firstRecord, secondRecord])).resolves.toEqual([0, 1]);
@@ -247,7 +272,7 @@ describe('Transaction', () => {
       fsMock.unlink.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
       await tx.begin();
       await tx.commit();
 
@@ -261,24 +286,45 @@ describe('Transaction', () => {
       fsMock.unlink.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
       await tx.begin();
-      await tx.recordOperation({
-        type: 'materialize',
-        target: '/project/dependencies',
-        source: '/store/lib/commit/_shared/dependencies',
-        backup: '/project/.dependencies.backup',
-        temp: '/project/.dependencies.temp',
-      });
+      const operation = materializeOperation(tx);
+      await tx.recordOperation(operation);
       await tx.markCompleted(tx.getLastOperationIndex());
 
       await tx.commit();
 
-      expect(fsMock.rm).toHaveBeenCalledWith('/project/.dependencies.backup', {
+      expect(fsMock.rm).toHaveBeenCalledWith(operation.backup, {
         recursive: true,
         force: true,
       });
-      expect(fsMock.rm).toHaveBeenCalledWith('/project/.dependencies.temp', {
+      expect(fsMock.rm).toHaveBeenCalledWith(operation.temp, {
+        recursive: true,
+        force: true,
+      });
+    });
+
+    it('should remove replaced file backup and temp paths on commit', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project', '/store');
+      await tx.begin();
+      const operation = cacheOperation(tx);
+      operation.targetExisted = true;
+      const operationIndex = await tx.recordOperation(operation);
+      await tx.markCompleted(operationIndex);
+
+      await tx.commit();
+
+      expect(fsMock.rm).toHaveBeenCalledWith(operation.backup, {
+        recursive: true,
+        force: true,
+      });
+      expect(fsMock.rm).toHaveBeenCalledWith(operation.temp, {
         recursive: true,
         force: true,
       });
@@ -292,15 +338,9 @@ describe('Transaction', () => {
       fsMock.unlink.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
       await tx.begin();
-      await tx.recordOperation({
-        type: 'materialize',
-        target: '/project/dependencies',
-        source: '/store/lib/commit/_shared/dependencies',
-        backup: '/project/.dependencies.backup',
-        temp: '/project/.dependencies.temp',
-      });
+      await tx.recordOperation(materializeOperation(tx));
       await tx.markCompleted(tx.getLastOperationIndex());
 
       fsMock.writeFile.mockClear();
@@ -323,7 +363,7 @@ describe('Transaction', () => {
       fsMock.unlink.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = new Transaction('/test/project');
+      const tx = new Transaction('/test/project', '/store');
       await tx.begin();
       fsMock.rename.mockRejectedValueOnce(new Error('cannot persist committed status'));
 
@@ -337,7 +377,7 @@ describe('Transaction', () => {
 
   describe('getPendingTransactions', () => {
     it('should return empty array when no transactions', async () => {
-      fsMock.readdir.mockRejectedValue(new Error('ENOENT'));
+      fsMock.readdir.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
       const { Transaction } = await import('../../src/core/transaction.js');
       const pending = await Transaction.getPendingTransactions();
@@ -347,9 +387,15 @@ describe('Transaction', () => {
 
     it('should return pending transactions', async () => {
       const mockLog = {
+        version: 1,
         id: 'test123',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [],
         status: 'pending',
       };
@@ -365,10 +411,16 @@ describe('Transaction', () => {
 
     it('should filter out committed transactions', async () => {
       const committedLog = {
+        version: 1,
         id: 'committed1',
         status: 'committed',
         operations: [],
-        projectPath: '/test',
+        projectRoot: '/test',
+        projectRealRoot: '/test',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test'],
+        allowedProjectRealRoots: ['/test'],
         startTime: '2024-01-01',
       };
       fsMock.readdir.mockResolvedValue(['committed1.json']);
@@ -393,9 +445,15 @@ describe('Transaction', () => {
 
     it('should return first pending transaction', async () => {
       const mockLog = {
+        version: 1,
         id: 'pending1',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [],
         status: 'pending',
       };
@@ -411,16 +469,22 @@ describe('Transaction', () => {
 
     it('should finalize committed transactions without rolling back project content', async () => {
       const committedLog = {
+        version: 1,
         id: 'committed-materialize',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [
           {
             type: 'materialize',
-            target: '/project/dependencies',
+            target: '/test/project/dependencies',
             source: '/store/lib/commit/_shared/dependencies',
-            backup: '/project/.dependencies.backup',
-            temp: '/project/.dependencies.temp',
+            backup: '/test/project/.dependencies.tanmi-dock-committed-materialize-link-backup',
+            temp: '/test/project/.dependencies.tanmi-dock-committed-materialize-materializing',
             completed: true,
           },
         ],
@@ -435,11 +499,13 @@ describe('Transaction', () => {
       const tx = await Transaction.findPending();
 
       expect(tx).toBeNull();
-      expect(fsMock.rm).toHaveBeenCalledWith('/project/.dependencies.backup', {
+      expect(fsMock.rm).toHaveBeenCalledWith(
+        '/test/project/.dependencies.tanmi-dock-committed-materialize-link-backup', {
         recursive: true,
         force: true,
       });
-      expect(fsMock.rm).toHaveBeenCalledWith('/project/.dependencies.temp', {
+      expect(fsMock.rm).toHaveBeenCalledWith(
+        '/test/project/.dependencies.tanmi-dock-committed-materialize-materializing', {
         recursive: true,
         force: true,
       });
@@ -448,19 +514,190 @@ describe('Transaction', () => {
       );
       expect(fsMock.symlink).not.toHaveBeenCalled();
     });
+
+    it('should preserve corrupted logs and stop instead of silently ignoring them', async () => {
+      fsMock.readdir.mockResolvedValue(['corrupted.json']);
+      fsMock.readFile.mockResolvedValue('{invalid-json');
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.findPending()).rejects.toThrow('事务日志损坏或不可安全恢复');
+
+      expect(fsMock.unlink).not.toHaveBeenCalled();
+      expect(fsMock.rm).not.toHaveBeenCalled();
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('should stop on unreadable transaction logs', async () => {
+      fsMock.readdir.mockResolvedValue(['unreadable.json']);
+      fsMock.readFile.mockRejectedValue(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.findPending()).rejects.toThrow('permission denied');
+      expect(fsMock.rm).not.toHaveBeenCalled();
+    });
+
+    it('should reject legacy logs without a safety version and keep the file', async () => {
+      fsMock.readdir.mockResolvedValue(['legacy.json']);
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          id: 'legacy',
+          startTime: '2024-01-01T00:00:00Z',
+          projectPath: '/test/project',
+          operations: [],
+          status: 'pending',
+        })
+      );
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.findPending()).rejects.toThrow('日志版本缺失或不受支持');
+      expect(fsMock.unlink).not.toHaveBeenCalled();
+    });
+
+    it('should reject a log whose file name does not match its transaction id', async () => {
+      fsMock.readdir.mockResolvedValue(['different.json']);
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: 1,
+          id: 'expected',
+          startTime: '2024-01-01T00:00:00Z',
+          projectRoot: '/test/project',
+          projectRealRoot: '/test/project',
+          storeRoot: '/store',
+          storeRealRoot: '/store',
+          allowedProjectRoots: ['/test/project'],
+          allowedProjectRealRoots: ['/test/project'],
+          operations: [],
+          status: 'pending',
+        })
+      );
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.findPending()).rejects.toThrow('日志文件名与事务编号不一致');
+      expect(fsMock.unlink).not.toHaveBeenCalled();
+    });
+
+    it('should reject transaction targets outside the recorded project root', async () => {
+      fsMock.readdir.mockResolvedValue(['outside-target.json']);
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: 1,
+          id: 'outside-target',
+          startTime: '2024-01-01T00:00:00Z',
+          projectRoot: '/test/project',
+          projectRealRoot: '/test/project',
+          storeRoot: '/store',
+          storeRealRoot: '/store',
+          allowedProjectRoots: ['/test/project'],
+          allowedProjectRealRoots: ['/test/project'],
+          operations: [
+            {
+              type: 'replace-path',
+              target: '/outside/data',
+              targetExisted: false,
+              completed: true,
+            },
+          ],
+          status: 'pending',
+        })
+      );
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.findPending()).rejects.toThrow('超出项目和 Registry 范围');
+      expect(fsMock.rm).not.toHaveBeenCalled();
+    });
+
+    it('should stop rollback when a project parent resolves outside the recorded physical root', async () => {
+      const id = 'physical-escape';
+      fsMock.readdir.mockResolvedValue([`${id}.json`]);
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: 1,
+          id,
+          startTime: '2024-01-01T00:00:00Z',
+          projectRoot: '/test/project',
+          projectRealRoot: '/test/project',
+          storeRoot: '/store',
+          storeRealRoot: '/store',
+          allowedProjectRoots: ['/test/project'],
+          allowedProjectRealRoots: ['/test/project'],
+          operations: [
+            {
+              type: 'replace-file',
+              target: '/test/project/.cache/codepac-dep.json',
+              source: '/test/project/codepac-dep.json',
+              backup: `/test/project/.cache/.codepac-dep.json.tanmi-dock-${id}-cache-backup`,
+              temp: `/test/project/.cache/.codepac-dep.json.tanmi-dock-${id}-cache-writing`,
+              targetExisted: false,
+              completed: true,
+            },
+          ],
+          status: 'pending',
+        })
+      );
+      fsMock.lstat.mockResolvedValue({ isSymbolicLink: () => false });
+      fsMock.realpath.mockImplementation(async (target: string) =>
+        target === '/test/project/.cache' ? '/outside/cache' : target
+      );
+      fsMock.writeFile.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = await Transaction.findPending();
+      const errors = await tx!.rollback();
+
+      expect(errors).toEqual([expect.stringContaining('越出项目物理范围')]);
+      expect(fsMock.rm).not.toHaveBeenCalled();
+      expect(tx!.getStatus()).toBe('pending');
+    });
+
+    it('should recover every safe pending transaction before a write command continues', async () => {
+      const pendingLog = {
+        version: 1,
+        id: 'recover-before-write',
+        startTime: '2026-07-24T00:00:00.000Z',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
+        operations: [],
+        status: 'pending',
+      };
+      fsMock.readdir
+        .mockResolvedValueOnce([`${pendingLog.id}.json`])
+        .mockResolvedValue([]);
+      fsMock.readFile.mockResolvedValue(JSON.stringify(pendingLog));
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).resolves.toBe(1);
+      expect(fsMock.unlink).toHaveBeenCalledWith(
+        `/mock/.tanmi-dock/transactions/${pendingLog.id}.json`
+      );
+    });
   });
 
   describe('rollback', () => {
     it('should refuse to roll back a committed transaction', async () => {
       const committedLog = {
+        version: 1,
         id: 'committed-no-rollback',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [
           {
             type: 'materialize',
-            target: '/project/dependencies',
+            target: '/test/project/dependencies',
             source: '/store/lib/commit/_shared/dependencies',
+            backup: '/test/project/.dependencies.tanmi-dock-committed-no-rollback-link-backup',
+            temp: '/test/project/.dependencies.tanmi-dock-committed-no-rollback-materializing',
             completed: true,
           },
         ],
@@ -476,11 +713,17 @@ describe('Transaction', () => {
       expect(fsMock.symlink).not.toHaveBeenCalled();
     });
 
-    it('should rollback link operation by removing symlink', async () => {
+    it('should keep a legacy link pending when the original target was not backed up', async () => {
       const mockLog = {
+        version: 1,
         id: 'rollback1',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [{ type: 'link', target: '/target/link', source: '/source', completed: true }],
         status: 'pending',
       };
@@ -491,18 +734,21 @@ describe('Transaction', () => {
       fsMock.writeFile.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = await Transaction.findPending();
-      const errors = await tx!.rollback();
-
-      expect(errors).toHaveLength(0);
-      expect(fsMock.unlink).toHaveBeenCalledWith('/target/link');
+      await expect(Transaction.findPending()).rejects.toThrow('不支持自动恢复的旧类型: link');
+      expect(fsMock.unlink).not.toHaveBeenCalledWith('/target/link');
     });
 
     it('should remove a link wrapper directory created by the failed transaction', async () => {
       const mockLog = {
+        version: 1,
         id: 'rollback-link-wrapper',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [
           {
             type: 'link',
@@ -522,21 +768,21 @@ describe('Transaction', () => {
       fsMock.unlink.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = await Transaction.findPending();
-      const errors = await tx!.rollback();
-
-      expect(errors).toEqual([]);
-      expect(fsMock.rm).toHaveBeenCalledWith('/project/libParent', {
-        recursive: true,
-        force: true,
-      });
+      await expect(Transaction.findPending()).rejects.toThrow('不支持自动恢复的旧类型: link');
+      expect(fsMock.rm).not.toHaveBeenCalled();
     });
 
     it('should rollback unlink operation by recreating symlink', async () => {
       const mockLog = {
+        version: 1,
         id: 'rollback2',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [
           { type: 'unlink', target: '/target/link', source: '/source', completed: true },
         ],
@@ -549,17 +795,23 @@ describe('Transaction', () => {
       fsMock.unlink.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = await Transaction.findPending();
-      await tx!.rollback();
-
-      expect(fsMock.symlink).toHaveBeenCalledWith('/source', '/target/link', 'dir');
+      await expect(Transaction.findPending()).rejects.toThrow(
+        '不支持自动恢复的旧类型: unlink'
+      );
+      expect(fsMock.symlink).not.toHaveBeenCalled();
     });
 
-    it('should rollback absorb operation by moving back', async () => {
+    it('should keep legacy absorb pending without moving the whole Store commit', async () => {
       const mockLog = {
+        version: 1,
         id: 'rollback3',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [
           { type: 'absorb', target: '/store/lib', source: '/project/lib', completed: true },
         ],
@@ -572,17 +824,80 @@ describe('Transaction', () => {
       fsMock.unlink.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = await Transaction.findPending();
-      await tx!.rollback();
+      await expect(Transaction.findPending()).rejects.toThrow(
+        '不支持自动恢复的旧类型: absorb'
+      );
+      expect(fsMock.rename).not.toHaveBeenCalledWith('/store/lib', '/project/lib');
+    });
 
-      expect(fsMock.rename).toHaveBeenCalledWith('/store/lib', '/project/lib');
+    it('should report a move recovery failure and keep the transaction pending', async () => {
+      const mockLog = {
+        version: 1,
+        id: 'rollback-move-failure',
+        startTime: '2024-01-01T00:00:00Z',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
+        operations: [
+          { type: 'move', target: '/store/move', source: '/project/move', completed: true },
+        ],
+        status: 'pending',
+      };
+      fsMock.readdir.mockResolvedValue(['rollback-move-failure.json']);
+      fsMock.readFile.mockResolvedValue(JSON.stringify(mockLog));
+      fsMock.rename.mockImplementation(async (source: string, target: string) => {
+        if (source === '/store/move' && target === '/project/move') {
+          throw new Error('permission denied');
+        }
+      });
+      fsMock.writeFile.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.findPending()).rejects.toThrow('不支持自动恢复的旧类型: move');
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('should keep a legacy replace pending without deleting the current link', async () => {
+      const mockLog = {
+        version: 1,
+        id: 'rollback-legacy-replace',
+        startTime: '2024-01-01T00:00:00Z',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
+        operations: [
+          { type: 'replace', target: '/project/lib', source: '/store/lib', completed: true },
+        ],
+        status: 'pending',
+      };
+      fsMock.readdir.mockResolvedValue(['rollback-legacy-replace.json']);
+      fsMock.readFile.mockResolvedValue(JSON.stringify(mockLog));
+      fsMock.writeFile.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.findPending()).rejects.toThrow(
+        '不支持自动恢复的旧类型: replace'
+      );
+      expect(fsMock.unlink).not.toHaveBeenCalledWith('/project/lib');
     });
 
     it('should rollback download operation by removing directory', async () => {
       const mockLog = {
+        version: 1,
         id: 'rollback4',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [{ type: 'download', target: '/store/newlib', completed: true }],
         status: 'pending',
       };
@@ -593,24 +908,30 @@ describe('Transaction', () => {
       fsMock.unlink.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = await Transaction.findPending();
-      await tx!.rollback();
-
-      expect(fsMock.rm).toHaveBeenCalledWith('/store/newlib', { recursive: true, force: true });
+      await expect(Transaction.findPending()).rejects.toThrow(
+        '不支持自动恢复的旧类型: download'
+      );
+      expect(fsMock.rm).not.toHaveBeenCalled();
     });
 
     it('should restore materialized link from backup after an interrupted replacement', async () => {
       const mockLog = {
+        version: 1,
         id: 'rollback-materialize',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [
           {
             type: 'materialize',
-            target: '/project/dependencies',
+            target: '/test/project/dependencies',
             source: '/store/lib/commit/_shared/dependencies',
-            backup: '/project/.dependencies.backup',
-            temp: '/project/.dependencies.temp',
+            backup: '/test/project/.dependencies.tanmi-dock-rollback-materialize-link-backup',
+            temp: '/test/project/.dependencies.tanmi-dock-rollback-materialize-materializing',
             completed: false,
           },
         ],
@@ -629,23 +950,229 @@ describe('Transaction', () => {
       const errors = await tx!.rollback();
 
       expect(errors).toHaveLength(0);
-      expect(fsMock.rm).toHaveBeenCalledWith('/project/dependencies', {
+      expect(fsMock.rm).toHaveBeenCalledWith('/test/project/dependencies', {
         recursive: true,
         force: true,
       });
       expect(fsMock.rename).toHaveBeenCalledWith(
-        '/project/.dependencies.backup',
-        '/project/dependencies'
+        '/test/project/.dependencies.tanmi-dock-rollback-materialize-link-backup',
+        '/test/project/dependencies'
+      );
+    });
+
+    it('should restore the previous cache file after an interrupted replacement', async () => {
+      const mockLog = {
+        version: 1,
+        id: 'rollback-replace-file',
+        startTime: '2024-01-01T00:00:00Z',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
+        operations: [
+          {
+            type: 'replace-file',
+            target: '/test/project/.cache/codepac-dep.json',
+            source: '/test/project/codepac-dep.json',
+            backup: '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-replace-file-cache-backup',
+            temp: '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-replace-file-cache-writing',
+            targetExisted: true,
+            completed: false,
+          },
+        ],
+        status: 'pending',
+      };
+      fsMock.readdir.mockResolvedValue(['rollback-replace-file.json']);
+      fsMock.readFile.mockResolvedValue(JSON.stringify(mockLog));
+      fsMock.lstat.mockResolvedValue({ isSymbolicLink: () => true });
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = await Transaction.findPending();
+      const errors = await tx!.rollback();
+
+      expect(errors).toEqual([]);
+      expect(fsMock.rm).toHaveBeenCalledWith('/test/project/.cache/codepac-dep.json', {
+        recursive: true,
+        force: true,
+      });
+      expect(fsMock.rename).toHaveBeenCalledWith(
+        '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-replace-file-cache-backup',
+        '/test/project/.cache/codepac-dep.json'
+      );
+      expect(fsMock.rm).toHaveBeenCalledWith(
+        '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-replace-file-cache-writing', {
+        recursive: true,
+        force: true,
+      });
+    });
+
+    it('should remove a newly installed cache file after an interrupted replacement', async () => {
+      const mockLog = {
+        version: 1,
+        id: 'rollback-new-file',
+        startTime: '2024-01-01T00:00:00Z',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
+        operations: [
+          {
+            type: 'replace-file',
+            target: '/test/project/.cache/codepac-dep.json',
+            source: '/test/project/codepac-dep.json',
+            backup: '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-new-file-cache-backup',
+            temp: '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-new-file-cache-writing',
+            targetExisted: false,
+            completed: false,
+          },
+        ],
+        status: 'pending',
+      };
+      fsMock.readdir.mockResolvedValue(['rollback-new-file.json']);
+      fsMock.readFile.mockResolvedValue(JSON.stringify(mockLog));
+      fsMock.lstat.mockImplementation(async (target: string) => {
+        if (target === '/test/project/.cache') return { isSymbolicLink: () => false };
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      });
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = await Transaction.findPending();
+      const errors = await tx!.rollback();
+
+      expect(errors).toEqual([]);
+      expect(fsMock.rm).toHaveBeenCalledWith('/test/project/.cache/codepac-dep.json', {
+        recursive: true,
+        force: true,
+      });
+      expect(fsMock.rm).toHaveBeenCalledWith(
+        '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-new-file-cache-writing', {
+        recursive: true,
+        force: true,
+      });
+    });
+
+    it('should keep the original cache file when replacement stopped before backup', async () => {
+      const mockLog = {
+        version: 1,
+        id: 'rollback-cache-before-backup',
+        startTime: '2024-01-01T00:00:00Z',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
+        operations: [
+          {
+            type: 'replace-file',
+            target: '/test/project/.cache/codepac-dep.json',
+            source: '/test/project/codepac-dep.json',
+            backup: '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-cache-before-backup-cache-backup',
+            temp: '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-cache-before-backup-cache-writing',
+            targetExisted: true,
+            completed: false,
+          },
+        ],
+        status: 'pending',
+      };
+      fsMock.readdir.mockResolvedValue(['rollback-cache-before-backup.json']);
+      fsMock.readFile.mockResolvedValue(JSON.stringify(mockLog));
+      fsMock.lstat.mockImplementation(async (target: string) => {
+        if (target === '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-cache-before-backup-cache-backup') {
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        }
+        return { isSymbolicLink: () => false };
+      });
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = await Transaction.findPending();
+      await expect(tx!.rollback()).resolves.toEqual([]);
+
+      expect(fsMock.rm).not.toHaveBeenCalledWith('/test/project/.cache/codepac-dep.json', {
+        recursive: true,
+        force: true,
+      });
+    });
+
+    it('should keep the transaction pending when original cache and backup are both missing', async () => {
+      const mockLog = {
+        version: 1,
+        id: 'rollback-cache-missing-original',
+        startTime: '2024-01-01T00:00:00Z',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
+        operations: [
+          {
+            type: 'replace-file',
+            target: '/test/project/.cache/codepac-dep.json',
+            source: '/test/project/codepac-dep.json',
+            backup: '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-cache-missing-original-cache-backup',
+            temp: '/test/project/.cache/.codepac-dep.json.tanmi-dock-rollback-cache-missing-original-cache-writing',
+            targetExisted: true,
+            completed: false,
+          },
+        ],
+        status: 'pending',
+      };
+      fsMock.readdir.mockResolvedValue(['rollback-cache-missing-original.json']);
+      fsMock.readFile.mockResolvedValue(JSON.stringify(mockLog));
+      fsMock.lstat.mockImplementation(async (target: string) => {
+        if (target === '/test/project/.cache') return { isSymbolicLink: () => false };
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      });
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = await Transaction.findPending();
+      const errors = await tx!.rollback();
+
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain('原文件和事务备份均不存在');
+      expect(tx!.getStatus()).toBe('pending');
+      expect(fsMock.unlink).not.toHaveBeenCalledWith(
+        expect.stringContaining('rollback-cache-missing-original.json')
       );
     });
 
     it('should skip incomplete operations during rollback', async () => {
       const mockLog = {
+        version: 1,
         id: 'rollback5',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [
-          { type: 'link', target: '/completed', source: '/src', completed: true },
+          {
+            type: 'link',
+            target: '/completed',
+            source: '/src',
+            targetExisted: false,
+            completed: true,
+          },
           { type: 'link', target: '/incomplete', source: '/src', completed: false },
         ],
         status: 'pending',
@@ -657,21 +1184,23 @@ describe('Transaction', () => {
       fsMock.writeFile.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      const tx = await Transaction.findPending();
-      await tx!.rollback();
-
-      // Only the completed operation should be rolled back
-      expect(fsMock.unlink).toHaveBeenCalledTimes(2); // lstat unlink + final unlink
-      expect(fsMock.unlink).toHaveBeenCalledWith('/completed');
+      await expect(Transaction.findPending()).rejects.toThrow('不支持自动恢复的旧类型: link');
+      expect(fsMock.rm).not.toHaveBeenCalled();
     });
   });
 
   describe('recover', () => {
     it('should recover transaction from id', async () => {
       const mockLog = {
+        version: 1,
         id: 'recover1',
         startTime: '2024-01-01T00:00:00Z',
-        projectPath: '/test/project',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
         operations: [],
         status: 'pending',
       };
@@ -685,7 +1214,7 @@ describe('Transaction', () => {
     });
 
     it('should return null for non-existent transaction', async () => {
-      fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+      fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
       const { Transaction } = await import('../../src/core/transaction.js');
       const tx = await Transaction.recover('nonexistent');

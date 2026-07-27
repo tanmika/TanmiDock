@@ -11,7 +11,14 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import path from 'path';
 import fs from 'fs/promises';
-import { createTestEnv, loadRegistry, runCommand, hashPath, type TestEnv } from './setup.js';
+import {
+  createTestEnv,
+  loadRegistry,
+  saveRegistry,
+  runCommand,
+  hashPath,
+  type TestEnv,
+} from './setup.js';
 import { absorbLib, getStorePath } from '../../src/core/store.js';
 
 describe('TC-011: absorbLib 集成测试', () => {
@@ -568,6 +575,49 @@ describe('TC-011: 嵌套依赖注册回归测试', () => {
     // 验证 Store 引用了项目
     const projectHash = hashPath(env.projectDir);
     expect(registry.stores[nestedStoreKey].usedBy).toContain(projectHash);
+
+    // 重复链接不会再次吸收父库，仍需从项目登记恢复隐式嵌套引用。
+    await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+    const registryAfterRelink = await loadRegistry(env);
+    expect(registryAfterRelink.stores[nestedStoreKey].usedBy).toContain(projectHash);
+    expect(
+      registryAfterRelink.projects[projectHash].implicitStoreReferences
+    ).toContainEqual(
+      expect.objectContaining({
+        owner: expect.objectContaining({
+          libName: mainLib.name,
+          commit: mainLib.commit,
+          linkedPath: path.join('3rdparty', mainLib.name),
+        }),
+        storeKeys: [nestedStoreKey],
+      })
+    );
+  });
+
+  it('should preserve legacy implicit usedBy records during the first relink after upgrade', async () => {
+    env = await createTestEnv();
+    const mainLib = { name: 'libLegacyImplicitMain', commit: 'fedcba9876' };
+    const nestedLib = {
+      name: 'libLegacyImplicitNested',
+      commit: 'abcde12345',
+      platforms: ['macOS'],
+    };
+    await createLocalLibWithNestedDeps(env.projectDir, mainLib, [nestedLib]);
+    await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+
+    const projectHash = hashPath(env.projectDir);
+    const nestedStoreKey = `${nestedLib.name}:${nestedLib.commit}:macOS`;
+    const legacyRegistry = await loadRegistry(env);
+    delete legacyRegistry.projects[projectHash].implicitStoreReferences;
+    await saveRegistry(env, legacyRegistry);
+
+    await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+
+    const registryAfter = await loadRegistry(env);
+    expect(registryAfter.stores[nestedStoreKey].usedBy).toContain(projectHash);
+    expect(registryAfter.projects[projectHash].implicitStoreReferences).toContainEqual({
+      storeKeys: [nestedStoreKey],
+    });
   });
 
   it('should register multiple nested libraries from single ABSORB', async () => {

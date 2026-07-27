@@ -25,6 +25,19 @@ function createRegistry(params: {
     getStoreKey: (libName: string, commit: string, platform: string) =>
       `${libName}:${commit}:${platform}`,
     getProject: (hash: string) => projects[hash],
+    getStore: (key: string) =>
+      params.stores.find(
+        (entry) => `${entry.libName}:${entry.commit}:${entry.platform}` === key
+      ),
+    addStoreReference: (key: string, projectHash: string) => {
+      const entry = params.stores.find(
+        (store) => `${store.libName}:${store.commit}:${store.platform}` === key
+      );
+      if (entry && !entry.usedBy.includes(projectHash)) entry.usedBy.push(projectHash);
+    },
+    updateProject: (hash: string, updates: Partial<ProjectInfo>) => {
+      if (projects[hash]) Object.assign(projects[hash], updates);
+    },
     getRaw: () => ({ projects }),
   } as unknown as RegistryManager;
 }
@@ -108,6 +121,30 @@ describe('space inventory', () => {
     });
   });
 
+  it('fails a targeted scan when the commit directory cannot be enumerated', async () => {
+    const root = await createStore();
+    const commitPath = path.join(root, 'libA', 'commit-a');
+    const originalReaddir = fs.readdir.bind(fs);
+    const readdir = vi.spyOn(fs, 'readdir').mockImplementation((target, options) => {
+      if (String(target) === commitPath && options && typeof options === 'object') {
+        return Promise.reject(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
+      }
+      return originalReaddir(target, options as never) as never;
+    });
+    const targetRegistry = createRegistry({ stores: [storeEntry('macOS', 100)] });
+
+    try {
+      await expect(
+        buildStoreSpaceSnapshot(targetRegistry, root, {
+          mode: 'targeted',
+          targets: [{ libName: 'libA', commit: 'commit-a' }],
+        })
+      ).rejects.toThrow('无法安全扫描 Store 版本目录: libA/commit-a');
+    } finally {
+      readdir.mockRestore();
+    }
+  });
+
   it('attributes shared content once per project and includes it in sharing savings', async () => {
     const root = await createStore();
     const project: ProjectInfo = {
@@ -171,7 +208,63 @@ describe('space inventory', () => {
     });
   });
 
-  it('marks unregistered platforms uncertain when project links cannot be inspected', async () => {
+  it('uses real multi-platform links in summary and repairs missing platform references', async () => {
+    const root = await createStore();
+    const wasmPath = path.join(root, 'libA', 'commit-a', 'wasm');
+    await fs.mkdir(wasmPath);
+    await fs.writeFile(path.join(wasmPath, 'lib.a'), Buffer.alloc(4096));
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'td-space-project-'));
+    cleanups.push(() => fs.rm(projectRoot, { recursive: true, force: true }));
+    const linkedRoot = path.join(projectRoot, '3rdparty', 'libA');
+    await fs.mkdir(linkedRoot, { recursive: true });
+    await fs.symlink(path.join(root, 'libA', 'commit-a', 'macOS'), path.join(linkedRoot, 'macOS'));
+    await fs.symlink(wasmPath, path.join(linkedRoot, 'wasm'));
+    const project: ProjectInfo = {
+      path: projectRoot,
+      configPath: path.join(projectRoot, 'codepac-dep.json'),
+      lastLinked: '2026-07-17',
+      platforms: ['wasm', 'macOS'],
+      dependencies: [
+        { libName: 'libA', commit: 'commit-a', platform: 'macOS', linkedPath: '3rdparty/libA' },
+      ],
+    };
+    const stores = [
+      storeEntry('macOS', 100, ['project-a']),
+      storeEntry('wasm', 200),
+      storeEntry('_shared', 300),
+    ];
+    const registry = createRegistry({ stores, projects: { 'project-a': project } });
+
+    const summary = await buildStoreSpaceSnapshot(registry, root, { mode: 'summary' });
+    const wasm = summary.commits[0].segments.find((segment) => segment.platform === 'wasm');
+    expect(wasm?.projectRefs).toEqual(['project-a']);
+    expect(buildCleanupCandidates(summary)[0].platforms.find((item) => item.platform === 'wasm')?.referencedBy)
+      .toEqual(['project-a']);
+
+    const audit = await buildStoreSpaceSnapshot(registry, root, { mode: 'audit' });
+    expect(audit.issues).toContainEqual(expect.objectContaining({
+      kind: 'reference-mismatch',
+      platform: 'wasm',
+      message: expect.stringContaining('project=project-a'),
+    }));
+
+    const { repairRecordedProjectReferences } = await import('../../src/core/space/inventory.js');
+    const repaired = await repairRecordedProjectReferences(registry, root);
+    expect(repaired).toMatchObject({
+      projectsUpdated: 1,
+      dependenciesAdded: 1,
+      storeReferencesAdded: 1,
+    });
+    expect(project.dependencies).toContainEqual({
+      libName: 'libA',
+      commit: 'commit-a',
+      platform: 'wasm',
+      linkedPath: '3rdparty/libA',
+    });
+    expect(stores.find((entry) => entry.platform === 'wasm')?.usedBy).toEqual(['project-a']);
+  });
+
+  it('marks registered platforms uncertain and non-reclaimable when project links cannot be inspected', async () => {
     const root = await createStore();
     const wasmPath = path.join(root, 'libA', 'commit-a', 'wasm');
     await fs.mkdir(wasmPath);
@@ -197,7 +290,7 @@ describe('space inventory', () => {
       return originalReaddir(target, options as never) as never;
     });
     const registry = createRegistry({
-      stores: [storeEntry('macOS', 100)],
+      stores: [storeEntry('macOS', 100), storeEntry('wasm', 200)],
       projects: { 'project-a': project },
     });
 
@@ -206,6 +299,11 @@ describe('space inventory', () => {
       const wasm = snapshot.commits[0].segments.find((segment) => segment.platform === 'wasm');
       expect(wasm?.referenceStatus).toBe('uncertain');
       expect(wasm?.referenceWarnings[0]).toContain('无法检查项目链接');
+      expect(snapshot.totals.reclaimable.bytes).toBe(0);
+      expect(
+        buildCleanupCandidates(snapshot)[0].platforms.find((platform) => platform.platform === 'wasm')
+          ?.referenceStatus
+      ).toBe('uncertain');
     } finally {
       readdir.mockRestore();
     }

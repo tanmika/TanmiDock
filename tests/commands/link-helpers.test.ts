@@ -99,6 +99,11 @@ vi.mock('../../src/utils/disk.js', () => ({
 vi.mock('../../src/utils/fs-utils.js', () => ({
   getDirSize: vi.fn(),
   getDirectoryIntegrity: vi.fn(),
+  isPathMissingError: vi.fn(
+    (err: unknown) =>
+      (err as NodeJS.ErrnoException).code === 'ENOENT' ||
+      (err as NodeJS.ErrnoException).code === 'ENOTDIR'
+  ),
 }));
 vi.mock('../../src/utils/progress.js', () => ({
   ProgressTracker: vi.fn(),
@@ -130,6 +135,175 @@ describe('link helpers', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  describe('cleanupDownloadTempDir', () => {
+    it('logs cleanup failures and keeps the completed Store import valid', async () => {
+      const fs = await import('fs/promises');
+      const fsMock = fs.default as { rm: ReturnType<typeof vi.fn> };
+      fsMock.rm.mockRejectedValue(new Error('permission denied'));
+      const logger = await import('../../src/utils/logger.js') as {
+        debug: ReturnType<typeof vi.fn>;
+        warn: ReturnType<typeof vi.fn>;
+      };
+      const { cleanupDownloadTempDir } = await import('../../src/commands/link.js');
+
+      await expect(
+        cleanupDownloadTempDir('/tmp/download-one', {
+          libName: 'mylib',
+          commit: 'commit1',
+          stage: 'test-import',
+        })
+      ).resolves.toBeUndefined();
+
+      expect(logger.debug).toHaveBeenCalledWith(
+        expect.stringContaining('stage=test-import, lib=mylib, commit=commit1, temp=/tmp/download-one')
+      );
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'stage=test-import, lib=mylib, commit=commit1, temp=/tmp/download-one, message=permission denied'
+        )
+      );
+    });
+  });
+
+  describe('runParallelDownloadBatch', () => {
+    it('stops the progress manager when task creation throws', async () => {
+      const stop = vi.fn();
+      const { runParallelDownloadBatch } = await import('../../src/commands/link.js');
+
+      await expect(
+        runParallelDownloadBatch(() => {
+          throw new Error('schedule failed');
+        }, { stop })
+      ).rejects.toThrow('schedule failed');
+
+      expect(stop).toHaveBeenCalledOnce();
+    });
+
+    it('stops the progress manager when a task rejects', async () => {
+      const stop = vi.fn();
+      const { runParallelDownloadBatch } = await import('../../src/commands/link.js');
+
+      await expect(
+        runParallelDownloadBatch(
+          () => [Promise.resolve('ok'), Promise.reject(new Error('task failed'))],
+          { stop }
+        )
+      ).rejects.toThrow('task failed');
+
+      expect(stop).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe('resolveLinkedPlatforms', () => {
+    function directoryStat() {
+      return { isDirectory: () => true, isSymbolicLink: () => false };
+    }
+
+    it('returns every platform that links to the current Store version', async () => {
+      const fs = await import('fs/promises');
+      const fsMock = fs.default as {
+        lstat: ReturnType<typeof vi.fn>;
+        readdir: ReturnType<typeof vi.fn>;
+        readlink: ReturnType<typeof vi.fn>;
+      };
+      fsMock.lstat.mockResolvedValue(directoryStat());
+      fsMock.readdir.mockResolvedValue([
+        { name: 'macOS', isSymbolicLink: () => true },
+        { name: 'wasm', isSymbolicLink: () => true },
+        { name: 'codepac-dep.json', isSymbolicLink: () => false },
+      ]);
+      fsMock.readlink.mockImplementation(async (entryPath: string) =>
+        entryPath.endsWith('/wasm') ? '/store/libA/commit-a/wasm' : '/store/libA/commit-a/macOS'
+      );
+      const platform = await import('../../src/core/platform.js') as {
+        pathsEqual: ReturnType<typeof vi.fn>;
+      };
+      platform.pathsEqual.mockImplementation((left: string, right: string) => left === right);
+      const { resolveLinkedPlatforms } = await import('../../src/commands/link.js');
+
+      await expect(
+        resolveLinkedPlatforms({
+          libName: 'libA',
+          commit: 'commit-a',
+          localPath: '/project/3rdparty/libA',
+          storeCommitPath: '/store/libA/commit-a',
+        })
+      ).resolves.toEqual(['macOS', 'wasm']);
+    });
+
+    it('rejects a platform directory whose shape cannot prove a Store link', async () => {
+      const fs = await import('fs/promises');
+      const fsMock = fs.default as {
+        lstat: ReturnType<typeof vi.fn>;
+        readdir: ReturnType<typeof vi.fn>;
+      };
+      fsMock.lstat.mockResolvedValue(directoryStat());
+      fsMock.readdir.mockResolvedValue([
+        { name: 'wasm', isSymbolicLink: () => false },
+      ]);
+      const { resolveLinkedPlatforms } = await import('../../src/commands/link.js');
+
+      await expect(
+        resolveLinkedPlatforms({
+          libName: 'libA',
+          commit: 'commit-a',
+          localPath: '/project/3rdparty/libA',
+          storeCommitPath: '/store/libA/commit-a',
+        })
+      ).rejects.toThrow(
+        'lib=libA, commit=commit-a, local=/project/3rdparty/libA, store=/store/libA/commit-a, detail=平台项不是符号链接'
+      );
+    });
+
+    it('rejects an unreadable project directory without falling back to requested platforms', async () => {
+      const fs = await import('fs/promises');
+      const fsMock = fs.default as { lstat: ReturnType<typeof vi.fn> };
+      fsMock.lstat.mockRejectedValue(
+        Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      );
+      const logger = await import('../../src/utils/logger.js') as {
+        error: ReturnType<typeof vi.fn>;
+      };
+      const { resolveLinkedPlatforms } = await import('../../src/commands/link.js');
+
+      await expect(
+        resolveLinkedPlatforms({
+          libName: 'libA',
+          commit: 'commit-a',
+          localPath: '/project/3rdparty/libA',
+          storeCommitPath: '/store/libA/commit-a',
+        })
+      ).rejects.toThrow('detail=permission denied');
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'lib=libA, commit=commit-a, local=/project/3rdparty/libA, store=/store/libA/commit-a'
+        )
+      );
+    });
+
+    it('rejects a directory with no platform links instead of writing guessed references', async () => {
+      const fs = await import('fs/promises');
+      const fsMock = fs.default as {
+        lstat: ReturnType<typeof vi.fn>;
+        readdir: ReturnType<typeof vi.fn>;
+      };
+      fsMock.lstat.mockResolvedValue(directoryStat());
+      fsMock.readdir.mockResolvedValue([
+        { name: 'codepac-dep.json', isSymbolicLink: () => false },
+      ]);
+      const { resolveLinkedPlatforms } = await import('../../src/commands/link.js');
+
+      await expect(
+        resolveLinkedPlatforms({
+          libName: 'libA',
+          commit: 'commit-a',
+          localPath: '/project/3rdparty/libA',
+          storeCommitPath: '/store/libA/commit-a',
+        })
+      ).rejects.toThrow('detail=项目目录中没有指向当前 Store 版本的平台链接');
+    });
   });
 
   describe('createStoreEntryWithIntegrity', () => {
@@ -383,6 +557,9 @@ describe('link helpers', () => {
       };
       storeMock.getStorePath.mockResolvedValue('/store');
       storeMock.exists.mockResolvedValue(false);
+      const fs = await import('fs/promises');
+      const fsMock = fs.default as { readdir: ReturnType<typeof vi.fn> };
+      fsMock.readdir.mockResolvedValue([]);
 
       const { resolveLibraryGeneralState } = await import('../../src/commands/link.js');
       const result = await resolveLibraryGeneralState(

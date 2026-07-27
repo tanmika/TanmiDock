@@ -87,6 +87,8 @@ export interface ProjectInfo {
   optionalConfigs?: string[]; // 用户选择的可选配置文件名列表
   submodules?: string[]; // 上次选择的 submodule 相对路径列表（记忆用户选择）
   submoduleOptionalConfigs?: Record<string, string[]>; // 每个 submodule 上次选择的可选配置
+  /** 配置未显式声明、但随父库吸收到 Store 的嵌套库引用。 */
+  implicitStoreReferences?: ImplicitStoreReference[];
 }
 
 /**
@@ -98,6 +100,12 @@ export interface DependencyRef {
   platform: string; // 该依赖对应的平台
   linkedPath: string;
   scope?: string; // submodule 相对路径，主项目为 undefined
+}
+
+export interface ImplicitStoreReference {
+  /** 历史 Registry 无法恢复父依赖时为空；这类引用保留到项目 unlink。 */
+  owner?: Omit<DependencyRef, 'platform'>;
+  storeKeys: string[];
 }
 
 /**

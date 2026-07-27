@@ -119,8 +119,10 @@ describe('TC-023: E2E 端到端测试', () => {
       let registry = await loadRegistry(env);
       const projectHash = hashPath(env.projectDir);
       expect(registry.projects[projectHash]).toBeDefined();
-      // 每个库一个 dependency 条目（使用 primaryPlatform），platforms 数组记录所有链接的平台
-      expect(registry.projects[projectHash].dependencies.length).toBe(1);
+      // 每个真实链接平台保存一条依赖，清理和空间统计才能精确判断平台引用。
+      expect(
+        registry.projects[projectHash].dependencies.map((dependency) => dependency.platform).sort()
+      ).toEqual(['iOS', 'macOS']);
       expect(registry.projects[projectHash].platforms).toContain('macOS');
       expect(registry.projects[projectHash].platforms).toContain('iOS');
 

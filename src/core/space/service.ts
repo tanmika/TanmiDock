@@ -3,6 +3,7 @@ import * as store from '../store.js';
 import {
   buildCleanupCandidates,
   buildProjectSpaceReport,
+  repairRecordedProjectReferences,
   buildSharingSpaceReport,
   buildStoreSpaceSnapshot,
 } from './inventory.js';
@@ -63,6 +64,10 @@ export class SpaceService {
 
   buildCalibrationPlan(snapshot: StoreSpaceSnapshot): SpaceCalibrationPlan {
     return buildCalibrationPlan(snapshot);
+  }
+
+  repairProjectReferences() {
+    return repairRecordedProjectReferences(this.registry, this.storePath);
   }
 
   createCalibrationExecutor(): CalibrationExecutor {

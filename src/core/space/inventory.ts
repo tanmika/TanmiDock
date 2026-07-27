@@ -4,7 +4,7 @@ import path from 'path';
 import type { Dirent } from 'fs';
 import pLimit from 'p-limit';
 import { GENERAL_PLATFORM, SHARED_PLATFORM, isPlatformDir } from '../platform.js';
-import { debug } from '../../utils/logger.js';
+import { debug, error } from '../../utils/logger.js';
 import type RegistryManager from '../registry.js';
 import { measureDirectory, pathExists } from './meter.js';
 import { createSpaceAmount } from './types.js';
@@ -201,8 +201,10 @@ async function inspectCommit(
   const ignoredArtifacts: StoreSpaceSnapshot['ignoredArtifacts'] = [];
   const commitExists = await pathExists(commit.commitPath);
   if (!commitExists) {
+    commit.measured = createSpaceAmount(0, 'allocated', 'exact', '目录不存在');
     for (const segment of commit.segments) {
       segment.state = 'missing';
+      segment.measured = createSpaceAmount(0, 'allocated', 'exact', '目录不存在');
       issues.push({
         kind: 'missing',
         id: commit.id,
@@ -215,7 +217,19 @@ async function inspectCommit(
     return ignoredArtifacts;
   }
 
-  const children = await fs.readdir(commit.commitPath, { withFileTypes: true }).catch(() => []);
+  let children: Dirent[];
+  try {
+    children = await fs.readdir(commit.commitPath, { withFileTypes: true });
+  } catch (err) {
+    commit.state = 'partial';
+    error(
+      `[space] 版本目录枚举失败，停止目标扫描: lib=${commit.id.libName}, commit=${commit.id.commit}, path=${commit.commitPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+    );
+    throw new Error(
+      `无法安全扫描 Store 版本目录: ${commit.id.libName}/${commit.id.commit}: ${(err as Error).message}`,
+      { cause: err }
+    );
+  }
   for (const child of children) {
     if (!child.isDirectory()) continue;
     const isShared = child.name === SHARED_PLATFORM;
@@ -295,6 +309,7 @@ async function inspectCommit(
   for (const segment of commit.segments) {
     if (!(await pathExists(segment.physicalPath))) {
       segment.state = 'missing';
+      segment.measured = createSpaceAmount(0, 'allocated', 'exact', '目录不存在');
       issues.push({
         kind: 'missing',
         id: commit.id,
@@ -404,7 +419,7 @@ async function inspectProjectDependencyLinks(
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return;
     const warning = `无法检查项目链接 ${linkPath}: ${(err as Error).message}`;
-    for (const segment of commit.segments.filter((item) => item.state === 'unregistered')) {
+    for (const segment of commit.segments.filter((item) => item.projectRefs.length === 0)) {
       if (!segment.referenceWarnings.includes(warning)) segment.referenceWarnings.push(warning);
       if (segment.referenceStatus !== 'referenced') segment.referenceStatus = 'uncertain';
     }
@@ -414,7 +429,8 @@ async function inspectProjectDependencyLinks(
 async function enrichProjectReferences(
   registry: RegistryManager,
   commits: StoreCommitSpace[],
-  inspectLinks: boolean
+  inspectLinks: boolean,
+  inspectOnlyUnreferenced = false
 ): Promise<void> {
   const projects = Object.entries(registry.getRaw().projects);
   for (const [projectHash, project] of projects) {
@@ -438,7 +454,12 @@ async function enrichProjectReferences(
       if (expectedSegment) {
         addReference(expectedSegment, { source: 'project-dependency', projectHash });
       }
-      if (inspectLinks) {
+      const needsLinkInspection = commit.segments.some(
+        (segment) =>
+          (segment.kind === 'platform' || commit.layout === 'general') &&
+          segment.projectRefs.length === 0
+      );
+      if (inspectLinks && (!inspectOnlyUnreferenced || needsLinkInspection)) {
         await inspectProjectDependencyLinks(projectHash, project, dependency, commit);
       }
     }
@@ -463,6 +484,150 @@ async function enrichProjectReferences(
       );
     }
   }
+}
+
+function evidenceBelongsToDependency(
+  project: ProjectInfo,
+  dependency: ProjectInfo['dependencies'][number],
+  evidencePath: string | undefined
+): boolean {
+  if (!evidencePath) return false;
+  const linkedPath = path.resolve(project.path, dependency.linkedPath);
+  const normalizedEvidence = path.resolve(evidencePath);
+  return normalizedEvidence === linkedPath || path.dirname(normalizedEvidence) === linkedPath;
+}
+
+function dependencyPlatformForSegment(
+  commit: StoreCommitSpace,
+  segment: StoreSegmentSpace
+): string | undefined {
+  if (segment.kind === 'platform') return segment.platform;
+  return commit.layout === 'general' ? GENERAL_PLATFORM : undefined;
+}
+
+function appendReferenceMismatchIssues(
+  registry: RegistryManager,
+  commits: StoreCommitSpace[],
+  issues: SpaceIssue[]
+): void {
+  const projects = registry.getRaw().projects;
+  const seen = new Set<string>();
+  for (const commit of commits) {
+    for (const segment of commit.segments) {
+      const platform = dependencyPlatformForSegment(commit, segment);
+      if (!platform) continue;
+      for (const evidence of segment.referenceEvidence.filter(
+        (item) => item.source === 'symbolic-link'
+      )) {
+        const project = projects[evidence.projectHash];
+        if (!project) continue;
+        const dependencyRecorded = project.dependencies.some(
+          (dependency) =>
+            dependency.libName === commit.id.libName &&
+            dependency.commit === commit.id.commit &&
+            dependency.platform === platform &&
+            evidenceBelongsToDependency(project, dependency, evidence.path)
+        );
+        const storeReferenceRecorded = segment.entries.some((entry) =>
+          (entry.usedBy ?? []).includes(evidence.projectHash)
+        );
+        if (dependencyRecorded && storeReferenceRecorded) continue;
+        const key = JSON.stringify([
+          commit.id.libName,
+          commit.id.commit,
+          platform,
+          evidence.projectHash,
+          evidence.path,
+        ]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        issues.push({
+          kind: 'reference-mismatch',
+          id: commit.id,
+          platform,
+          message:
+            `真实链接未完整登记: project=${evidence.projectHash}, path=${evidence.path ?? 'unknown'}, ` +
+            `dependencyRecorded=${dependencyRecorded}, storeReferenceRecorded=${storeReferenceRecorded}`,
+        });
+      }
+    }
+  }
+}
+
+export interface ProjectReferenceRepairResult {
+  projectsUpdated: number;
+  dependenciesAdded: number;
+  storeReferencesAdded: number;
+  details: string[];
+}
+
+/**
+ * 根据项目中的真实平台链接补齐 Registry。现有依赖记录只作为链接位置模板，
+ * 实际平台来自指向当前 Store 的符号链接，避免根据项目全局平台列表进行猜测。
+ */
+export async function repairRecordedProjectReferences(
+  registry: RegistryManager,
+  storePath: string
+): Promise<ProjectReferenceRepairResult> {
+  const commits = [...groupRegistryEntries(registry, storePath, []).values()];
+  await enrichProjectReferences(registry, commits, true);
+  let projectsUpdated = 0;
+  let dependenciesAdded = 0;
+  let storeReferencesAdded = 0;
+  const details: string[] = [];
+  const projects = registry.getRaw().projects;
+
+  for (const [projectHash, project] of Object.entries(projects)) {
+    const additions: ProjectInfo['dependencies'] = [];
+    for (const commit of commits) {
+      for (const segment of commit.segments) {
+        const platform = dependencyPlatformForSegment(commit, segment);
+        if (!platform) continue;
+        const evidences = segment.referenceEvidence.filter(
+          (item) => item.source === 'symbolic-link' && item.projectHash === projectHash
+        );
+        for (const evidence of evidences) {
+          const template = project.dependencies.find(
+            (dependency) =>
+              dependency.libName === commit.id.libName &&
+              dependency.commit === commit.id.commit &&
+              evidenceBelongsToDependency(project, dependency, evidence.path)
+          );
+          if (!template) continue;
+          const alreadyRecorded = [...project.dependencies, ...additions].some(
+            (dependency) =>
+              dependency.libName === template.libName &&
+              dependency.commit === template.commit &&
+              dependency.linkedPath === template.linkedPath &&
+              dependency.scope === template.scope &&
+              dependency.platform === platform
+          );
+          if (!alreadyRecorded) {
+            additions.push({ ...template, platform });
+            dependenciesAdded++;
+            details.push(
+              `project=${projectHash}, lib=${template.libName}, commit=${template.commit}, ` +
+              `platform=${platform}, linkedPath=${template.linkedPath}`
+            );
+          }
+          for (const storeKey of segment.registryKeys) {
+            const entry = registry.getStore(storeKey);
+            if (!entry || entry.usedBy.includes(projectHash)) continue;
+            registry.addStoreReference(storeKey, projectHash);
+            storeReferencesAdded++;
+          }
+        }
+      }
+    }
+    if (additions.length > 0) {
+      registry.updateProject(projectHash, {
+        dependencies: [...project.dependencies, ...additions],
+      });
+      projectsUpdated++;
+    }
+  }
+
+  return { projectsUpdated, dependenciesAdded, storeReferencesAdded, details };
 }
 
 /**
@@ -529,16 +694,20 @@ function calculateReclaimableTotal(commits: StoreCommitSpace[]): number {
     const platforms = commit.segments.filter((segment) => segment.kind === 'platform');
     const shared = commit.segments.find((segment) => segment.kind === 'shared');
     if (commit.layout === 'general') {
-      if (shared && shared.projectRefs.length === 0) total += shared.registered?.bytes ?? 0;
+      if (shared && shared.referenceStatus === 'unreferenced') {
+        total += shared.registered?.bytes ?? 0;
+      }
       continue;
     }
     for (const platform of platforms) {
-      if (platform.projectRefs.length === 0) total += platform.registered?.bytes ?? 0;
+      if (platform.referenceStatus === 'unreferenced') {
+        total += platform.registered?.bytes ?? 0;
+      }
     }
     if (
       shared &&
       platforms.length > 0 &&
-      platforms.every((segment) => segment.projectRefs.length === 0)
+      platforms.every((segment) => segment.referenceStatus === 'unreferenced')
     ) {
       total += shared.registered?.bytes ?? 0;
     }
@@ -614,11 +783,8 @@ export async function buildStoreSpaceSnapshot(
     completedCommits: allCommits.length,
     totalCommits: allCommits.length,
   });
-  await enrichProjectReferences(
-    registry,
-    allCommits,
-    options.mode === 'targeted' || options.mode === 'audit'
-  );
+  await enrichProjectReferences(registry, allCommits, true, options.mode === 'summary');
+  if (options.mode === 'audit') appendReferenceMismatchIssues(registry, allCommits, issues);
 
   const physical = await measureDirectory(storePath, {
     preferredBasis: 'allocated',
@@ -663,6 +829,7 @@ export function buildCleanupCandidates(snapshot: StoreSpaceSnapshot): CleanupCan
         storeKey: segment.registryKeys[0] ?? '',
         registeredBytes: segment.registered?.bytes ?? 0,
         referencedBy: segment.projectRefs,
+        referenceStatus: segment.referenceStatus,
         unlinkedAt: segment.unlinkedAt,
         createdAt: segment.createdAt,
       }))

@@ -14,7 +14,6 @@ import { createResetCommand } from './commands/reset.js';
 import { createUnavailableCommand } from './commands/unavailable.js';
 import { createCalibrateCommand } from './commands/calibrate.js';
 import { showDashboard } from './commands/dashboard.js';
-import { Transaction } from './core/transaction.js';
 import { releaseGlobalLock } from './utils/global-lock.js';
 
 // 读取 package.json 版本
@@ -28,23 +27,8 @@ async function gracefulShutdown(signal: string, exitCode: number): Promise<void>
   if (isShuttingDown) return;
   isShuttingDown = true;
 
-  console.log(`\n[info] 收到 ${signal} 信号，正在清理...`);
-
-  try {
-    const pending = await Transaction.findPending();
-    if (pending) {
-      console.log('[info] 正在回滚未完成事务...');
-      const errors = await pending.rollback();
-      if (errors.length > 0) {
-        console.error('[warn] 部分回滚失败:');
-        errors.forEach((e) => console.error(`  - ${e}`));
-      } else {
-        console.log('[ok] 事务已回滚');
-      }
-    }
-  } catch (err) {
-    console.error('[err] 清理失败:', (err as Error).message);
-  }
+  console.log(`\n[info] 收到 ${signal} 信号，正在停止当前命令...`);
+  console.log('[info] 当前事务日志将保留，由下一次取得全局锁的命令安全恢复');
 
   // 释放全局锁
   await releaseGlobalLock();

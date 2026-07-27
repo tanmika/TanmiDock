@@ -12,6 +12,7 @@ vi.mock('fs/promises', () => ({
     stat: vi.fn(),
     lstat: vi.fn(),
     readlink: vi.fn(),
+    realpath: vi.fn(),
     symlink: vi.fn(),
     rm: vi.fn(),
   },
@@ -25,6 +26,7 @@ describe('fs-utils', () => {
     stat: ReturnType<typeof vi.fn>;
     lstat: ReturnType<typeof vi.fn>;
     readlink: ReturnType<typeof vi.fn>;
+    realpath: ReturnType<typeof vi.fn>;
     symlink: ReturnType<typeof vi.fn>;
     rm: ReturnType<typeof vi.fn>;
   };
@@ -39,12 +41,26 @@ describe('fs-utils', () => {
     fsMock.stat.mockReset();
     fsMock.lstat.mockReset();
     fsMock.readlink.mockReset();
+    fsMock.realpath.mockReset();
+    fsMock.realpath.mockImplementation(async (targetPath: string) => targetPath);
     fsMock.symlink.mockReset();
     fsMock.rm.mockReset();
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  describe('isPathMissingError', () => {
+    it('accepts only errors that prove a path is missing', async () => {
+      const { isPathMissingError } = await import('../../src/utils/fs-utils.js');
+
+      expect(isPathMissingError(Object.assign(new Error('missing'), { code: 'ENOENT' }))).toBe(true);
+      expect(isPathMissingError(Object.assign(new Error('parent is a file'), { code: 'ENOTDIR' }))).toBe(true);
+      expect(isPathMissingError(Object.assign(new Error('denied'), { code: 'EACCES' }))).toBe(false);
+      expect(isPathMissingError(Object.assign(new Error('offline'), { code: 'EIO' }))).toBe(false);
+      expect(isPathMissingError(new Error('unknown'))).toBe(false);
+    });
   });
 
   describe('copyDir', () => {
@@ -139,6 +155,7 @@ describe('fs-utils', () => {
       fsMock.readdir.mockResolvedValue([
         { name: 'link', isDirectory: () => false, isSymbolicLink: () => true },
       ]);
+      fsMock.stat.mockResolvedValue({ isDirectory: () => false });
       fsMock.copyFile.mockResolvedValue(undefined);
 
       const { copyDir } = await import('../../src/utils/fs-utils.js');
@@ -146,6 +163,44 @@ describe('fs-utils', () => {
 
       expect(fsMock.copyFile).toHaveBeenCalledWith('/src/link', '/dest/link');
       expect(fsMock.symlink).not.toHaveBeenCalled();
+    });
+
+    it('should recursively copy a directory symlink when preserveSymlinks is false', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.readdir
+        .mockResolvedValueOnce([
+          { name: 'linked-dir', isDirectory: () => false, isSymbolicLink: () => true },
+        ])
+        .mockResolvedValueOnce([
+          { name: 'nested.txt', isDirectory: () => false, isSymbolicLink: () => false },
+        ]);
+      fsMock.stat.mockResolvedValue({ isDirectory: () => true });
+      fsMock.copyFile.mockResolvedValue(undefined);
+
+      const { copyDir } = await import('../../src/utils/fs-utils.js');
+      await copyDir('/src', '/dest', { preserveSymlinks: false });
+
+      expect(fsMock.mkdir).toHaveBeenCalledWith('/dest/linked-dir', { recursive: true });
+      expect(fsMock.copyFile).toHaveBeenCalledWith(
+        '/src/linked-dir/nested.txt',
+        '/dest/linked-dir/nested.txt'
+      );
+    });
+
+    it('should reject a cyclic directory symlink when links are expanded', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.readdir.mockResolvedValue([
+        { name: 'cycle', isDirectory: () => false, isSymbolicLink: () => true },
+      ]);
+      fsMock.stat.mockResolvedValue({ isDirectory: () => true });
+      fsMock.realpath.mockResolvedValue('/src');
+
+      const { copyDir } = await import('../../src/utils/fs-utils.js');
+      await expect(
+        copyDir('/src', '/dest', { preserveSymlinks: false })
+      ).rejects.toThrow('复制目录时检测到循环链接');
+
+      expect(fsMock.copyFile).not.toHaveBeenCalled();
     });
   });
 

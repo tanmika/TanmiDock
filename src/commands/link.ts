@@ -3,7 +3,6 @@
  */
 import path from 'path';
 import fs from 'fs/promises';
-import crypto from 'crypto';
 import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
 import * as config from '../core/config.js';
@@ -22,7 +21,7 @@ import {
 import type { OptionalConfigInfo } from '../core/parser.js';
 import { getRegistry } from '../core/registry.js';
 import * as store from '../core/store.js';
-import type { NestedAbsorbInfo, AbsorbLocalResult } from '../core/store.js';
+import type { NestedAbsorbInfo, AbsorbLocalResult, AbsorbResult } from '../core/store.js';
 import * as linker from '../core/linker.js';
 import * as codepac from '../core/codepac.js';
 import { setProxyConfig } from '../core/codepac.js';
@@ -36,10 +35,13 @@ import {
   getRequestedPlatformTargets,
   resolveSparseConfig,
   getBaseKeyForCodepac,
+  getRegistryPath,
 } from '../core/platform.js';
 import { Transaction } from '../core/transaction.js';
+import { syncCodepacCache } from '../core/codepac-cache.js';
+import { StoreImportService } from '../core/store-import.js';
 import { formatSize, checkDiskSpace } from '../utils/disk.js';
-import { getDirSize } from '../utils/fs-utils.js';
+import { getDirSize, isPathMissingError } from '../utils/fs-utils.js';
 import { ProgressTracker, DownloadMonitor, MultiBarManager } from '../utils/progress.js';
 import { success, warn, error, info, hint, blank, separator, debug } from '../utils/logger.js';
 import { verifyLocalCommit, findSubmoduleConfigs } from '../utils/git.js';
@@ -51,7 +53,17 @@ import {
   buildUnreferencedSelectionSummary,
   estimateDownloadSpace,
 } from '../core/space/service.js';
-import type { ParsedDependency, ClassifiedDependency, ActionConfig, NestedContext, StoreEntry, ActionExecutionPlan } from '../types/index.js';
+import type {
+  ParsedDependency,
+  ClassifiedDependency,
+  ActionConfig,
+  NestedContext,
+  StoreEntry,
+  ActionExecutionPlan,
+  DependencyRef,
+  ImplicitStoreReference,
+  ProjectInfo,
+} from '../types/index.js';
 import { withGlobalLock } from '../utils/global-lock.js';
 import { selectPlatforms, parsePlatformArgs, selectOption, selectOptionalConfigs, PROMPT_CANCELLED } from '../utils/prompt.js';
 import type { SelectOptionalConfigsOptions } from '../utils/prompt.js';
@@ -103,6 +115,32 @@ export function createLinkCommand(): Command {
     });
 }
 
+interface DownloadTempCleanupContext {
+  libName: string;
+  commit: string;
+  stage: string;
+}
+
+/** 下载产物完成导入后仅清理临时目录；清理失败不会撤销已经验证并登记的 Store。 */
+export async function cleanupDownloadTempDir(
+  tempDir: string,
+  context: DownloadTempCleanupContext
+): Promise<void> {
+  debug(
+    `[link-download] 临时目录清理开始: stage=${context.stage}, lib=${context.libName}, commit=${context.commit}, temp=${tempDir}`
+  );
+  try {
+    await fs.rm(tempDir, { recursive: true, force: true });
+    debug(
+      `[link-download] 临时目录清理完成: stage=${context.stage}, lib=${context.libName}, commit=${context.commit}, temp=${tempDir}, output=removed`
+    );
+  } catch (err) {
+    warn(
+      `[link-download] 临时目录清理失败，Store 缓存保持有效: stage=${context.stage}, lib=${context.libName}, commit=${context.commit}, temp=${tempDir}, message=${(err as Error).message}`
+    );
+  }
+}
+
 /**
  * 命令选项
  */
@@ -126,7 +164,6 @@ interface LinkScopeParams {
   scanExtraPlatforms: boolean;
   registry: ReturnType<typeof getRegistry>;
   tx: Transaction;
-  projectHash: string;
   projectRoot: string;
   storePath: string;
   download: boolean;
@@ -140,9 +177,9 @@ interface LinkScopeParams {
 }
 
 interface LinkScopeResult {
-  linkedDeps: Array<{ libName: string; commit: string; platform: string; linkedPath: string; scope?: string }>;
+  linkedDeps: DependencyRef[];
   nestedLinkedDeps: NestedLinkedDep[];
-  generalLibs: Set<string>;
+  implicitStoreReferences: ImplicitStoreReference[];
   downloadedLibs: string[];
   savedBytes: number;
   finalLinkPlatforms: string[];
@@ -154,6 +191,244 @@ interface LinkScopeResult {
     missing: number;
     linkNew: number;
   };
+}
+
+interface ImplicitStoreReferenceAccumulatorEntry {
+  owner: NonNullable<ImplicitStoreReference['owner']>;
+  storeKeys: Set<string>;
+}
+
+type ImplicitStoreReferenceAccumulator = Map<
+  string,
+  ImplicitStoreReferenceAccumulatorEntry
+>;
+
+function dependencyIdentityKey(
+  dependency: Pick<DependencyRef, 'libName' | 'commit'>,
+  localPath: string
+): string {
+  return JSON.stringify([dependency.libName, dependency.commit, path.resolve(localPath)]);
+}
+
+function implicitReferenceOwner(
+  dependency: Pick<DependencyRef, 'libName' | 'commit'>,
+  projectRoot: string,
+  localPath: string,
+  scope?: string
+): NonNullable<ImplicitStoreReference['owner']> {
+  return {
+    libName: dependency.libName,
+    commit: dependency.commit,
+    linkedPath: path.relative(projectRoot, localPath),
+    scope,
+  };
+}
+
+function implicitReferenceOwnerKey(
+  owner: NonNullable<ImplicitStoreReference['owner']>
+): string {
+  return JSON.stringify([
+    owner.libName,
+    owner.commit,
+    owner.linkedPath,
+    owner.scope ?? '',
+  ]);
+}
+
+function serializeImplicitStoreReferences(
+  references: ImplicitStoreReferenceAccumulator
+): ImplicitStoreReference[] {
+  return [...references.values()].map(({ owner, storeKeys }) => ({
+    owner,
+    storeKeys: [...storeKeys],
+  }));
+}
+
+function addImplicitStoreReference(
+  references: ImplicitStoreReferenceAccumulator,
+  owner: NonNullable<ImplicitStoreReference['owner']>,
+  storeKey: string
+): void {
+  const ownerKey = implicitReferenceOwnerKey(owner);
+  let entry = references.get(ownerKey);
+  if (!entry) {
+    entry = { owner, storeKeys: new Set() };
+    references.set(ownerKey, entry);
+  }
+  entry.storeKeys.add(storeKey);
+}
+
+function errorCauseHasCode(errorValue: unknown, codes: Set<string>): boolean {
+  let current: unknown = errorValue;
+  while (current instanceof Error) {
+    const code = (current as NodeJS.ErrnoException).code;
+    if (code && codes.has(code)) return true;
+    current = current.cause;
+  }
+  return false;
+}
+
+async function retainExistingLinkedDependencies(
+  project: ProjectInfo | undefined,
+  currentDependencies: DependencyRef[],
+  projectRoot: string,
+  storePath: string
+): Promise<DependencyRef[]> {
+  if (!project) return [];
+  const currentOwners = new Set(
+    currentDependencies.map((dependency) =>
+      implicitReferenceOwnerKey({
+        libName: dependency.libName,
+        commit: dependency.commit,
+        linkedPath: dependency.linkedPath,
+        scope: dependency.scope,
+      })
+    )
+  );
+  const groups = new Map<string, DependencyRef[]>();
+  for (const dependency of project.dependencies) {
+    const ownerKey = implicitReferenceOwnerKey({
+      libName: dependency.libName,
+      commit: dependency.commit,
+      linkedPath: dependency.linkedPath,
+      scope: dependency.scope,
+    });
+    if (currentOwners.has(ownerKey)) continue;
+    const group = groups.get(ownerKey) ?? [];
+    group.push(dependency);
+    groups.set(ownerKey, group);
+  }
+
+  const retained: DependencyRef[] = [];
+  for (const dependencies of groups.values()) {
+    const template = dependencies[0];
+    const localPath = path.resolve(projectRoot, template.linkedPath);
+    const storeCommitPath = path.join(storePath, template.libName, template.commit);
+    const isGeneral =
+      dependencies.some((dependency) => dependency.platform === GENERAL_PLATFORM) &&
+      dependencies.every((dependency) => dependency.platform === GENERAL_PLATFORM);
+    try {
+      await recordLinkedDependency(
+        retained,
+        template,
+        localPath,
+        storeCommitPath,
+        projectRoot,
+        isGeneral,
+        template.scope
+      );
+      debug(
+        `[link-registry] 保留现有真实链接: lib=${template.libName}, commit=${template.commit}, ` +
+        `local=${localPath}, source=previous-project`
+      );
+    } catch (err) {
+      if (errorCauseHasCode(err, new Set(['EACCES', 'EPERM', 'EIO']))) throw err;
+      debug(
+        `[link-registry] 现有依赖不再指向当前 Store，移除登记: lib=${template.libName}, ` +
+        `commit=${template.commit}, local=${localPath}, detail=${(err as Error).message}`
+      );
+    }
+  }
+  return retained;
+}
+
+function mergeProjectImplicitStoreReferences(
+  project: ProjectInfo | undefined,
+  projectHash: string,
+  activeDependencies: DependencyRef[],
+  discovered: ImplicitStoreReference[],
+  registry: ReturnType<typeof getRegistry>
+): ImplicitStoreReference[] {
+  const activeOwners = new Set(
+    activeDependencies.map((dependency) =>
+      implicitReferenceOwnerKey({
+        libName: dependency.libName,
+        commit: dependency.commit,
+        linkedPath: dependency.linkedPath,
+        scope: dependency.scope,
+      })
+    )
+  );
+  const merged: ImplicitStoreReferenceAccumulator = new Map();
+  const legacyStoreKeys = new Set<string>();
+  const knownPreviousImplicitKeys = new Set(
+    (project?.implicitStoreReferences ?? []).flatMap((reference) => reference.storeKeys)
+  );
+
+  const previousDependencyKeys = new Set(
+    (project?.dependencies ?? []).map((dependency) =>
+      registry.getStoreKey(dependency.libName, dependency.commit, dependency.platform)
+    )
+  );
+  if (project) {
+    for (const storeKey of registry.getProjectStoreKeys(projectHash)) {
+      if (!previousDependencyKeys.has(storeKey) && !knownPreviousImplicitKeys.has(storeKey)) {
+        legacyStoreKeys.add(storeKey);
+      }
+    }
+  }
+
+  for (const reference of project?.implicitStoreReferences ?? []) {
+    if (!reference.owner) {
+      for (const storeKey of reference.storeKeys) legacyStoreKeys.add(storeKey);
+      continue;
+    }
+    if (!activeOwners.has(implicitReferenceOwnerKey(reference.owner))) continue;
+    for (const storeKey of reference.storeKeys) {
+      if (registry.getStore(storeKey)) addImplicitStoreReference(merged, reference.owner, storeKey);
+    }
+  }
+  for (const reference of discovered) {
+    if (!reference.owner || !activeOwners.has(implicitReferenceOwnerKey(reference.owner))) continue;
+    for (const storeKey of reference.storeKeys) {
+      if (registry.getStore(storeKey)) addImplicitStoreReference(merged, reference.owner, storeKey);
+    }
+  }
+
+  const result = serializeImplicitStoreReferences(merged);
+  const validLegacyKeys = [...legacyStoreKeys].filter((storeKey) => registry.getStore(storeKey));
+  if (validLegacyKeys.length > 0) result.push({ storeKeys: validLegacyKeys });
+  debug(
+    `[link-registry] 隐式引用合并完成: project=${projectHash}, activeOwners=${activeOwners.size}, ` +
+    `discovered=${discovered.length}, previous=${project?.implicitStoreReferences?.length ?? 0}, ` +
+    `legacy=${validLegacyKeys.length}, groups=${result.length}`
+  );
+  return result;
+}
+
+function buildDependencyRefs(
+  dependency: Omit<DependencyRef, 'platform'>,
+  platforms: string[]
+): DependencyRef[] {
+  return [...new Set(platforms)].map((platform) => ({ ...dependency, platform }));
+}
+
+function deduplicateDependencyRefs(dependencies: DependencyRef[]): DependencyRef[] {
+  const seen = new Set<string>();
+  return dependencies.filter((dependency) => {
+    const key = JSON.stringify([
+      dependency.libName,
+      dependency.commit,
+      dependency.platform,
+      dependency.linkedPath,
+      dependency.scope ?? '',
+    ]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** 并行下载批次统一管理进度组件生命周期，任务创建或汇总失败时同样恢复终端状态。 */
+export async function runParallelDownloadBatch<T>(
+  createTasks: () => Array<Promise<T>>,
+  manager: Pick<MultiBarManager, 'stop'> | null
+): Promise<T[]> {
+  try {
+    return await Promise.all(createTasks());
+  } finally {
+    manager?.stop();
+  }
 }
 
 interface DownloadAssessment {
@@ -259,8 +534,13 @@ async function prepareSharedStoreRepair(
   const sharedPath = path.join(storePath, dependency.libName, dependency.commit, '_shared');
   try {
     await fs.access(sharedPath);
-  } catch {
-    return [];
+  } catch (err) {
+    if (isPathMissingError(err)) return [];
+    error(
+      `[link-store] shared 目录访问失败: lib=${dependency.libName}, commit=${dependency.commit}, ` +
+      `path=${sharedPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+    );
+    throw err;
   }
 
   const result = await verifyExistingPlatforms(
@@ -312,8 +592,14 @@ async function hasRequestedPlatformContent(
         return true;
       }
     }
-  } catch {
-    // Store 目录不存在时继续使用历史记录或后续 General 检测
+  } catch (err) {
+    if (!isPathMissingError(err)) {
+      error(
+        `[link-store] 请求平台目录读取失败: lib=${dependency.libName}, commit=${dependency.commit}, ` +
+        `path=${commitPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+      );
+      throw err;
+    }
   }
   return false;
 }
@@ -777,6 +1063,25 @@ function buildSubmoduleOptionalConfigState(
   return Object.keys(state).length > 0 ? state : undefined;
 }
 
+async function linkPlatformDirectory(
+  tx: Transaction,
+  localPath: string,
+  storeCommitPath: string,
+  platforms: string[]
+): Promise<void> {
+  await tx.preparePathReplacement(localPath, storeCommitPath);
+  await linker.linkLib(localPath, storeCommitPath, platforms);
+}
+
+async function linkGeneralDirectory(
+  tx: Transaction,
+  localPath: string,
+  storeSharedPath: string
+): Promise<void> {
+  await tx.preparePathReplacement(localPath, storeSharedPath);
+  await linker.linkGeneral(localPath, storeSharedPath);
+}
+
 /**
  * 单个 scope（主项目或 submodule）的链接处理
  *
@@ -786,7 +1091,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
   const {
     scopeName, configPath, platforms,
     scanExtraPlatforms,
-    registry, tx, projectHash, projectRoot, storePath,
+    registry, tx, projectRoot, storePath,
     download, dryRun, yes, concurrency,
     gitLightweightDownload,
     optionalConfigs,
@@ -796,9 +1101,12 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
   let finalLinkPlatforms = [...params.finalLinkPlatforms];
   const codepacPlatforms = [...new Set(platforms.map((platform) => getBaseKeyForCodepac(platform)))];
 
-  // 记录 General 类型库
-  const generalLibs = new Set<string>();
+  // General 身份包含版本和项目位置，避免同名的其他依赖被误判为 General。
+  const generalDependencyKeys = new Set<string>();
+  // 吸收过程中发现、但项目配置没有显式 dependency 的嵌套库仍需保留项目引用。
+  const implicitStoreReferences: ImplicitStoreReferenceAccumulator = new Map();
   const downloadedLibs: string[] = [];
+  const linkedMissingDependencyKeys = new Set<string>();
   let savedBytes = 0;
 
   // 1. 解析依赖
@@ -869,7 +1177,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
   if (dryRun) {
     showDryRunInfo(classified, stats);
     return {
-      linkedDeps: [], nestedLinkedDeps: [], generalLibs, downloadedLibs,
+      linkedDeps: [], nestedLinkedDeps: [], implicitStoreReferences: [], downloadedLibs,
       savedBytes: 0, finalLinkPlatforms, stats,
     };
   }
@@ -927,8 +1235,13 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
         entries
           .filter(e => e.isDirectory() && KNOWN_PLATFORM_VALUES.includes(e.name))
           .forEach(e => allLocalPlatforms.add(e.name));
-      } catch {
-        // 读取失败，跳过
+      } catch (err) {
+        if (isPathMissingError(err)) continue;
+        error(
+          `[link] 本地平台预扫描失败: lib=${item.dependency.libName}, commit=${item.dependency.commit}, ` +
+          `path=${item.localPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+        );
+        throw err;
       }
     }
 
@@ -950,7 +1263,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
       if (selectedPlatforms === PROMPT_CANCELLED) {
         info('已取消');
         return {
-          linkedDeps: [], nestedLinkedDeps: [], generalLibs, downloadedLibs,
+          linkedDeps: [], nestedLinkedDeps: [], implicitStoreReferences: [], downloadedLibs,
           savedBytes: 0, finalLinkPlatforms, stats,
         };
       }
@@ -1040,6 +1353,12 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
   // 7. 逐个处理依赖（LINKED/RELINK/REPLACE/ABSORB/LINK_NEW）
   for (const item of classified) {
       const { dependency, status, localPath, repairRequiredPlatforms } = item;
+      const implicitOwner = implicitReferenceOwner(
+        dependency,
+        projectRoot,
+        localPath,
+        scope
+      );
 
       await store.ensureCompatibleStore(storePath, dependency.libName, dependency.commit);
 
@@ -1058,7 +1377,11 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 repairRequiredPlatforms,
               }
             );
-            await registerNestedLibraries(supplementResult.nestedLibraries, projectHash);
+            await registerNestedLibraries(
+              supplementResult.nestedLibraries,
+              implicitStoreReferences,
+              implicitOwner
+            );
 
             if (supplementResult.downloaded.length > 0) {
               const linkedCommitPath = path.join(storePath, dependency.libName, dependency.commit);
@@ -1066,15 +1389,13 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 dependency, requestedPlatforms, configVars
               );
               clearSatisfiedAutoUnavailablePlatforms(registry, dependency, satisfiedRequested);
-            await tx.recordOp('link', localPath, linkedCommitPath);
-              await linker.linkLib(localPath, linkedCommitPath, allExisting);
+              await linkPlatformDirectory(tx, localPath, linkedCommitPath, allExisting);
               await ensureLinkedRegistryState(
                 dependency.libName,
                 dependency.commit,
                 dependency.branch,
                 dependency.url,
                 allExisting,
-                projectHash,
                 false
               );
               success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - 已补充平台 [${supplementResult.downloaded.join(', ')}]`);
@@ -1090,11 +1411,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
             dependency.branch,
             dependency.url,
             isLinkedGeneral ? [GENERAL_PLATFORM] : linkedExisting,
-            projectHash,
             isLinkedGeneral
           );
         if (isLinkedGeneral) {
-          generalLibs.add(dependency.libName);
+          generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
         }
           break;
         }
@@ -1108,21 +1428,17 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
           const isRelinkGeneral = await resolveLibraryGeneralState(dependency, requestedPlatforms, configVars);
 
           if (isRelinkGeneral) {
-          await tx.recordOp('unlink', localPath);
-            await linker.unlink(localPath);
             const sharedPath = path.join(relinkCommitPath, '_shared');
-          await tx.recordOp('link', localPath, sharedPath);
-            await linker.linkGeneral(localPath, sharedPath);
+            await linkGeneralDirectory(tx, localPath, sharedPath);
             await ensureLinkedRegistryState(
               dependency.libName,
               dependency.commit,
               dependency.branch,
               dependency.url,
               [GENERAL_PLATFORM],
-              projectHash,
               true
             );
-            generalLibs.add(dependency.libName);
+            generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
             success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - General 库，重建链接`);
           } else {
             const relinkSupplementResult = await supplementMissingPlatforms(
@@ -1132,7 +1448,11 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 repairRequiredPlatforms,
               }
             );
-            await registerNestedLibraries(relinkSupplementResult.nestedLibraries, projectHash);
+            await registerNestedLibraries(
+              relinkSupplementResult.nestedLibraries,
+              implicitStoreReferences,
+              implicitOwner
+            );
 
             const {
               actualExisting: relinkExisting,
@@ -1165,17 +1485,13 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               break;
             }
 
-          await tx.recordOp('unlink', localPath);
-            await linker.unlink(localPath);
-          await tx.recordOp('link', localPath, relinkCommitPath);
-            await linker.linkLib(localPath, relinkCommitPath, relinkExisting);
+            await linkPlatformDirectory(tx, localPath, relinkCommitPath, relinkExisting);
             await ensureLinkedRegistryState(
               dependency.libName,
               dependency.commit,
               dependency.branch,
               dependency.url,
               relinkExisting,
-              projectHash,
               false
             );
 
@@ -1199,8 +1515,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
 
           if (isReplaceGeneral) {
             const sharedPath = path.join(replaceCommitPath, '_shared');
-          await tx.recordOp('replace', localPath, sharedPath);
-            await linker.linkGeneral(localPath, sharedPath);
+            await linkGeneralDirectory(tx, localPath, sharedPath);
             savedBytes += replaceSize;
             await ensureLinkedRegistryState(
               dependency.libName,
@@ -1208,10 +1523,9 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               dependency.branch,
               dependency.url,
               [GENERAL_PLATFORM],
-              projectHash,
               true
             );
-            generalLibs.add(dependency.libName);
+            generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
             success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - General 库，创建链接`);
           } else {
             const replaceSupplementResult = await supplementMissingPlatforms(
@@ -1221,7 +1535,11 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 repairRequiredPlatforms,
               }
             );
-            await registerNestedLibraries(replaceSupplementResult.nestedLibraries, projectHash);
+            await registerNestedLibraries(
+              replaceSupplementResult.nestedLibraries,
+              implicitStoreReferences,
+              implicitOwner
+            );
 
             const {
               actualExisting: replaceExisting,
@@ -1254,8 +1572,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               break;
             }
 
-          await tx.recordOp('replace', localPath, replaceCommitPath);
-            await linker.linkLib(localPath, replaceCommitPath, replaceExisting);
+            await linkPlatformDirectory(tx, localPath, replaceCommitPath, replaceExisting);
             savedBytes += replaceSize;
             await ensureLinkedRegistryState(
               dependency.libName,
@@ -1263,7 +1580,6 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               dependency.branch,
               dependency.url,
               replaceExisting,
-              projectHash,
               false
             );
 
@@ -1324,18 +1640,29 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
             name: `  移入 Store`, total: absorbSize, showSpeed: true,
           });
 
-        await tx.recordOp('absorb', storeCommitPath, localPath);
           let progressStarted = false;
-          const absorbResult = await store.absorbLib(
-            localPath, finalPlatforms, dependency.libName, dependency.commit, {
+          let absorbResult: AbsorbResult;
+          try {
+            absorbResult = await new StoreImportService(registry, storePath).importLibrary({
+              libDir: localPath,
+              platforms: finalPlatforms,
+              libName: dependency.libName,
+              commit: dependency.commit,
+              branch: dependency.branch,
+              url: dependency.url,
+              sourceKind: 'local',
               totalSize: absorbSize,
               onProgress: (copied, _total) => {
-                if (!progressStarted) { progressStarted = true; progressTracker.start(); }
+                if (!progressStarted) {
+                  progressStarted = true;
+                  progressTracker.start();
+                }
                 progressTracker.update(copied);
               },
-            }
-          );
-          if (progressStarted) progressTracker.stop();
+            });
+          } finally {
+            if (progressStarted) progressTracker.stop();
+          }
 
           let absorbLinkPlatforms = [...Object.keys(absorbResult.platformPaths), ...absorbResult.skippedPlatforms];
 
@@ -1362,7 +1689,11 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               }
             }
             await registerSharedStore(dependency.libName, dependency.commit, dependency.branch, dependency.url);
-            await registerNestedLibraries(absorbResult.nestedLibraries, projectHash);
+            await registerNestedLibraries(
+              absorbResult.nestedLibraries,
+              implicitStoreReferences,
+              implicitOwner
+            );
 
             const absorbSupplementResult = await supplementMissingPlatforms(
               dependency, platforms, registry, tx, {
@@ -1371,19 +1702,17 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 repairRequiredPlatforms,
               }
             );
-            await registerNestedLibraries(absorbSupplementResult.nestedLibraries, projectHash);
+            await registerNestedLibraries(
+              absorbSupplementResult.nestedLibraries,
+              implicitStoreReferences,
+              implicitOwner
+            );
 
             if (absorbSupplementResult.downloaded.length > 0) {
               absorbLinkPlatforms = [...absorbLinkPlatforms, ...absorbSupplementResult.downloaded];
             }
 
-          await tx.recordOp('link', localPath, storeCommitPath);
-            await linker.linkLib(localPath, storeCommitPath, absorbLinkPlatforms);
-
-            for (const platform of absorbLinkPlatforms) {
-              const storeKey = registry.getStoreKey(dependency.libName, dependency.commit, platform);
-              registry.addStoreReference(storeKey, projectHash);
-            }
+            await linkPlatformDirectory(tx, localPath, storeCommitPath, absorbLinkPlatforms);
 
             if (absorbSupplementResult.downloaded.length > 0) {
               hint(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - 本地已有，移入 Store 并补充平台 [${absorbLinkPlatforms.join(', ')}]`);
@@ -1400,8 +1729,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 break;
               }
               const { GENERAL_PLATFORM } = await import('../core/platform.js');
-            await tx.recordOp('link', localPath, sharedPath);
-              await linker.linkGeneral(localPath, sharedPath);
+              await linkGeneralDirectory(tx, localPath, sharedPath);
 
               const storeKey = registry.getStoreKey(dependency.libName, dependency.commit, GENERAL_PLATFORM);
               if (!registry.getStore(storeKey)) {
@@ -1412,8 +1740,6 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                   usedBy: [], createdAt: new Date().toISOString(), lastAccess: new Date().toISOString(),
                 });
               }
-              registry.addStoreReference(storeKey, projectHash);
-
               const libKeyGen = registry.getLibraryKey(dependency.libName, dependency.commit);
               if (!registry.getLibrary(libKeyGen)) {
                 const sharedSize = await getDirSize(sharedPath);
@@ -1424,7 +1750,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                   referencedBy: [], createdAt: new Date().toISOString(), lastAccess: new Date().toISOString(),
                 });
               }
-              generalLibs.add(dependency.libName);
+              generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
               hint(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - General 库，整目录链接`);
             } catch {
               warn(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - 本地目录不含任何内容，跳过`);
@@ -1503,18 +1829,34 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               clearSatisfiedAutoUnavailablePlatforms(registry, dependency, assessment.satisfiedRequested);
               const filteredDownloaded = assessment.downloadedRequested;
               if (filteredDownloaded.length > 0) {
-              await tx.recordOp('absorb', linkNewCommitPath, downloadResult.libDir);
-                const linkNewAbsorbResult = await store.absorbLib(
-                  downloadResult.libDir, filteredDownloaded, dependency.libName, dependency.commit
+                const linkNewAbsorbResult = await new StoreImportService(
+                  registry,
+                  storePath
+                ).importLibrary({
+                  libDir: downloadResult.libDir,
+                  platforms: filteredDownloaded,
+                  libName: dependency.libName,
+                  commit: dependency.commit,
+                  branch: dependency.branch,
+                  url: dependency.url,
+                  sourceKind: 'download',
+                });
+                await registerNestedLibraries(
+                  linkNewAbsorbResult.nestedLibraries,
+                  implicitStoreReferences,
+                  implicitOwner
                 );
-                await registerNestedLibraries(linkNewAbsorbResult.nestedLibraries, projectHash);
                 const repaired = filteredDownloaded.filter((platform) => repairRequiredSet.has(platform));
                 if (repaired.length > 0) {
                   warn(`${dependency.libName} ${repaired.join(', ')} 本地缓存不完整，已重新下载`);
                 }
               }
             } finally {
-              await fs.rm(downloadResult.tempDir, { recursive: true, force: true }).catch(() => {});
+              await cleanupDownloadTempDir(downloadResult.tempDir, {
+                libName: dependency.libName,
+                commit: dependency.commit,
+                stage: 'link-new-import',
+              });
             }
           }
 
@@ -1527,18 +1869,16 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
 
           if (isLinkNewGeneral) {
             const sharedPath = path.join(linkNewCommitPath, '_shared');
-          await tx.recordOp('link', localPath, sharedPath);
-            await linker.linkGeneral(localPath, sharedPath);
+            await linkGeneralDirectory(tx, localPath, sharedPath);
             await ensureLinkedRegistryState(
               dependency.libName,
               dependency.commit,
               dependency.branch,
               dependency.url,
               [GENERAL_PLATFORM],
-              projectHash,
               true
             );
-            generalLibs.add(dependency.libName);
+            generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
             if (isRepairingGeneral) {
               warn(`${dependency.libName} ${GENERAL_PLATFORM} 本地缓存不完整，已重新下载`);
             } else {
@@ -1568,15 +1908,13 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
             }
             break;
           } else {
-          await tx.recordOp('link', localPath, linkNewCommitPath);
-            await linker.linkLib(localPath, linkNewCommitPath, linkNewExisting);
+            await linkPlatformDirectory(tx, localPath, linkNewCommitPath, linkNewExisting);
             await ensureLinkedRegistryState(
               dependency.libName,
               dependency.commit,
               dependency.branch,
               dependency.url,
               linkNewExisting,
-              projectHash,
               false
             );
             success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - 创建链接 [${linkNewExisting.join(', ')}]`);
@@ -1585,13 +1923,21 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
         }
       }
 
-      // 无论当前是跳过、补平台还是重建链接，都要把本地残留的平台目录清理到最终平台集合
-      const desiredLocalPlatforms = await resolveStoredPlatforms(
-        dependency.libName,
-        dependency.commit,
-        finalLinkPlatforms
+      // 本地链接集合由本次请求及 sparse 映射决定，不能使用 Store 中全部可用平台。
+      const { actualExisting: desiredLocalPlatforms } = await resolveRequestedStoreState(
+        dependency,
+        finalLinkPlatforms,
+        configVars
       );
-      await linker.cleanupLocalExtraPlatforms(localPath, desiredLocalPlatforms);
+      debug(
+        `[link-registry] 本地平台清理准备: lib=${dependency.libName}, commit=${dependency.commit}, ` +
+        `requested=${finalLinkPlatforms.join(',')}, desired=${desiredLocalPlatforms.join(',')}, local=${localPath}`
+      );
+      await linker.cleanupLocalExtraPlatforms(
+        localPath,
+        desiredLocalPlatforms,
+        (entryPath) => tx.preparePathReplacement(entryPath, 'extra-platform-cleanup')
+      );
       await tx.save();
     }
 
@@ -1612,9 +1958,16 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
         const multiBarManager = isTTY ? new MultiBarManager() : null;
         const downloadLimit = pLimit(concurrency);
 
-        const downloadTasks = toDownload.map((item) =>
-          downloadLimit(async () => {
+        const results = await runParallelDownloadBatch(
+          () => toDownload.map((item) =>
+            downloadLimit(async () => {
             const { dependency, localPath, repairRequiredPlatforms = [] } = item;
+            const implicitOwner = implicitReferenceOwner(
+              dependency,
+              projectRoot,
+              localPath,
+              scope
+            );
             const repairRequiredSet = new Set(repairRequiredPlatforms);
             const pLog = {
               info: (msg: string) => multiBarManager ? multiBarManager.log(`[info] ${msg}`) : info(msg),
@@ -1623,6 +1976,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               warn: (msg: string) => multiBarManager ? multiBarManager.log(`[warn] ${msg}`) : warn(msg),
               error: (msg: string) => multiBarManager ? multiBarManager.log(`[err] ${msg}`) : error(msg),
             };
+            let downloadCompleted = false;
 
             try {
               const storeCommitPath = path.join(storePath, dependency.libName, dependency.commit);
@@ -1668,18 +2022,19 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                   };
                 }
                 pLog.info(`${dependency.libName} 所有平台已存在，直接链接...`);
-              await tx.recordOp('link', localPath, storeCommitPath);
-                await linker.linkLib(localPath, storeCommitPath, existing);
+                await linkPlatformDirectory(tx, localPath, storeCommitPath, existing);
                 await ensureLinkedRegistryState(
                   dependency.libName,
                   dependency.commit,
                   dependency.branch,
                   dependency.url,
                   existing,
-                  projectHash,
                   false
                 );
                 pLog.success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - 链接完成 [${existing.join(', ')}]`);
+                linkedMissingDependencyKeys.add(
+                  dependencyIdentityKey(dependency, localPath)
+                );
                 return { success: true, name: dependency.libName, downloadedPlatforms: existing, skippedPlatforms: [] };
               }
 
@@ -1729,6 +2084,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               } finally {
                 await downloadMonitor.stop();
               }
+              downloadCompleted = true;
 
               if (downloadResult.cleanedPlatforms.length > 0) {
                 pLog.hint(`  已过滤: ${downloadResult.cleanedPlatforms.join(', ')}`);
@@ -1748,21 +2104,25 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                     platforms: [GENERAL_PLATFORM],
                     isGeneral: true,
                   });
-                  await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
-                  await store.absorbGeneral(downloadResult.libDir, dependency.libName, dependency.commit);
+                  await new StoreImportService(registry, storePath).importGeneral({
+                    libDir: downloadResult.libDir,
+                    libName: dependency.libName,
+                    commit: dependency.commit,
+                    branch: dependency.branch,
+                    url: dependency.url,
+                    sourceKind: 'download',
+                  });
                   const sharedPath = path.join(storeCommitPath, '_shared');
-                  await tx.recordOp('link', localPath, sharedPath);
-                  await linker.linkGeneral(localPath, sharedPath);
+                  await linkGeneralDirectory(tx, localPath, sharedPath);
                   await ensureLinkedRegistryState(
                     dependency.libName,
                     dependency.commit,
                     dependency.branch,
                     dependency.url,
                     [GENERAL_PLATFORM],
-                    projectHash,
                     true
                   );
-                  generalLibs.add(dependency.libName);
+                  generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
                   if (isRepairingGeneral) {
                     pLog.warn(`${dependency.libName} ${GENERAL_PLATFORM} 本地缓存不完整，已重新下载`);
                   } else if (repairDownloadTargets.length > 0) {
@@ -1770,6 +2130,9 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                   } else {
                     pLog.success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - General 库，下载完成`);
                   }
+                  linkedMissingDependencyKeys.add(
+                    dependencyIdentityKey(dependency, localPath)
+                  );
                   return { success: true, name: dependency.libName, downloadedPlatforms: [GENERAL_PLATFORM], skippedPlatforms: [], isGeneral: true };
                 }
 
@@ -1785,11 +2148,23 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 }
 
                 if (filteredDownloaded.length > 0) {
-                await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
-                  const downloadAbsorbResult = await store.absorbLib(
-                    downloadResult.libDir, filteredDownloaded, dependency.libName, dependency.commit
+                  const downloadAbsorbResult = await new StoreImportService(
+                    registry,
+                    storePath
+                  ).importLibrary({
+                    libDir: downloadResult.libDir,
+                    platforms: filteredDownloaded,
+                    libName: dependency.libName,
+                    commit: dependency.commit,
+                    branch: dependency.branch,
+                    url: dependency.url,
+                    sourceKind: 'download',
+                  });
+                  await registerNestedLibraries(
+                    downloadAbsorbResult.nestedLibraries,
+                    implicitStoreReferences,
+                    implicitOwner
                   );
-                  await registerNestedLibraries(downloadAbsorbResult.nestedLibraries, projectHash);
                 }
 
                 const linkPlatforms = [...existing, ...filteredDownloaded];
@@ -1808,15 +2183,13 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                   };
                 }
 
-              await tx.recordOp('link', localPath, storeCommitPath);
-                await linker.linkLib(localPath, storeCommitPath, linkPlatforms);
+                await linkPlatformDirectory(tx, localPath, storeCommitPath, linkPlatforms);
                 await ensureLinkedRegistryState(
                   dependency.libName,
                   dependency.commit,
                   dependency.branch,
                   dependency.url,
                   linkPlatforms,
-                  projectHash,
                   false
                 );
 
@@ -1832,11 +2205,27 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 } else {
                   pLog.success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - 下载完成 [${linkPlatforms.join(', ')}]`);
                 }
+                linkedMissingDependencyKeys.add(
+                  dependencyIdentityKey(dependency, localPath)
+                );
                 return { success: true, name: dependency.libName, downloadedPlatforms: linkPlatforms, skippedPlatforms: notLinkedPlatforms };
               } finally {
-                await fs.rm(downloadResult.tempDir, { recursive: true, force: true }).catch(() => {});
+                await cleanupDownloadTempDir(downloadResult.tempDir, {
+                  libName: dependency.libName,
+                  commit: dependency.commit,
+                  stage: 'parallel-download-import',
+                });
               }
             } catch (err) {
+              if (downloadCompleted) {
+                pLog.error(`${dependency.libName} Store 导入或项目处理失败: ${(err as Error).message}`);
+                return {
+                  success: false,
+                  name: dependency.libName,
+                  error: (err as Error).message,
+                  fatal: true,
+                };
+              }
               const repairTargets = repairRequiredPlatforms.filter(
                 (platform) => platforms.includes(platform) || platform === GENERAL_PLATFORM
               );
@@ -1855,11 +2244,21 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 repairFailure,
               };
             }
-          })
+            })
+          ),
+          multiBarManager
         );
 
-        const results = await Promise.all(downloadTasks);
-        multiBarManager?.stop();
+        const fatalResults = results.filter(
+          (result) => 'fatal' in result && result.fatal
+        );
+        if (fatalResults.length > 0) {
+          const details = fatalResults
+            .map((result) => `${result.name}: ${'error' in result ? result.error : '未知错误'}`)
+            .join(' | ');
+          debug(`[link] 并行任务全部结束后中止项目事务: failures=${details}`);
+          throw new Error(`Store 导入或项目处理失败: ${details}`);
+        }
 
         const succeeded = results.filter((r) => r.success);
         const failed = results.filter((r) => !r.success && !('skipped' in r && r.skipped));
@@ -1920,40 +2319,60 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
 
       for (const action of actions) {
         await processAction(action, nestedContext, configPath, thirdPartyDir, {
-          tx, registry, projectHash, projectRoot, storePath, dryRun, download, yes,
+          tx, registry, projectRoot, storePath, dryRun, download, yes,
           gitLightweightDownload, skipActions: new Set(params.skipActions ?? []),
-          generalLibs, downloadedLibs, nestedLinkedDeps,
+          scope, generalDependencyKeys, implicitStoreReferences, downloadedLibs, nestedLinkedDeps,
         });
       }
     }
 
     // 10. 同步 cache 文件
     for (const cacheConfigPath of cacheConfigPaths) {
-    await syncCacheFile(cacheConfigPath, storePath, dryRun);
+      await syncCodepacCache(cacheConfigPath, {
+        projectRoot,
+        storePath,
+        transaction: tx,
+        reason: `scope-cache:${scopeName}:${path.basename(cacheConfigPath)}`,
+        dryRun,
+      });
     }
 
     // 11. 构建返回结果
     const linkedDeps: LinkScopeResult['linkedDeps'] = [];
     for (const item of classified) {
-      if (item.status === DependencyStatus.MISSING && !downloadedLibs.includes(item.dependency.libName)) {
+      if (
+        item.status === DependencyStatus.MISSING &&
+        !linkedMissingDependencyKeys.has(
+          dependencyIdentityKey(item.dependency, item.localPath)
+        )
+      ) {
         continue;
       }
 
-      const actualPlatforms = generalLibs.has(item.dependency.libName)
-        ? [GENERAL_PLATFORM]
-        : await resolveStoredPlatforms(item.dependency.libName, item.dependency.commit, platforms);
-
-      linkedDeps.push({
-        libName: item.dependency.libName,
-        commit: item.dependency.commit,
-        platform: actualPlatforms[0] ?? platforms[0],
-        linkedPath: path.relative(projectRoot, item.localPath),
-        scope,
-      });
+      const storeCommitPath = path.join(
+        storePath,
+        item.dependency.libName,
+        item.dependency.commit
+      );
+      await recordLinkedDependency(
+        linkedDeps,
+        item.dependency,
+        item.localPath,
+        storeCommitPath,
+        projectRoot,
+        generalDependencyKeys.has(dependencyIdentityKey(item.dependency, item.localPath)),
+        scope
+      );
     }
 
     return {
-      linkedDeps, nestedLinkedDeps, generalLibs, downloadedLibs, savedBytes, finalLinkPlatforms, stats,
+      linkedDeps,
+      nestedLinkedDeps,
+      implicitStoreReferences: serializeImplicitStoreReferences(implicitStoreReferences),
+      downloadedLibs,
+      savedBytes,
+      finalLinkPlatforms,
+      stats,
     };
 }
 
@@ -1976,6 +2395,35 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
   if (cfg?.proxy) setProxyConfig(cfg.proxy);
   const concurrency = cfg?.concurrency ?? 5;
   const gitLightweightDownload = cfg?.gitLightweightDownload ?? true;
+
+  // 必须先恢复 Registry 文件和项目目录，再加载内存登记并据此选择平台与配置。
+  if (!options.dryRun) {
+    while (true) {
+      const pendingTx = await Transaction.findPending();
+      if (!pendingTx) break;
+      warn(`发现未完成的事务 (${pendingTx.id.slice(0, 8)})`);
+      info('正在尝试回滚...');
+      try {
+        const rollbackErrors = await pendingTx.rollback();
+        if (rollbackErrors.length > 0) {
+          for (const rollbackError of rollbackErrors) {
+            error(`[transaction] 历史事务恢复失败: transaction=${pendingTx.id}, detail=${rollbackError}`);
+          }
+          throw new Error(`未完成事务 ${pendingTx.id.slice(0, 8)} 仍有 ${rollbackErrors.length} 项未恢复`);
+        }
+        success('事务回滚完成');
+      } catch (err) {
+        error(`回滚失败: ${(err as Error).message}`);
+        hint('请手动检查 Store 和项目目录状态');
+        throw err;
+      }
+    }
+  } else {
+    const pendingTransactions = await Transaction.getPendingTransactions();
+    debug(
+      `[link] dry-run 跳过事务恢复与事务日志创建: pending=${pendingTransactions.length}`
+    );
+  }
 
   const registry = getRegistry();
   await registry.load({ migrate: !options.dryRun });
@@ -2010,8 +2458,14 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       error(`路径不是目录: ${absolutePath}`);
       process.exit(EXIT_CODES.NOINPUT);
     }
-  } catch {
-    error(`路径不存在: ${absolutePath}`);
+  } catch (err) {
+    if (isPathMissingError(err)) error(`路径不存在: ${absolutePath}`);
+    else {
+      error(
+        `项目路径无法访问: path=${absolutePath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+        `message=${(err as Error).message}`
+      );
+    }
     process.exit(EXIT_CODES.NOINPUT);
   }
 
@@ -2120,27 +2574,6 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
 
   const finalPath = normalizedRoot;
 
-  // 预演模式只读取现状，不恢复历史事务，也不创建新的持久事务日志。
-  if (!options.dryRun) {
-    const pendingTx = await Transaction.findPending();
-    if (pendingTx) {
-      warn(`发现未完成的事务 (${pendingTx.id.slice(0, 8)})`);
-      info('正在尝试回滚...');
-      try {
-        await pendingTx.rollback();
-        success('事务回滚完成');
-      } catch (err) {
-        error(`回滚失败: ${(err as Error).message}`);
-        hint('请手动检查 Store 和项目目录状态');
-      }
-    }
-  } else {
-    const pendingTransactions = await Transaction.getPendingTransactions();
-    debug(
-      `[link] dry-run 跳过事务恢复与事务日志创建: pending=${pendingTransactions.length}`
-    );
-  }
-
   const storePath = await store.getStorePath();
   if (!options.dryRun) {
     const recovered = await new SpaceService(registry, storePath)
@@ -2149,8 +2582,11 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
     debug(`[link] 清理日志恢复完成: recovered=${recovered}, store=${storePath}`);
   }
   const projectHash = registry.hashPath(finalPath);
-  const tx = new Transaction(`link:${finalPath}`);
+  const tx = new Transaction(finalPath, storePath);
   if (!options.dryRun) await tx.begin();
+  let transactionCommitted = false;
+  let projectRegistrySnapshot: ReturnType<typeof registry.snapshotState> | undefined;
+  let projectRegistryStage = 'linking';
 
   // === 阶段 4: 依次执行 linkScope ===
   try {
@@ -2161,7 +2597,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       platforms,
       finalLinkPlatforms: platforms,
       scanExtraPlatforms: true,
-      registry, tx, projectHash,
+      registry, tx,
       projectRoot: finalPath,
       storePath,
       download: options.download,
@@ -2188,7 +2624,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
           platforms,
           finalLinkPlatforms,
           scanExtraPlatforms: false,
-          registry, tx, projectHash,
+          registry, tx,
           projectRoot: finalPath,
           storePath,
           download: options.download,
@@ -2216,7 +2652,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
         platforms,
         finalLinkPlatforms,
         scanExtraPlatforms: false,
-        registry, tx, projectHash,
+        registry, tx,
         projectRoot: finalPath,
         storePath,
         download: options.download,
@@ -2232,15 +2668,34 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
     }
 
     // === 阶段 5: 合并结果、注册项目 ===
+    projectRegistrySnapshot = registry.snapshotState();
+    projectRegistryStage = 'assembling-project-references';
     // 合并所有依赖
-    const allLinkedDeps = [
+    const currentLinkedDeps = deduplicateDependencyRefs([
       ...mainResult.linkedDeps,
       ...mainResult.nestedLinkedDeps,
       ...subResults.flatMap(r => [...r.linkedDeps, ...r.nestedLinkedDeps]),
-    ];
-
-    // 获取旧引用
-    const oldStoreKeys = registry.getProjectStoreKeys(projectHash);
+    ]);
+    const retainedLinkedDeps = await retainExistingLinkedDependencies(
+      existingProject,
+      currentLinkedDeps,
+      finalPath,
+      storePath
+    );
+    const allLinkedDeps = deduplicateDependencyRefs([
+      ...currentLinkedDeps,
+      ...retainedLinkedDeps,
+    ]);
+    const implicitStoreReferences = mergeProjectImplicitStoreReferences(
+      existingProject,
+      projectHash,
+      allLinkedDeps,
+      [
+        ...mainResult.implicitStoreReferences,
+        ...subResults.flatMap((result) => result.implicitStoreReferences),
+      ],
+      registry
+    );
 
     // 更新项目信息
     const relConfigPath = getRelativeConfigPath(finalPath, mainConfigPath);
@@ -2256,24 +2711,35 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       submodules: selectedSubmodules.length > 0
         ? selectedSubmodules.map(s => s.relativePath) : undefined,
       submoduleOptionalConfigs: buildSubmoduleOptionalConfigState(selectedSubmodules),
+      implicitStoreReferences:
+        implicitStoreReferences.length > 0 ? implicitStoreReferences : undefined,
     });
 
-    // 更新 Store 引用关系
-    const newStoreKeys = allLinkedDeps.map((d) =>
-      registry.getStoreKey(d.libName, d.commit, d.platform)
+    // dependency 和 usedBy 使用同一份真实链接结果；隐式嵌套库由吸收结果补充。
+    const newStoreKeys = new Set([
+      ...allLinkedDeps.map((dependency) =>
+        registry.getStoreKey(dependency.libName, dependency.commit, dependency.platform)
+      ),
+      ...implicitStoreReferences.flatMap((reference) => reference.storeKeys),
+    ]);
+    debug(
+      `[link-registry] 项目引用提交准备: project=${projectHash}, dependencies=${allLinkedDeps.length}, ` +
+      `retainedDependencies=${retainedLinkedDeps.length}, implicit=${implicitStoreReferences.length}, ` +
+      `storeKeys=${[...newStoreKeys].join(',') || 'none'}`
+    );
+    const referenceUpdate = registry.replaceProjectReferences(projectHash, newStoreKeys);
+    debug(
+      `[link-registry] 项目引用提交结果: project=${projectHash}, ` +
+      `added=${referenceUpdate.added.length}, removed=${referenceUpdate.removed.length}, ` +
+      `retained=${referenceUpdate.retained.length}`
     );
 
-    for (const key of oldStoreKeys) {
-      if (!newStoreKeys.includes(key)) {
-        registry.removeStoreReference(key, projectHash);
-      }
-    }
-    for (const key of newStoreKeys) {
-      registry.addStoreReference(key, projectHash);
-    }
-
+    await tx.prepareFileReplacement(getRegistryPath(), 'registry-save');
+    projectRegistryStage = 'saving-registry';
     await registry.save();
+    projectRegistryStage = 'committing-project-transaction';
     await tx.commit();
+    transactionCommitted = true;
 
     // === 阶段 6: 统计报告 ===
     const allSavedBytes = mainResult.savedBytes + subResults.reduce((sum, r) => sum + r.savedBytes, 0);
@@ -2372,18 +2838,46 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
     const { checkForUpdates } = await import('../utils/update-check.js');
     await checkForUpdates();
   } catch (err) {
+    if (transactionCommitted) {
+      error(
+        `[link] 链接事务提交后的处理失败: transaction=${tx.id}, state=committed, message=${(err as Error).message}`
+      );
+      hint('依赖链接和项目登记已经完成，本次不会回滚；后续运行会继续清理事务产物');
+      process.exit(1);
+    }
     // 链接过程出错，回滚事务
     error(`链接失败: ${(err as Error).message}`);
+    if (projectRegistrySnapshot) {
+      error(
+        `[link-registry] 项目登记失败: transaction=${tx.id}, stage=${projectRegistryStage}, ` +
+        `project=${projectHash}, message=${(err as Error).message}`
+      );
+    }
     hintStoreRepairCommand(err as Error);
     if (!options.dryRun) {
       warn('正在回滚事务...');
       try {
-        await tx.rollback();
-        success('事务已回滚');
+        const rollbackErrors = await tx.rollback();
+        if (rollbackErrors.length === 0) {
+          success('事务已回滚');
+        } else {
+          error(`事务回滚未完成: transaction=${tx.id}, failedOperations=${rollbackErrors.length}`);
+          for (const rollbackError of rollbackErrors) {
+            error(`[transaction] 当前事务恢复失败: transaction=${tx.id}, detail=${rollbackError}`);
+          }
+          hint('事务日志已保留，请停止修改项目并重新运行 td link 触发恢复');
+        }
       } catch (rollbackErr) {
         error(`回滚失败: ${(rollbackErr as Error).message}`);
         hint('请手动检查 Store 和项目目录状态');
       }
+    }
+    if (projectRegistrySnapshot) {
+      registry.restoreState(projectRegistrySnapshot);
+      debug(
+        `[link-registry] 项目登记内存恢复完成: transaction=${tx.id}, project=${projectHash}, ` +
+        `stage=${projectRegistryStage}`
+      );
     }
     process.exit(1);
   }
@@ -2435,8 +2929,13 @@ async function registerSharedStore(
     if (entries.length === 0) {
       return false; // 空目录不注册
     }
-  } catch {
-    return false; // 目录不存在
+  } catch (err) {
+    if (isPathMissingError(err)) return false;
+    error(
+      `[link-registry] shared 登记读取失败: lib=${libName}, commit=${commit}, path=${sharedPath}, ` +
+      `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+    );
+    throw err;
   }
 
   // 计算 _shared 完整性信息并注册
@@ -2471,8 +2970,7 @@ async function ensureStoreInfo(
   commit: string,
   platform: string,
   branch: string,
-  url: string,
-  projectHash?: string
+  url: string
 ): Promise<void> {
   const registry = getRegistry();
   const storeKey = registry.getStoreKey(libName, commit, platform);
@@ -2500,10 +2998,6 @@ async function ensureStoreInfo(
       url: currentEntry.url || url,
       lastAccess: new Date().toISOString(),
     });
-  }
-
-  if (projectHash) {
-    registry.addStoreReference(storeKey, projectHash);
   }
 }
 
@@ -2569,9 +3063,138 @@ async function resolveStoredPlatforms(
       .map(entry => entry.name);
 
     return storedPlatforms.length > 0 ? storedPlatforms : [...new Set(fallbackPlatforms)];
-  } catch {
-    return [...new Set(fallbackPlatforms)];
+  } catch (err) {
+    if (isPathMissingError(err)) return [...new Set(fallbackPlatforms)];
+    error(
+      `[link-registry] Store 平台枚举失败: lib=${libName}, commit=${commit}, path=${commitPath}, ` +
+      `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+    );
+    throw err;
   }
+}
+
+interface LinkedPlatformResolutionInput {
+  libName: string;
+  commit: string;
+  localPath: string;
+  storeCommitPath: string;
+}
+
+/**
+ * 项目引用登记以当前项目中的真实链接为准。任何无法证明的目录形态都会终止项目事务，
+ * 避免根据请求平台写入推测的 dependency 和 Store usedBy。
+ */
+export async function resolveLinkedPlatforms(
+  input: LinkedPlatformResolutionInput
+): Promise<string[]> {
+  const { libName, commit, localPath, storeCommitPath } = input;
+  debug(
+    `[link-registry] 真实平台核对开始: lib=${libName}, commit=${commit}, local=${localPath}, store=${storeCommitPath}`
+  );
+  try {
+    const stat = await fs.lstat(localPath);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw new Error(
+        `项目库应为包含平台链接的物理目录: isDirectory=${stat.isDirectory()}, isSymbolicLink=${stat.isSymbolicLink()}`
+      );
+    }
+    const entries = await fs.readdir(localPath, { withFileTypes: true });
+    const linkedPlatforms: string[] = [];
+    for (const entry of entries) {
+      if (!KNOWN_PLATFORM_VALUES.includes(entry.name)) continue;
+      const entryPath = path.join(localPath, entry.name);
+      if (!entry.isSymbolicLink()) {
+        throw new Error(`平台项不是符号链接: platform=${entry.name}, path=${entryPath}`);
+      }
+      const rawTarget = await fs.readlink(entryPath);
+      const target = path.resolve(localPath, rawTarget);
+      const expectedTarget = path.join(storeCommitPath, entry.name);
+      if (!pathsEqual(target, expectedTarget)) {
+        throw new Error(
+          `平台链接目标不属于当前 Store 版本: platform=${entry.name}, path=${entryPath}, target=${target}, expected=${expectedTarget}`
+        );
+      }
+      linkedPlatforms.push(entry.name);
+      debug(
+        `[link-registry] 真实平台链接确认: lib=${libName}, commit=${commit}, platform=${entry.name}, path=${entryPath}, target=${target}`
+      );
+    }
+    if (linkedPlatforms.length === 0) {
+      throw new Error('项目目录中没有指向当前 Store 版本的平台链接');
+    }
+    const resolved = [...new Set(linkedPlatforms)];
+    debug(
+      `[link-registry] 真实平台核对完成: lib=${libName}, commit=${commit}, platforms=${resolved.join(',')}`
+    );
+    return resolved;
+  } catch (err) {
+    const message =
+      `无法确认项目真实平台: lib=${libName}, commit=${commit}, local=${localPath}, ` +
+      `store=${storeCommitPath}, detail=${(err as Error).message}`;
+    error(`[link-registry] 真实平台核对失败: ${message}`);
+    throw new Error(message, { cause: err });
+  }
+}
+
+async function resolveLinkedDependencyPlatforms(
+  input: LinkedPlatformResolutionInput & { isGeneral: boolean }
+): Promise<string[]> {
+  if (!input.isGeneral) return resolveLinkedPlatforms(input);
+
+  const expectedTarget = path.join(input.storeCommitPath, SHARED_PLATFORM);
+  debug(
+    `[link-registry] General 链接核对开始: lib=${input.libName}, commit=${input.commit}, ` +
+    `local=${input.localPath}, expected=${expectedTarget}`
+  );
+  const status = await linker.getPathStatus(input.localPath, expectedTarget);
+  const materialized =
+    status === 'directory' &&
+    (await isMaterializedStoreDirectory(input.localPath, expectedTarget));
+  if (status !== 'linked' && !materialized) {
+    const message =
+      `无法确认项目 General 引用: lib=${input.libName}, commit=${input.commit}, ` +
+      `local=${input.localPath}, expected=${expectedTarget}, status=${status}`;
+    error(`[link-registry] General 链接核对失败: ${message}`);
+    throw new Error(message);
+  }
+  debug(
+    `[link-registry] General 链接核对完成: lib=${input.libName}, commit=${input.commit}, ` +
+    `local=${input.localPath}, status=${status}, materialized=${materialized}, platform=${GENERAL_PLATFORM}`
+  );
+  return [GENERAL_PLATFORM];
+}
+
+async function recordLinkedDependency(
+  dependencies: DependencyRef[],
+  dependency: Pick<DependencyRef, 'libName' | 'commit'>,
+  localPath: string,
+  storeCommitPath: string,
+  projectRoot: string,
+  isGeneral: boolean,
+  scope?: string
+): Promise<void> {
+  const actualPlatforms = await resolveLinkedDependencyPlatforms({
+    libName: dependency.libName,
+    commit: dependency.commit,
+    localPath,
+    storeCommitPath,
+    isGeneral,
+  });
+  dependencies.push(
+    ...buildDependencyRefs(
+      {
+        libName: dependency.libName,
+        commit: dependency.commit,
+        linkedPath: path.relative(projectRoot, localPath),
+        scope,
+      },
+      actualPlatforms
+    )
+  );
+  debug(
+    `[link-registry] dependency 登记完成: lib=${dependency.libName}, commit=${dependency.commit}, ` +
+    `local=${localPath}, scope=${scope ?? 'main'}, platforms=${actualPlatforms.join(',')}`
+  );
 }
 
 async function ensureLinkedRegistryState(
@@ -2580,7 +3203,6 @@ async function ensureLinkedRegistryState(
   branch: string,
   url: string,
   platforms: string[],
-  projectHash: string,
   isGeneral: boolean
 ): Promise<void> {
   const linkedPlatforms = isGeneral ? [GENERAL_PLATFORM] : [...new Set(platforms)];
@@ -2589,7 +3211,7 @@ async function ensureLinkedRegistryState(
     : await resolveStoredPlatforms(libName, commit, linkedPlatforms);
 
   for (const platform of linkedPlatforms) {
-    await ensureStoreInfo(libName, commit, platform, branch, url, projectHash);
+    await ensureStoreInfo(libName, commit, platform, branch, url);
   }
 
   if (!isGeneral) {
@@ -2605,7 +3227,8 @@ async function ensureLinkedRegistryState(
  */
 async function registerNestedLibraries(
   nestedLibraries: NestedAbsorbInfo[],
-  projectHash: string
+  references: ImplicitStoreReferenceAccumulator,
+  owner: NonNullable<ImplicitStoreReference['owner']>
 ): Promise<void> {
   if (nestedLibraries.length === 0) return;
 
@@ -2632,7 +3255,7 @@ async function registerNestedLibraries(
           lastAccess: new Date().toISOString(),
         });
       }
-      registry.addStoreReference(storeKey, projectHash);
+      addImplicitStoreReference(references, owner, storeKey);
 
       // 兼容旧结构：LibraryInfo
       const libKey = registry.getLibraryKey(nested.libName, nested.commit);
@@ -2668,7 +3291,7 @@ async function registerNestedLibraries(
             lastAccess: new Date().toISOString(),
           });
         }
-        registry.addStoreReference(storeKey, projectHash);
+        addImplicitStoreReference(references, owner, storeKey);
       }
 
       // 注册 _shared 目录（如果存在）
@@ -2692,6 +3315,13 @@ async function registerNestedLibraries(
       }
     }
   }
+  debug(
+    `[link-registry] 隐式嵌套库登记完成: libraries=${nestedLibraries.length}, ` +
+    `owner=${implicitReferenceOwnerKey(owner)}, ` +
+    `storeKeys=${serializeImplicitStoreReferences(references)
+      .flatMap((reference) => reference.storeKeys)
+      .join(',') || 'none'}`
+  );
 }
 
 /**
@@ -2748,8 +3378,9 @@ export async function classifyLinkStatus(
   try {
     await fs.lstat(localPath);
     return 'replace';
-  } catch {
-    return 'link_new';
+  } catch (err) {
+    if (isPathMissingError(err)) return 'link_new';
+    throw err;
   }
 }
 
@@ -2979,6 +3610,7 @@ async function supplementMissingPlatforms(
     info(`${dependency.libName} 缺少平台 [${toDownload.join(', ')}]，尝试下载...`);
   }
 
+  let downloadCompleted = false;
   try {
     const downloadResult = await codepac.downloadToTemp({
       url: dependency.url,
@@ -2990,6 +3622,7 @@ async function supplementMissingPlatforms(
       vars: options.vars,
       useGitLightweightDownload: options.useGitLightweightDownload,
     });
+    downloadCompleted = true;
 
     // 提示清理的平台（如果有）
     if (downloadResult.cleanedPlatforms.length > 0) {
@@ -3028,15 +3661,19 @@ async function supplementMissingPlatforms(
       // 7. 吸收下载的内容到 Store（不做链接，由调用者负责）
       if (downloaded.length > 0) {
         const storePath = await store.getStorePath();
-        const storeCommitPath = path.join(storePath, dependency.libName, dependency.commit);
 
-        await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
-        const supplementAbsorbResult = await store.absorbLib(
-          downloadResult.libDir,
-          downloaded,
-          dependency.libName,
-          dependency.commit
-        );
+        const supplementAbsorbResult = await new StoreImportService(
+          registry,
+          storePath
+        ).importLibrary({
+          libDir: downloadResult.libDir,
+          platforms: downloaded,
+          libName: dependency.libName,
+          commit: dependency.commit,
+          branch: dependency.branch,
+          url: dependency.url,
+          sourceKind: 'download',
+        });
 
         // 收集嵌套依赖（由调用者负责注册）
         result.nestedLibraries.push(...supplementAbsorbResult.nestedLibraries);
@@ -3068,10 +3705,16 @@ async function supplementMissingPlatforms(
         }
       }
     } finally {
-      // 清理临时目录
-      await fs.rm(downloadResult.tempDir, { recursive: true, force: true }).catch(() => {});
+      await cleanupDownloadTempDir(downloadResult.tempDir, {
+        libName: dependency.libName,
+        commit: dependency.commit,
+        stage: 'supplement-import',
+      });
     }
   } catch (err) {
+    if (downloadCompleted) {
+      throw err;
+    }
     const repairTargets = toDownload.filter((platform) => repairRequiredPlatforms.has(platform));
     if (repairTargets.length > 0) {
       error(`${dependency.libName} ${repairTargets.join(', ')} 本地缓存不完整，自动重新下载失败`);
@@ -3144,82 +3787,6 @@ function getStatusKey(status: DependencyStatus): StatsKey {
   return map[status];
 }
 
-/**
- * 同步配置文件到 cache 目录
- * 使 cmake 的 checkValid.js 检测能够通过
- */
-async function syncCacheFile(configPath: string, storePath: string, dryRun = false): Promise<void> {
-  const configDir = path.dirname(configPath);
-  const cacheDir = path.join(configDir, '.cache');
-  const configFileName = path.basename(configPath);
-  const cachePath = path.join(cacheDir, configFileName);
-  const tempCachePath = path.join(
-    cacheDir,
-    `.${configFileName}.tanmi-dock-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`
-  );
-  let tempCacheCreated = false;
-
-  debug(
-    `[link-cache] 同步检查: config=${configPath}, cache=${cachePath}, store=${storePath}, dryRun=${dryRun}`
-  );
-  if (dryRun) {
-    debug(`[link-cache] 预演跳过写入: config=${configPath}, cache=${cachePath}`);
-    return;
-  }
-  try {
-    await assertPathOutsideStore(cacheDir, storePath, 'sync-action-cache-directory');
-    // 确保 .cache 目录存在
-    await fs.mkdir(cacheDir, { recursive: true });
-
-    // 文件级符号链接必须先删除链接本身，避免 copyFile 跟随链接覆盖 Store。
-    try {
-      const cacheStat = await fs.lstat(cachePath);
-      if (cacheStat.isDirectory()) {
-        throw new Error(`cache 目标是目录: ${cachePath}`);
-      }
-      if (cacheStat.isSymbolicLink()) {
-        const previousTarget = await fs.readlink(cachePath).catch(() => '(unreadable)');
-        await fs.unlink(cachePath);
-        debug(
-          `[link-cache] 已移除旧 cache 符号链接: cache=${cachePath}, previousTarget=${previousTarget}`
-        );
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-    }
-
-    await assertPathOutsideStore(cachePath, storePath, 'sync-action-cache-file');
-    const tempHandle = await fs.open(tempCachePath, 'wx');
-    await tempHandle.close();
-    tempCacheCreated = true;
-    await fs.copyFile(configPath, tempCachePath);
-    try {
-      await fs.rename(tempCachePath, cachePath);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST' && code !== 'EPERM') throw err;
-      await fs.rm(cachePath, { force: true });
-      await fs.rename(tempCachePath, cachePath);
-    }
-
-    if (process.env.VERBOSE) {
-      info(`已同步 cache: ${configFileName} -> ${path.relative(configDir, cachePath)}`);
-    }
-    debug(`[link-cache] 同步完成: config=${configPath}, cache=${cachePath}, state=written`);
-  } catch (err) {
-    // cache 同步失败不应阻塞主流程，仅警告
-    warn(`cache 同步失败: ${configFileName} -> ${path.relative(configDir, cachePath)}: ${(err as Error).message}`);
-  } finally {
-    if (tempCacheCreated) {
-      await fs.rm(tempCachePath, { force: true }).catch((err) => {
-        debug(
-          `[link-cache] 临时文件清理失败: temp=${tempCachePath}, message=${(err as Error).message}`
-        );
-      });
-    }
-  }
-}
-
 // ============ 嵌套依赖处理 ============
 
 /**
@@ -3228,17 +3795,11 @@ async function syncCacheFile(configPath: string, storePath: string, dryRun = fal
 /**
  * 嵌套依赖记录
  */
-interface NestedLinkedDep {
-  libName: string;
-  commit: string;
-  platform: string;
-  linkedPath: string;
-}
+type NestedLinkedDep = DependencyRef;
 
 interface ProcessActionOptions {
   tx: Transaction;
   registry: ReturnType<typeof getRegistry>;
-  projectHash: string;
   projectRoot: string;  // 项目根目录，用于计算 linkedPath
   storePath: string;
   dryRun: boolean;
@@ -3246,7 +3807,9 @@ interface ProcessActionOptions {
   yes: boolean;
   gitLightweightDownload: boolean;
   skipActions: Set<string>;
-  generalLibs: Set<string>;
+  scope?: string;
+  generalDependencyKeys: Set<string>;
+  implicitStoreReferences: ImplicitStoreReferenceAccumulator;
   downloadedLibs: string[];
   nestedLinkedDeps: NestedLinkedDep[];
 }
@@ -3306,10 +3869,18 @@ async function processAction(
   // 3. 检查配置文件是否存在
   try {
     await fs.access(plan.nestedConfigPath);
-  } catch {
-    warn(`${indent}  跳过嵌套 action: name=${plan.actionName ?? '(未命名)'}, 原因=配置不存在, config=${plan.nestedConfigPath}`);
-    hint(`${indent}  请确保 ${plan.configDir} 库已被下载`);
-    return;
+  } catch (err) {
+    if (isPathMissingError(err)) {
+      warn(`${indent}  跳过嵌套 action: name=${plan.actionName ?? '(未命名)'}, 原因=配置不存在, config=${plan.nestedConfigPath}`);
+      hint(`${indent}  请确保 ${plan.configDir} 库已被下载`);
+      return;
+    }
+    error(
+      `${indent}嵌套 action 配置访问失败: name=${plan.actionName ?? '(未命名)'}, ` +
+      `config=${plan.nestedConfigPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+      `message=${(err as Error).message}`
+    );
+    throw err;
   }
 
   // 4. 提取指定库的依赖
@@ -3360,7 +3931,13 @@ async function processAction(
   });
 
   // 同步嵌套配置文件的 cache（兼容 checkValid.js 检测）
-  await syncCacheFile(plan.nestedConfigPath, options.storePath, options.dryRun);
+  const cacheSync = await syncCodepacCache(plan.nestedConfigPath, {
+    projectRoot: options.projectRoot,
+    storePath: options.storePath,
+    transaction: options.tx,
+    reason: `action-cache:${plan.actionName ?? 'unnamed'}:depth-${context.depth}`,
+    dryRun: options.dryRun,
+  });
 
   // 7. 递归处理嵌套 actions（如果没有 disable_action）
   if (!plan.parsed.disableAction && nestedActions.length > 0) {
@@ -3380,7 +3957,11 @@ async function processAction(
   }
 
   const materializedPaths = [
-    ...new Set([...configPreparation.materializedPaths, ...targetPreparation.materializedPaths]),
+    ...new Set([
+      ...configPreparation.materializedPaths,
+      ...targetPreparation.materializedPaths,
+      ...cacheSync.directoryPreparation.materializedPaths,
+    ]),
   ];
   debug(
     `${indent}CodePac action 完成: name=${plan.actionName ?? '(未命名)'}, dependencies=${dependencies.length}, nestedActions=${nestedActions.length}, materialized=${materializedPaths.join(',') || 'none'}, output=${plan.nestedTargetDir}`
@@ -3423,9 +4004,11 @@ async function resolveLocalAndAbsorb(
     unverifiedStrategy: 'absorb' | 'download';
     dryRun: boolean;
     indent: string;
-    onMatch?: () => void | Promise<void>;
+    storeImporter: StoreImportService;
+    branch: string;
+    url: string;
     onMismatch?: (actualCommit?: string) => void | Promise<void>;
-    onNoGit?: () => void | Promise<void>;
+    onDelete?: () => void | Promise<void>;
   }
 ): Promise<ResolveLocalResult> {
   const { unverifiedStrategy, dryRun, indent } = options;
@@ -3436,8 +4019,14 @@ async function resolveLocalAndAbsorb(
     case 'match': {
       info(`${indent}  ${libName} - 本地 commit 匹配，吸收到 Store`);
       if (!dryRun) {
-        await options.onMatch?.();
-        const absorbResult = await store.absorbLocalLib(localPath, libName, commit);
+        const absorbResult = await options.storeImporter.importLocalLibrary({
+          libDir: localPath,
+          libName,
+          commit,
+          branch: options.branch,
+          url: options.url,
+          sourceKind: 'local',
+        });
         return { action: 'absorbed', isGeneral: absorbResult.isGeneral, absorbResult };
       }
       return { action: 'absorbed' };
@@ -3448,6 +4037,7 @@ async function resolveLocalAndAbsorb(
       );
       if (!dryRun) {
         await options.onMismatch?.(verifyResult.actualCommit);
+        await options.onDelete?.();
         await fs.rm(localPath, { recursive: true, force: true });
       }
       return { action: 'deleted' };
@@ -3456,14 +4046,21 @@ async function resolveLocalAndAbsorb(
       if (unverifiedStrategy === 'absorb') {
         info(`${indent}  ${libName}: 本地无 .git 目录，按配置直接吸收`);
         if (!dryRun) {
-          await options.onNoGit?.();
-          const absorbResult = await store.absorbLocalLib(localPath, libName, commit);
+          const absorbResult = await options.storeImporter.importLocalLibrary({
+            libDir: localPath,
+            libName,
+            commit,
+            branch: options.branch,
+            url: options.url,
+            sourceKind: 'local',
+          });
           return { action: 'absorbed', isGeneral: absorbResult.isGeneral, absorbResult };
         }
         return { action: 'absorbed' };
       } else {
         warn(`${indent}  ${libName}: 本地无 .git 目录，无法验证 commit，将重新下载`);
         if (!dryRun) {
+          await options.onDelete?.();
           await fs.rm(localPath, { recursive: true, force: true });
         }
         return { action: 'deleted' };
@@ -3487,7 +4084,17 @@ async function linkNestedDependencies(
   }
 ): Promise<void> {
   const { targetDir: nestedTargetDir, context, options, indent } = params;
-  const { tx, registry, projectHash, projectRoot, dryRun, download, generalLibs, downloadedLibs, nestedLinkedDeps } = options;
+  const {
+    tx,
+    registry,
+    projectRoot,
+    dryRun,
+    download,
+    generalDependencyKeys,
+    implicitStoreReferences,
+    downloadedLibs,
+    nestedLinkedDeps,
+  } = options;
   const { platforms, vars } = context;
 
   if (!dryRun) {
@@ -3498,6 +4105,12 @@ async function linkNestedDependencies(
     const localPath = path.join(nestedTargetDir, dep.libName);
     const storePath = await store.getStorePath();
     const storeCommitPath = path.join(storePath, dep.libName, dep.commit);
+    const implicitOwner = implicitReferenceOwner(
+      dep,
+      projectRoot,
+      localPath,
+      options.scope
+    );
 
     // 检查本地状态
     let localExists = false;
@@ -3506,8 +4119,14 @@ async function linkNestedDependencies(
       const stat = await fs.lstat(localPath);
       localExists = true;
       localIsSymlink = stat.isSymbolicLink();
-    } catch {
-      // 不存在
+    } catch (err) {
+      if (!isPathMissingError(err)) {
+        error(
+          `[link-action] 本地依赖状态读取失败: lib=${dep.libName}, commit=${dep.commit}, ` +
+          `path=${localPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+        );
+        throw err;
+      }
     }
 
     // 检查 Store 状态和历史记录
@@ -3580,8 +4199,10 @@ async function linkNestedDependencies(
         unverifiedStrategy: strategy,
         dryRun,
         indent,
-        onMatch: () => tx.recordOp('absorb', storeCommitPath, localPath),
-        onNoGit: () => tx.recordOp('absorb', storeCommitPath, localPath),
+        storeImporter: new StoreImportService(registry, storePath),
+        branch: dep.branch,
+        url: dep.url,
+        onDelete: () => tx.preparePathReplacement(localPath, storeCommitPath),
       });
 
       if (resolveResult.action === 'absorbed' && !dryRun) {
@@ -3605,7 +4226,11 @@ async function linkNestedDependencies(
           );
         }
         if (resolveResult.absorbResult?.nestedLibraries.length) {
-          await registerNestedLibraries(resolveResult.absorbResult.nestedLibraries, projectHash);
+          await registerNestedLibraries(
+            resolveResult.absorbResult.nestedLibraries,
+            implicitStoreReferences,
+            implicitOwner
+          );
         }
         storeHas = isGeneral || existingPlatforms.length > 0;
 
@@ -3614,8 +4239,9 @@ async function linkNestedDependencies(
         if (resolveResult.isGeneral && download) {
           const hasPlatformSparse = dep.sparse && !isSparseOnlyCommon(dep.sparse);
           if (hasPlatformSparse && availablePlatforms.length > 0) {
+            let platformDownload: codepac.DownloadResult | undefined;
             try {
-              const downloadResult = await codepac.downloadToTemp({
+              platformDownload = await codepac.downloadToTemp({
                 url: dep.url,
                 commit: dep.commit,
                 branch: dep.branch,
@@ -3629,31 +4255,49 @@ async function linkNestedDependencies(
               const assessment = assessDownloadResult(
                 availablePlatforms,
                 dep.sparse,
-                downloadResult,
+                platformDownload,
                 vars
               );
               clearSatisfiedAutoUnavailablePlatforms(registry, dep, assessment.satisfiedRequested);
 
               if (assessment.downloadedRequested.length > 0) {
                 // 有平台内容 → 吸收平台目录，重新分类为平台库
-                await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
-                const nestedAbsorbResult = await store.absorbLib(
-                  downloadResult.libDir,
-                  assessment.downloadedRequested,
-                  dep.libName,
-                  dep.commit
+                const nestedAbsorbResult = await new StoreImportService(
+                  registry,
+                  storePath
+                ).importLibrary({
+                  libDir: platformDownload.libDir,
+                  platforms: assessment.downloadedRequested,
+                  libName: dep.libName,
+                  commit: dep.commit,
+                  branch: dep.branch,
+                  url: dep.url,
+                  sourceKind: 'download',
+                });
+                await registerNestedLibraries(
+                  nestedAbsorbResult.nestedLibraries,
+                  implicitStoreReferences,
+                  implicitOwner
                 );
-                await registerNestedLibraries(nestedAbsorbResult.nestedLibraries, projectHash);
                 existingPlatforms.push(...assessment.downloadedRequested);
                 isGeneral = false;
                 info(`${indent}  ${dep.libName} - 补充平台内容 [${assessment.downloadedRequested.join(', ')}]`);
               }
-              if (downloadResult.cleanedPlatforms.length > 0) {
-                hint(`${indent}  已过滤: ${downloadResult.cleanedPlatforms.join(', ')}`);
+              if (platformDownload.cleanedPlatforms.length > 0) {
+                hint(`${indent}  已过滤: ${platformDownload.cleanedPlatforms.join(', ')}`);
               }
-            } catch {
+            } catch (err) {
+              if (platformDownload) throw err;
               // 下载失败，保持 General 分类
               warn(`${indent}  ${dep.libName} - 平台内容下载失败，保持 General 分类`);
+            } finally {
+              if (platformDownload) {
+                await cleanupDownloadTempDir(platformDownload.tempDir, {
+                  libName: dep.libName,
+                  commit: dep.commit,
+                  stage: 'nested-general-platform-import',
+                });
+              }
             }
           }
         }
@@ -3663,7 +4307,14 @@ async function linkNestedDependencies(
       try {
         await fs.lstat(localPath);
         localExists = true;
-      } catch {
+      } catch (err) {
+        if (!isPathMissingError(err)) {
+          error(
+            `[link-action] 本地依赖更新后状态读取失败: lib=${dep.libName}, commit=${dep.commit}, ` +
+            `path=${localPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+          );
+          throw err;
+        }
         localExists = false;
       }
     }
@@ -3686,24 +4337,22 @@ async function linkNestedDependencies(
 
           // 注册嵌套依赖
           if (supplementResult.nestedLibraries.length > 0) {
-            await registerNestedLibraries(supplementResult.nestedLibraries, projectHash);
+            await registerNestedLibraries(
+              supplementResult.nestedLibraries,
+              implicitStoreReferences,
+              implicitOwner
+            );
           }
 
           // 如果补充了新平台，需要重新链接
           if (supplementResult.downloaded.length > 0) {
             success(`${indent}  ${dep.libName} - 补充平台 [${supplementResult.downloaded.join(', ')}]`);
 
-            // 删除现有链接
-            if (!dryRun) {
-              await fs.rm(localPath, { recursive: true, force: true });
-            }
-
             // 合并所有平台并重新链接
             const allPlatforms = [...existingPlatforms, ...supplementResult.downloaded];
             linkedPlatforms = allPlatforms;
             if (!dryRun) {
-              await tx.recordOp('link', localPath, storeCommitPath);
-              await linker.linkLib(localPath, storeCommitPath, allPlatforms);
+              await linkPlatformDirectory(tx, localPath, storeCommitPath, allPlatforms);
             }
 
             success(`${indent}  ${dep.libName} - 重新链接完成 [${allPlatforms.join(', ')}]`);
@@ -3716,16 +4365,37 @@ async function linkNestedDependencies(
           dep.branch,
           dep.url,
           linkedPlatforms,
-          projectHash,
           isGeneral
         );
 
-        nestedLinkedDeps.push({
-          libName: dep.libName,
-          commit: dep.commit,
-          platform: isGeneral ? GENERAL_PLATFORM : (linkedPlatforms[0] ?? availablePlatforms[0]),
-          linkedPath: path.relative(projectRoot, localPath),
-        });
+        if (!isGeneral) {
+          const { actualExisting: desiredNestedPlatforms } = await resolveRequestedStoreState(
+            dep,
+            platforms,
+            vars
+          );
+          debug(
+            `[link-registry] 嵌套平台清理准备: lib=${dep.libName}, commit=${dep.commit}, ` +
+            `requested=${platforms.join(',')}, desired=${desiredNestedPlatforms.join(',')}, local=${localPath}`
+          );
+          await linker.cleanupLocalExtraPlatforms(
+            localPath,
+            desiredNestedPlatforms,
+            (entryPath) => tx.preparePathReplacement(entryPath, 'nested-extra-platform-cleanup')
+          );
+          await tx.save();
+        }
+        if (isGeneral) {
+          generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
+        }
+        await recordLinkedDependency(
+          nestedLinkedDeps,
+          dep,
+          localPath,
+          storeCommitPath,
+          projectRoot,
+          isGeneral
+        );
 
         if (!isGeneral) {
           success(`${indent}  ${dep.libName} - 已链接`);
@@ -3734,9 +4404,6 @@ async function linkNestedDependencies(
       }
       if (linkStatus === 'relink') {
         warn(`${indent}  ${dep.libName} - 链接异常（断链或指向错误），将重新链接`);
-        if (!dryRun) {
-          await fs.rm(localPath, { recursive: true, force: true });
-        }
         localExists = false;
         localIsSymlink = false;
       }
@@ -3750,32 +4417,26 @@ async function linkNestedDependencies(
         continue;
       }
 
-      if (localExists && !localIsSymlink) {
-        // 本地是目录，先删除
-        await fs.rm(localPath, { recursive: true, force: true });
-      }
-
       if (isGeneral) {
         const sharedPath = path.join(storeCommitPath, '_shared');
-        await tx.recordOp('link', localPath, sharedPath);
-        await linker.linkGeneral(localPath, sharedPath);
+        await linkGeneralDirectory(tx, localPath, sharedPath);
         await ensureLinkedRegistryState(
           dep.libName,
           dep.commit,
           dep.branch,
           dep.url,
           [GENERAL_PLATFORM],
-          projectHash,
           true
         );
-        generalLibs.add(dep.libName);
-        // 记录到 nestedLinkedDeps
-        nestedLinkedDeps.push({
-          libName: dep.libName,
-          commit: dep.commit,
-          platform: GENERAL_PLATFORM,
-          linkedPath: path.relative(projectRoot, localPath),
-        });
+        generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
+        await recordLinkedDependency(
+          nestedLinkedDeps,
+          dep,
+          localPath,
+          storeCommitPath,
+          projectRoot,
+          true
+        );
         success(`${indent}  ${dep.libName} - 链接完成 (General)`);
       } else {
         // 平台库：先补充缺失平台（与顶层依赖逻辑一致）
@@ -3789,7 +4450,11 @@ async function linkNestedDependencies(
 
         // 注册嵌套依赖
         if (supplementResult.nestedLibraries.length > 0) {
-          await registerNestedLibraries(supplementResult.nestedLibraries, projectHash);
+          await registerNestedLibraries(
+            supplementResult.nestedLibraries,
+            implicitStoreReferences,
+            implicitOwner
+          );
         }
 
         // 合并所有可链接的平台（已有 + 新下载）
@@ -3800,24 +4465,23 @@ async function linkNestedDependencies(
           success(`${indent}  ${dep.libName} - 补充平台 [${supplementResult.downloaded.join(', ')}]`);
         }
 
-        await tx.recordOp('link', localPath, storeCommitPath);
-        await linker.linkLib(localPath, storeCommitPath, allPlatforms);
+        await linkPlatformDirectory(tx, localPath, storeCommitPath, allPlatforms);
         await ensureLinkedRegistryState(
           dep.libName,
           dep.commit,
           dep.branch,
           dep.url,
           allPlatforms,
-          projectHash,
           false
         );
-        // 记录到 nestedLinkedDeps
-        nestedLinkedDeps.push({
-          libName: dep.libName,
-          commit: dep.commit,
-          platform: allPlatforms[0],
-          linkedPath: path.relative(projectRoot, localPath),
-        });
+        await recordLinkedDependency(
+          nestedLinkedDeps,
+          dep,
+          localPath,
+          storeCommitPath,
+          projectRoot,
+          false
+        );
         success(`${indent}  ${dep.libName} - 链接完成 [${allPlatforms.join(', ')}]`);
       }
     } else if (download) {
@@ -3836,6 +4500,8 @@ async function linkNestedDependencies(
         continue;
       }
 
+      let downloadResult: codepac.DownloadResult | undefined;
+      let downloadTempDir: string | undefined;
       try {
         const nestedLibKey = registry.getLibraryKey(dep.libName, dep.commit);
         const nestedHistoryLib = registry.getLibrary(nestedLibKey);
@@ -3845,7 +4511,6 @@ async function linkNestedDependencies(
           getDirSize,
         });
 
-        let downloadResult: codepac.DownloadResult;
         try {
           downloadResult = await codepac.downloadToTemp({
             url: dep.url,
@@ -3856,12 +4521,16 @@ async function linkNestedDependencies(
             sparse: dep.sparse,
             vars,
             useGitLightweightDownload: options.gitLightweightDownload,
-            onTempDirCreated: (_tempDir, libDir) => { downloadMonitor.start(libDir); },
+            onTempDirCreated: (tempDir, libDir) => {
+              downloadTempDir = tempDir;
+              downloadMonitor.start(libDir);
+            },
             onHeartbeat: (message) => { downloadMonitor.heartbeat(message); },
           });
         } finally {
           await downloadMonitor.stop();
         }
+        if (!downloadResult) throw new Error(`${dep.libName} 下载未返回结果`);
 
         // 提示清理的平台（如果有）
         if (downloadResult.cleanedPlatforms.length > 0) {
@@ -3882,30 +4551,35 @@ async function linkNestedDependencies(
             platforms: [GENERAL_PLATFORM],
             isGeneral: true,
           });
-          await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
-          await store.absorbGeneral(downloadResult.libDir, dep.libName, dep.commit);
+          await new StoreImportService(registry, storePath).importGeneral({
+            libDir: downloadResult.libDir,
+            libName: dep.libName,
+            commit: dep.commit,
+            branch: dep.branch,
+            url: dep.url,
+            sourceKind: 'download',
+          });
 
           const sharedPath = path.join(storeCommitPath, '_shared');
-          await tx.recordOp('link', localPath, sharedPath);
-          await linker.linkGeneral(localPath, sharedPath);
+          await linkGeneralDirectory(tx, localPath, sharedPath);
           await ensureLinkedRegistryState(
             dep.libName,
             dep.commit,
             dep.branch,
             dep.url,
             [GENERAL_PLATFORM],
-            projectHash,
             true
           );
-          generalLibs.add(dep.libName);
+          generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
           downloadedLibs.push(dep.libName);
-          // 记录到 nestedLinkedDeps
-          nestedLinkedDeps.push({
-            libName: dep.libName,
-            commit: dep.commit,
-            platform: GENERAL_PLATFORM,
-            linkedPath: path.relative(projectRoot, localPath),
-          });
+          await recordLinkedDependency(
+            nestedLinkedDeps,
+            dep,
+            localPath,
+            storeCommitPath,
+            projectRoot,
+            true
+          );
           if (repairTargets.includes(GENERAL_PLATFORM)) {
             warn(`${indent}  ${dep.libName} ${GENERAL_PLATFORM} 本地缓存不完整，已重新下载`);
           } else {
@@ -3913,34 +4587,47 @@ async function linkNestedDependencies(
           }
         } else if (assessment.downloadedRequested.length > 0) {
           // 平台库处理
-          await tx.recordOp('absorb', storeCommitPath, downloadResult.libDir);
-          const nestedAbsorbResult = await store.absorbLib(
-            downloadResult.libDir,
-            assessment.downloadedRequested,
-            dep.libName,
-            dep.commit
+          const nestedAbsorbResult = await new StoreImportService(
+            registry,
+            storePath
+          ).importLibrary({
+            libDir: downloadResult.libDir,
+            platforms: assessment.downloadedRequested,
+            libName: dep.libName,
+            commit: dep.commit,
+            branch: dep.branch,
+            url: dep.url,
+            sourceKind: 'download',
+          });
+          await registerNestedLibraries(
+            nestedAbsorbResult.nestedLibraries,
+            implicitStoreReferences,
+            implicitOwner
           );
-          await registerNestedLibraries(nestedAbsorbResult.nestedLibraries, projectHash);
 
-          await tx.recordOp('link', localPath, storeCommitPath);
-          await linker.linkLib(localPath, storeCommitPath, assessment.downloadedRequested);
+          await linkPlatformDirectory(
+            tx,
+            localPath,
+            storeCommitPath,
+            assessment.downloadedRequested
+          );
           await ensureLinkedRegistryState(
             dep.libName,
             dep.commit,
             dep.branch,
             dep.url,
             assessment.downloadedRequested,
-            projectHash,
             false
           );
           downloadedLibs.push(dep.libName);
-          // 记录到 nestedLinkedDeps
-          nestedLinkedDeps.push({
-            libName: dep.libName,
-            commit: dep.commit,
-            platform: assessment.downloadedRequested[0],
-            linkedPath: path.relative(projectRoot, localPath),
-          });
+          await recordLinkedDependency(
+            nestedLinkedDeps,
+            dep,
+            localPath,
+            storeCommitPath,
+            projectRoot,
+            false
+          );
 
           // 检查并记录新发现的不可用平台
           const newUnavailable = assessment.unavailableRequested;
@@ -3972,13 +4659,10 @@ async function linkNestedDependencies(
           warn(`${indent}  ${dep.libName} - 下载成功但平台 [${availablePlatforms.join(', ')}] 不可用，已记录`);
         }
 
-        // 清理临时目录
-        try {
-          await fs.rm(downloadResult.tempDir, { recursive: true, force: true });
-        } catch {
-          // 忽略清理错误
-        }
       } catch (err) {
+        if (downloadResult) {
+          throw err;
+        }
         if (repairTargets.length > 0) {
           error(`${indent}  ${dep.libName} ${repairTargets.join(', ')} 本地缓存不完整，自动重新下载失败`);
           hint(`${indent}  可运行 td reset ${dep.libName} 后重试`);
@@ -3986,6 +4670,15 @@ async function linkNestedDependencies(
           throw err;
         } else {
           warn(`${indent}  ${dep.libName} - 下载失败: ${(err as Error).message}`);
+        }
+      } finally {
+        const tempDir = downloadResult?.tempDir ?? downloadTempDir;
+        if (tempDir) {
+          await cleanupDownloadTempDir(tempDir, {
+            libName: dep.libName,
+            commit: dep.commit,
+            stage: 'nested-download-import',
+          });
         }
       }
     } else {

@@ -14,6 +14,8 @@ import { GENERAL_PLATFORM, KNOWN_PLATFORM_VALUES, SHARED_PLATFORM } from '../cor
 import { SpaceService } from '../core/space/service.js';
 import { CleanupJournal } from '../core/space/cleanup-journal.js';
 import { MigrationJournal } from '../core/space/migration-journal.js';
+import { StoreImportJournal } from '../core/store-import-journal.js';
+import { isMaterializedStoreDirectory } from '../core/store-write-protection.js';
 import type {
   CalibrationExecutionResult,
   CleanupExecutionResult,
@@ -44,6 +46,7 @@ import {
   confirmWithCancel,
   PROMPT_CANCELLED,
 } from '../utils/prompt.js';
+import { isPathMissingError } from '../utils/fs-utils.js';
 
 // ============ 类型定义 ============
 
@@ -251,9 +254,11 @@ async function runCheckInternal(options: CheckOptions): Promise<void> {
       return;
     }
   }
+  await prepareCheckState(options.dryRun);
   const result = await collectAllIssues({
     integrity: options.integrity,
-    readOnly: options.dryRun,
+    // 普通检查的迁移和恢复已经在全局锁内完成；扫描阶段始终保持只读。
+    readOnly: true,
     onProgress: options.json ? undefined : createCheckProgressRenderer(),
   });
 
@@ -311,6 +316,38 @@ async function runCheckInternal(options: CheckOptions): Promise<void> {
   await interactiveCheck(result, options);
 }
 
+/**
+ * 普通健康检查先在全局锁内完成所有写入型前置动作，避免扫描期间触发迁移或恢复。
+ * 损坏的 Store 导入日志保留给检查报告展示，此时只恢复独立的项目事务。
+ */
+async function prepareCheckState(readOnly: boolean): Promise<void> {
+  if (readOnly) {
+    debug('[check] dry-run 跳过写入型前置恢复');
+    return;
+  }
+
+  await withGlobalLock(async () => {
+    const importLogs = await StoreImportJournal.inspectPending();
+    if (importLogs.corruptedFiles.length > 0) {
+      const { Transaction } = await import('../core/transaction.js');
+      const recoveredProjects = await Transaction.recoverPendingTransactions();
+      debug(
+        `[check] 前置恢复保留损坏 Store 导入日志: recoveredProjects=${recoveredProjects}, ` +
+        `corruptedStoreImports=${importLogs.corruptedFiles.join(',')}`
+      );
+      return;
+    }
+
+    await config.load();
+    const registry = getRegistry();
+    await registry.load();
+    debug(
+      `[check] 写入型前置恢复完成: pendingStoreImports=${importLogs.journals.length}, ` +
+      'configMigration=completed, projectTransactions=completed, storeImports=completed'
+    );
+  });
+}
+
 // ============ 数据收集 ============
 
 async function collectAllIssues(options: CollectOptions = {}): Promise<CheckResult> {
@@ -327,7 +364,7 @@ async function collectAllIssues(options: CollectOptions = {}): Promise<CheckResu
   options.onProgress?.({ stage: 'space', state: 'started' });
   try {
     const registry = getRegistry();
-    await registry.load({ migrate: !options?.readOnly });
+    await registry.load({ migrate: false, recoverStoreImports: false });
     const storePath = await store.getStorePath();
     debug(`[space] audit 开始: store=${storePath}, source=td-check`);
     const spaceService = new SpaceService(registry, storePath);
@@ -371,6 +408,33 @@ async function collectAllIssues(options: CollectOptions = {}): Promise<CheckResu
         kind: 'recovery-log',
         id: { libName: 'migration-journal', commit: 'corrupted' },
         message: (migrationError as Error).message,
+      });
+    }
+    try {
+      const importLogs = await StoreImportJournal.inspectPending();
+      for (const journal of importLogs.journals) {
+        const data = journal.getData();
+        space.issues.push({
+          kind: 'recovery-log',
+          id: { libName: data.libName, commit: data.commit },
+          platform: data.registryPlatforms.join(','),
+          message:
+            `存在待恢复 Store 导入: transaction=${data.id}, phase=${data.phase}, ` +
+            `source=${data.sourcePath}, store=${data.storePath}`,
+        });
+      }
+      for (const filePath of importLogs.corruptedFiles) {
+        space.issues.push({
+          kind: 'recovery-log',
+          id: { libName: 'store-import-journal', commit: path.basename(filePath) },
+          message: `Store 导入日志损坏，已保留原文件: ${filePath}`,
+        });
+      }
+    } catch (importLogError) {
+      space.issues.push({
+        kind: 'recovery-log',
+        id: { libName: 'store-import-journal', commit: 'inspection-failed' },
+        message: `Store 导入日志检查失败: ${(importLogError as Error).message}`,
       });
     }
     debug(
@@ -518,7 +582,7 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
   let storePath: string;
   try {
     registry = getRegistry();
-    await registry.load({ migrate: !options?.readOnly });
+    await registry.load({ migrate: false, recoverStoreImports: false });
     storePath = await store.getStorePath();
   } catch (err) {
     // 未初始化，跳过完整性检查
@@ -527,6 +591,7 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
   }
 
   const projects = registry.listProjects();
+  const staleProjectHashes = new Set(await registry.findStaleProjects());
   debug(
     `[check] 数据一致性检查开始: store=${storePath}, projects=${projects.length}, integrity=${options?.integrity ?? false}, readOnly=${options?.readOnly ?? false}`
   );
@@ -535,10 +600,8 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
   for (const project of projects) {
     const projectHash = registry.hashPath(project.path);
 
-    // 检查项目路径
-    try {
-      await fs.access(project.path);
-    } catch {
+    // 只有目录明确不存在时才允许列为无效项目；访问异常保留项目及其引用。
+    if (staleProjectHashes.has(projectHash)) {
       result.invalidProjects.push({ hash: projectHash, path: project.path });
       continue;
     }
@@ -584,22 +647,33 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
 
           try {
             await fs.access(resolvedTarget);
-          } catch {
-            result.danglingLinks.push({
-              path: linkPath,
-              projectHash,
-              dep: {
-                libName: dep.libName,
-                commit: dep.commit,
-                platform: dep.platform,
-                linkedPath: dep.linkedPath,
-                ...(dep.scope ? { scope: dep.scope } : {}),
-              },
-            });
+          } catch (err) {
+            if (isPathMissingError(err)) {
+              result.danglingLinks.push({
+                path: linkPath,
+                projectHash,
+                dep: {
+                  libName: dep.libName,
+                  commit: dep.commit,
+                  platform: dep.platform,
+                  linkedPath: dep.linkedPath,
+                  ...(dep.scope ? { scope: dep.scope } : {}),
+                },
+              });
+            } else {
+              warn(
+                `[check] 链接目标状态无法确认，保留链接和引用: project=${projectHash}, link=${linkPath}, target=${resolvedTarget}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+              );
+            }
           }
         }
-      } catch {
+      } catch (err) {
         // Store 缓存存在但项目链接缺失，后续引用检查会报告失效引用。
+        if (!isPathMissingError(err)) {
+          warn(
+            `[check] 项目链接状态无法确认，保留项目和引用: project=${projectHash}, link=${linkPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+          );
+        }
       }
     }
   }
@@ -673,6 +747,12 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
       // 检查是否有有效链接
       let hasValidLink = false;
       const libStorePath = path.join(storePath, lib.libName, lib.commit);
+      const isGeneral =
+        lib.isGeneral === true ||
+        lib.platforms.includes(GENERAL_PLATFORM) ||
+        registry
+          .getLibraryStoreKeys(lib.libName, lib.commit)
+          .some((storeKey) => registry.getStore(storeKey)?.platform === GENERAL_PLATFORM);
 
       for (const dep of project.dependencies) {
         if (dep.libName === lib.libName && dep.commit === lib.commit) {
@@ -687,6 +767,16 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
                 break;
               }
             } else if (stat.isDirectory()) {
+              if (
+                isGeneral &&
+                (await isMaterializedStoreDirectory(
+                  linkPath,
+                  path.join(libStorePath, '_shared')
+                ))
+              ) {
+                hasValidLink = true;
+                break;
+              }
               // 多平台模式
               const entries = await fs.readdir(linkPath, { withFileTypes: true });
               for (const entry of entries) {
@@ -963,7 +1053,13 @@ function renderCheck(
 
 function hasSpaceCalibrationChoice(space: CheckResult['space']): boolean {
   const plan = space.calibrationPlan;
-  return Boolean(plan && (plan.actions.length > 0 || plan.unregistered.deletableCount > 0));
+  const hasReferenceMismatch = space.issues.some(
+    (issue) => issue.kind === 'reference-mismatch'
+  );
+  return Boolean(
+    hasReferenceMismatch ||
+      (plan && (plan.actions.length > 0 || plan.unregistered.deletableCount > 0))
+  );
 }
 
 function renderUncachedDependencyHint(issues: IntegrityIssue): void {
@@ -1416,6 +1512,27 @@ async function applySpaceCalibration(
   );
   if (recovered > 0) info(`恢复了 ${recovered} 个中断清理记录`);
 
+  const referenceRepair = await service.repairProjectReferences();
+  if (
+    referenceRepair.dependenciesAdded > 0 ||
+    referenceRepair.storeReferencesAdded > 0
+  ) {
+    await registry.save();
+    info(
+      `引用登记校准: 更新 ${referenceRepair.projectsUpdated} 个项目，` +
+      `补充 ${referenceRepair.dependenciesAdded} 项平台依赖和 ` +
+      `${referenceRepair.storeReferencesAdded} 项 Store 引用`
+    );
+    for (const detail of referenceRepair.details) {
+      debug(`[check] 引用登记校准明细: ${detail}`);
+    }
+  }
+  debug(
+    `[check] 引用登记校准完成: projectsUpdated=${referenceRepair.projectsUpdated}, ` +
+    `dependenciesAdded=${referenceRepair.dependenciesAdded}, ` +
+    `storeReferencesAdded=${referenceRepair.storeReferencesAdded}`
+  );
+
   const planningProgress = createSpaceProgressRenderer('正在重新核对空间差异');
   let snapshot: StoreSpaceSnapshot;
   try {
@@ -1425,11 +1542,25 @@ async function applySpaceCalibration(
   }
   const plan = service.buildCalibrationPlan(snapshot);
   const willDelete = deleteUnregistered && plan.unregistered.deletableCount > 0;
+  const remainingReferenceMismatches = snapshot.issues.filter(
+    (issue) => issue.kind === 'reference-mismatch'
+  );
   debug(
     `[check] 空间校准计划: plan=${plan.id}, snapshot=${snapshot.id}, metadataActions=${plan.actions.length}, changed=${plan.summary.changedCount}, missing=${plan.summary.missingCount}, duplicates=${plan.summary.duplicateSharedCount}, unregistered=${plan.unregistered.totalCount}, deletable=${plan.unregistered.deletableCount}, protected=${plan.unregistered.protectedCount}, willDelete=${willDelete}`
   );
 
   if (plan.actions.length === 0 && !willDelete) {
+    if (remainingReferenceMismatches.length > 0) {
+      process.exitCode = 1;
+      warn(`仍有 ${remainingReferenceMismatches.length} 项真实链接未能补充登记，请查看详细日志`);
+      for (const issue of remainingReferenceMismatches) {
+        debug(
+          `[check] 引用登记校准未完成: lib=${issue.id.libName}, commit=${issue.id.commit}, ` +
+          `platform=${issue.platform ?? 'all'}, message=${issue.message}`
+        );
+      }
+      return;
+    }
     if (plan.unregistered.totalCount > 0) {
       success(`登记数据无需调整，保留 ${plan.unregistered.totalCount} 项未登记平台`);
     } else {

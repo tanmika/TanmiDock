@@ -102,7 +102,7 @@ export function createStatusCommand(): Command {
  */
 async function interactiveStatus(): Promise<void> {
   const registry = getRegistry();
-  await registry.load();
+  await registry.load({ migrate: false, recoverStoreImports: false });
   const projects = registry.listProjects();
 
   // 检测当前目录是否是项目
@@ -181,7 +181,7 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
 
   // 加载注册表
   const registry = getRegistry();
-  await registry.load();
+  await registry.load({ migrate: false, recoverStoreImports: false });
   const statusStorePath = await store.getStorePath();
 
   const projectInfo = registry.getProject(registry.hashPath(normalizedPath));
@@ -430,7 +430,7 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
  */
 export async function showAllProjects(options: StatusOptions): Promise<void> {
   const registry = getRegistry();
-  await registry.load();
+  await registry.load({ migrate: false, recoverStoreImports: false });
 
   const projects = registry.listProjects();
   const libraries = registry.listLibraries();

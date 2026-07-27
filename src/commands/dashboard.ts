@@ -44,7 +44,7 @@ const LOGO_DOCK = [
  * 显示工作台首页
  */
 export async function showDashboard(): Promise<void> {
-  const cfg = await config.load();
+  const cfg = await config.load({ migrate: false });
   const version = pkg.version;
 
   // 显示 LOGO
@@ -70,19 +70,26 @@ export async function showDashboard(): Promise<void> {
 
   // 获取 Store 状态
   let registry: RegistryManager | null = null;
+  let registryError: string | null = null;
   try {
     const reg = getRegistry();
-    await reg.load();
+    await reg.load({
+      migrate: false,
+      recoverStoreImports: false,
+      recoverProjectTransactions: false,
+    });
     registry = reg;
-  } catch {
-    // Registry 不可用
+  } catch (err) {
+    registryError = (err as Error).message;
   }
 
   let spaceSnapshot: StoreSpaceSnapshot | null = null;
+  let spaceError: string | null = null;
   if (registry) {
     try {
       spaceSnapshot = await new SpaceService(registry, cfg.storePath).buildSnapshot('summary');
-    } catch {
+    } catch (err) {
+      spaceError = (err as Error).message;
       spaceSnapshot = null;
     }
   }
@@ -91,7 +98,13 @@ export async function showDashboard(): Promise<void> {
   blank();
   showReferenceStatus(registry, spaceSnapshot);
   blank();
-  showSystemHealth(registry, spaceSnapshot);
+  showSystemHealth(
+    registry,
+    spaceSnapshot,
+    registryError,
+    spaceError,
+    config.checkConfigVersion(cfg) === 'migrate'
+  );
   blank();
   showQuickCommands();
   blank();
@@ -160,8 +173,13 @@ function showReferenceStatus(
     ? new SpaceService(registry, snapshot.storePath).getCleanupCandidates(snapshot)
     : [];
   const platforms = candidates.flatMap((candidate) => candidate.platforms);
-  const referencedCount = platforms.filter((platform) => platform.referencedBy.length > 0).length;
-  const unreferencedCount = platforms.length - referencedCount;
+  const referencedCount = platforms.filter(
+    (platform) => platform.referenceStatus === 'referenced'
+  ).length;
+  const unreferencedCount = platforms.filter(
+    (platform) => platform.referenceStatus === 'unreferenced'
+  ).length;
+  const uncertainCount = platforms.length - referencedCount - unreferencedCount;
 
   console.log(`   注册项目    ${colorize(String(projects.length), 'cyan')}`);
   console.log(`   被引用库    ${colorize(String(referencedCount), 'cyan')}`);
@@ -173,6 +191,9 @@ function showReferenceStatus(
   } else {
     console.log(`   无引用库    ${colorize('0', 'green')}`);
   }
+  if (uncertainCount > 0) {
+    console.log(`   引用待确认  ${colorize(String(uncertainCount), 'yellow')}`);
+  }
 }
 
 /**
@@ -180,17 +201,25 @@ function showReferenceStatus(
  */
 function showSystemHealth(
   registry: RegistryManager | null,
-  snapshot: StoreSpaceSnapshot | null
+  snapshot: StoreSpaceSnapshot | null,
+  registryError: string | null,
+  spaceError: string | null,
+  configNeedsMigration: boolean
 ): void {
   console.log(colorize('系统健康', 'bold'));
 
   if (!registry) {
     console.log(`   ${colorize('[warn]', 'yellow')} Registry 不可用，运行 td check 检查`);
+    if (registryError) {
+      console.log(`   ${colorize('[warn]', 'yellow')} Registry 只读检查失败: ${registryError}`);
+    }
     return;
   }
 
   // 简单健康检查
   const issues: string[] = [];
+  if (configNeedsMigration) issues.push('配置等待下次写入命令迁移');
+  if (spaceError) issues.push(`空间摘要失败: ${spaceError}`);
 
   // 检查无引用库数量
   const candidates = snapshot
@@ -198,7 +227,7 @@ function showSystemHealth(
     : [];
   const unreferencedCount = candidates
     .flatMap((candidate) => candidate.platforms)
-    .filter((platform) => platform.referencedBy.length === 0)
+    .filter((platform) => platform.referenceStatus === 'unreferenced')
     .length;
   if (unreferencedCount > 10) {
     issues.push(`${unreferencedCount} 个无引用库可清理`);

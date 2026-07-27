@@ -11,6 +11,12 @@ import { promisify } from 'util';
 
 const execFileAsync = promisify(execFile);
 
+/** 只有这两类错误可以证明目标目录不存在。 */
+export function isPathMissingError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 export interface CopyDirOptions {
   /** 是否保留符号链接 (默认 false，复制链接目标内容) */
   preserveSymlinks?: boolean;
@@ -104,23 +110,53 @@ export async function copyDir(
   dest: string,
   options: CopyDirOptions = {}
 ): Promise<void> {
+  await copyDirRecursive(src, dest, options, new Set());
+}
+
+async function copyDirRecursive(
+  src: string,
+  dest: string,
+  options: CopyDirOptions,
+  activeSources: Set<string>
+): Promise<void> {
   const { preserveSymlinks = false } = options;
+  let resolvedSource: string | undefined;
 
-  await fs.mkdir(dest, { recursive: true });
-  const entries = await fs.readdir(src, { withFileTypes: true });
-
-  for (const entry of entries) {
-    const srcPath = path.join(src, entry.name);
-    const destPath = path.join(dest, entry.name);
-
-    if (entry.isDirectory()) {
-      await copyDir(srcPath, destPath, options);
-    } else if (preserveSymlinks && entry.isSymbolicLink()) {
-      // 保持符号链接
-      await copyPreservedSymlink(srcPath, destPath, options);
-    } else {
-      await fs.copyFile(srcPath, destPath);
+  if (!preserveSymlinks) {
+    resolvedSource = await fs.realpath(src);
+    if (activeSources.has(resolvedSource)) {
+      throw new Error(`复制目录时检测到循环链接: ${src} -> ${resolvedSource}`);
     }
+    activeSources.add(resolvedSource);
+  }
+
+  try {
+    await fs.mkdir(dest, { recursive: true });
+    const entries = await fs.readdir(src, { withFileTypes: true });
+
+    for (const entry of entries) {
+      const srcPath = path.join(src, entry.name);
+      const destPath = path.join(dest, entry.name);
+
+      if (entry.isDirectory()) {
+        await copyDirRecursive(srcPath, destPath, options, activeSources);
+      } else if (preserveSymlinks && entry.isSymbolicLink()) {
+        // 保持符号链接
+        await copyPreservedSymlink(srcPath, destPath, options);
+      } else if (entry.isSymbolicLink()) {
+        // 展开链接时需要区分文件和目录；目录链接不能交给 copyFile 处理。
+        const targetStat = await fs.stat(srcPath);
+        if (targetStat.isDirectory()) {
+          await copyDirRecursive(srcPath, destPath, options, activeSources);
+        } else {
+          await fs.copyFile(srcPath, destPath);
+        }
+      } else {
+        await fs.copyFile(srcPath, destPath);
+      }
+    }
+  } finally {
+    if (resolvedSource) activeSources.delete(resolvedSource);
   }
 }
 

@@ -52,7 +52,9 @@ export function buildUnreferencedSelectionSummary(
   let platformCount = 0;
   let registeredBytes = 0;
   for (const candidate of candidates) {
-    const platforms = candidate.platforms.filter((platform) => platform.referencedBy.length === 0);
+    const platforms = candidate.platforms.filter(
+      (platform) => platform.referenceStatus === 'unreferenced'
+    );
     if (platforms.length === 0) continue;
     const platformSet = new Set(platforms.map((platform) => platform.platform));
     selected.set(keyOf(candidate), platformSet);
@@ -86,7 +88,7 @@ export function buildHalfCleanupSelectionSummary(
   const items = candidates
     .flatMap((candidate) =>
       candidate.platforms
-        .filter((platform) => platform.referencedBy.length === 0)
+        .filter((platform) => platform.referenceStatus === 'unreferenced')
         .map((platform) => ({ candidate, platform, timestamp: ageOf(platform) }))
     )
     .sort((left, right) => left.timestamp - right.timestamp);

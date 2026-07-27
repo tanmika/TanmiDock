@@ -6,9 +6,11 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { isWindows, KNOWN_PLATFORM_VALUES, isPlatformDir, normalizePlatformValue } from './platform.js';
-import { copyDir } from '../utils/fs-utils.js';
+import { copyDir, isPathMissingError } from '../utils/fs-utils.js';
 import * as logger from '../utils/logger.js';
 import * as config from './config.js';
+
+const PROJECT_MUTABLE_SHARED_DIRECTORIES = new Set(['.cache']);
 
 /**
  * 创建符号链接
@@ -77,8 +79,9 @@ export async function isSymlink(linkPath: string): Promise<boolean> {
   try {
     const stat = await fs.lstat(linkPath);
     return stat.isSymbolicLink();
-  } catch {
-    return false;
+  } catch (err) {
+    if (isPathMissingError(err)) return false;
+    throw err;
   }
 }
 
@@ -88,8 +91,10 @@ export async function isSymlink(linkPath: string): Promise<boolean> {
 export async function readLink(linkPath: string): Promise<string | null> {
   try {
     return await fs.readlink(linkPath);
-  } catch {
-    return null;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (isPathMissingError(err) || code === 'EINVAL') return null;
+    throw err;
   }
 }
 
@@ -104,8 +109,8 @@ export async function unlink(linkPath: string): Promise<void> {
     if (stat.isSymbolicLink()) {
       await fs.unlink(linkPath);
     }
-  } catch {
-    // 链接不存在，忽略
+  } catch (err) {
+    if (!isPathMissingError(err)) throw err;
   }
 }
 
@@ -123,8 +128,9 @@ export async function isValidLink(linkPath: string): Promise<boolean> {
     // stat 检查链接目标是否存在（会跟随链接）
     await fs.stat(linkPath);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if (isPathMissingError(err)) return false;
+    throw err;
   }
 }
 
@@ -278,8 +284,9 @@ export async function getPathStatus(
 
     // 其他情况视为 missing
     return 'missing';
-  } catch {
-    return 'missing';
+  } catch (err) {
+    if (isPathMissingError(err)) return 'missing';
+    throw err;
   }
 }
 
@@ -368,8 +375,14 @@ export async function linkMultiPlatform(
       try {
         await fs.access(platformPath);
         await link(platformPath, linkPath);
-      } catch {
-        // 目标不存在，跳过
+      } catch (err) {
+        if (isPathMissingError(err)) continue;
+        logger.error(
+          `[link-multi-platform] Store 平台访问失败: lib=${libName}, commit=${commit}, ` +
+          `platform=${platform}, source=${platformPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+          `message=${(err as Error).message}`
+        );
+        throw err;
       }
     }
   }
@@ -425,10 +438,20 @@ export async function linkLib(
       // 检查 Store 中平台目录是否存在
       try {
         await fs.access(storePlatformPath);
-      } catch {
-        // 平台目录不存在，跳过
-        logger.debug(`[link-lib] Store 平台目录不存在，跳过: ${storePlatformPath}`);
-        continue;
+      } catch (err) {
+        if (isPathMissingError(err)) {
+          logger.debug(
+            `[link-lib] Store 平台目录不存在，跳过: local=${localPath}, store=${storeCommitPath}, ` +
+            `platform=${platform}, source=${storePlatformPath}`
+          );
+          continue;
+        }
+        logger.error(
+          `[link-lib] Store 平台访问失败: local=${localPath}, store=${storeCommitPath}, ` +
+          `platform=${platform}, source=${storePlatformPath}, ` +
+          `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+        );
+        throw err;
       }
 
       const localPlatformPath = path.join(localPath, platform);
@@ -448,8 +471,15 @@ export async function linkLib(
     try {
       await fs.access(sharedPath);
       sharedExists = true;
-    } catch {
-      // _shared 目录不存在，跳过
+    } catch (err) {
+      if (!isPathMissingError(err)) {
+        logger.error(
+          `[link-lib] Store shared 目录访问失败: local=${localPath}, store=${storeCommitPath}, ` +
+          `source=${sharedPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+          `message=${(err as Error).message}`
+        );
+        throw err;
+      }
     }
 
     if (sharedExists) {
@@ -460,7 +490,24 @@ export async function linkLib(
         const sourcePath = path.join(sharedPath, entry.name);
         const destPath = path.join(localPath, entry.name);
 
-        if (entry.name === '.git') {
+        if (PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name)) {
+          let isDirectory = entry.isDirectory();
+          if (entry.isSymbolicLink()) {
+            const targetStat = await fs.stat(sourcePath);
+            isDirectory = targetStat.isDirectory();
+          }
+          if (!isDirectory) {
+            throw new Error(
+              `${path.basename(localPath)}: 项目可变共享项必须是目录: ${sourcePath}`
+            );
+          }
+          // `.cache` 会被 CodePac 及构建脚本更新，必须从首次链接开始就是项目物理目录。
+          // 复制时展开内部链接，避免项目中的缓存继续间接指向 Store。
+          await copyDir(sourcePath, destPath, { preserveSymlinks: false });
+          logger.debug(
+            `[link-lib] 已复制项目可变共享目录: source=${sourcePath}, destination=${destPath}`
+          );
+        } else if (entry.name === '.git') {
           if (entry.isDirectory()) {
             // .git 目录：创建符号链接
             await fs.symlink(sourcePath, destPath, type);
@@ -506,8 +553,12 @@ export async function linkLib(
   let entries: string[];
   try {
     entries = await fs.readdir(localPath);
-  } catch {
-    entries = [];
+  } catch (err) {
+    logger.error(
+      `[link-lib] 链接结果目录读取失败: local=${localPath}, store=${storeCommitPath}, ` +
+      `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+    );
+    throw err;
   }
   if (entries.length === 0) {
     await fs.rm(localPath, { recursive: true, force: true }).catch(() => {});
@@ -540,8 +591,13 @@ export async function cleanupEmptyLocalDirectory(localPath: string): Promise<boo
     await fs.rm(localPath, { recursive: true, force: true });
     logger.debug(`[link-lib] 已清理空本地目录: ${localPath}`);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if (isPathMissingError(err)) return false;
+    logger.error(
+      `[link-lib] 空目录检查失败: local=${localPath}, ` +
+      `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, message=${(err as Error).message}`
+    );
+    throw err;
   }
 }
 
@@ -561,26 +617,37 @@ export async function linkGeneral(localPath: string, storeSharedPath: string): P
  */
 export async function cleanupLocalExtraPlatforms(
   localPath: string,
-  desiredPlatforms: string[]
+  desiredPlatforms: string[],
+  beforeRemove?: (entryPath: string) => Promise<void>
 ): Promise<void> {
+  let localStat;
   try {
-    if (await isSymlink(localPath)) {
-      return;
-    }
+    localStat = await fs.lstat(localPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw err;
+  }
 
-    const entries = await fs.readdir(localPath, { withFileTypes: true });
-    const desiredSet = new Set(desiredPlatforms.map(normalizePlatformValue));
+  if (localStat.isSymbolicLink()) return;
 
-    for (const entry of entries) {
-      if (!isPlatformDir(entry.name)) continue;
+  const entries = await fs.readdir(localPath, { withFileTypes: true });
+  const desiredSet = new Set(desiredPlatforms.map(normalizePlatformValue));
 
-      const normalizedName = normalizePlatformValue(entry.name);
-      if (desiredSet.has(normalizedName)) continue;
+  for (const entry of entries) {
+    if (!isPlatformDir(entry.name)) continue;
 
-      await fs.rm(path.join(localPath, entry.name), { recursive: true, force: true });
-    }
-  } catch {
-    // localPath 不存在或不可读时忽略
+    const normalizedName = normalizePlatformValue(entry.name);
+    if (desiredSet.has(normalizedName)) continue;
+
+    const entryPath = path.join(localPath, entry.name);
+    logger.debug(
+      `[link-lib] 准备清理额外平台: local=${localPath}, platform=${normalizedName}, target=${entryPath}`
+    );
+    await beforeRemove?.(entryPath);
+    await fs.rm(entryPath, { recursive: true, force: true });
+    logger.debug(
+      `[link-lib] 额外平台清理完成: local=${localPath}, platform=${normalizedName}, target=${entryPath}`
+    );
   }
 }
 

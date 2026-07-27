@@ -51,6 +51,7 @@ vi.mock('../../src/core/registry.js', () => ({
   getRegistry: vi.fn().mockReturnValue({
     load: vi.fn(),
     listProjects: vi.fn().mockReturnValue([]),
+    findStaleProjects: vi.fn().mockResolvedValue([]),
     listLibraries: vi.fn().mockReturnValue([]),
     listStores: vi.fn().mockReturnValue([]),
   }),

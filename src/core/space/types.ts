@@ -61,6 +61,7 @@ export type SpaceIssueKind =
   | 'missing'
   | 'changed'
   | 'duplicate-record'
+  | 'reference-mismatch'
   | 'unknown-content'
   | 'measurement-failed'
   | 'recovery-log';
@@ -129,6 +130,7 @@ export interface CleanupCandidatePlatform {
   storeKey: string;
   registeredBytes: number;
   referencedBy: string[];
+  referenceStatus: SegmentReferenceStatus;
   unlinkedAt?: number;
   createdAt?: string;
 }

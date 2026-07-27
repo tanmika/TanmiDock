@@ -1,8 +1,8 @@
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { isPathInsideStore, measureDirectory } from '../../src/core/space/meter.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { isPathInsideStore, measureDirectory, pathExists } from '../../src/core/space/meter.js';
 
 describe('space meter', () => {
   const cleanups: Array<() => Promise<void>> = [];
@@ -35,6 +35,35 @@ describe('space meter', () => {
     expect(result.bytes).toBe(0);
     expect(result.quality).toBe('exact');
     expect(result.reason).toBe('目录不存在');
+  });
+
+  it('keeps access failures distinct from a missing directory', async () => {
+    const access = vi.spyOn(fs, 'access').mockRejectedValueOnce(
+      Object.assign(new Error('permission denied'), { code: 'EACCES' })
+    );
+    try {
+      const result = await measureDirectory('/restricted/store-entry', {
+        preferredBasis: 'allocated',
+        symlinkPolicy: 'preserve',
+      });
+
+      expect(result.bytes).toBe(0);
+      expect(result.quality).toBe('partial');
+      expect(result.reason).toBe('目录访问失败: permission denied');
+    } finally {
+      access.mockRestore();
+    }
+  });
+
+  it('propagates access failures while checking path existence', async () => {
+    const lstat = vi.spyOn(fs, 'lstat').mockRejectedValueOnce(
+      Object.assign(new Error('input output error'), { code: 'EIO' })
+    );
+    try {
+      await expect(pathExists('/offline/store-entry')).rejects.toMatchObject({ code: 'EIO' });
+    } finally {
+      lstat.mockRestore();
+    }
   });
 
   it('rejects targets outside the Store directory', () => {

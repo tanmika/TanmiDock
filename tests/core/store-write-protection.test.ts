@@ -48,7 +48,7 @@ describe('Store action write protection', () => {
   it('materializes a project link to a Store shared subdirectory without changing Store', async () => {
     const { linkPath, sourcePath } = await createSharedDirectoryLink();
     const integrityBefore = await getDirectoryIntegrity(sourcePath);
-    const tx = await Transaction.start(projectRoot);
+    const tx = await Transaction.start(projectRoot, storePath);
 
     const result = await prepareWritableDirectory(linkPath, {
       projectRoot,
@@ -73,7 +73,7 @@ describe('Store action write protection', () => {
 
   it('restores the original Store link when the link transaction rolls back', async () => {
     const { linkPath, sourcePath } = await createSharedDirectoryLink();
-    const tx = await Transaction.start(projectRoot);
+    const tx = await Transaction.start(projectRoot, storePath);
 
     await prepareWritableDirectory(linkPath, {
       projectRoot,
@@ -105,7 +105,7 @@ describe('Store action write protection', () => {
     await fs.symlink(nestedSourcePath, path.join(sourcePath, 'nested'), 'dir');
     const sourceIntegrityBefore = await getDirectoryIntegrity(sourcePath);
     const nestedIntegrityBefore = await getDirectoryIntegrity(nestedSourcePath);
-    const tx = await Transaction.start(projectRoot);
+    const tx = await Transaction.start(projectRoot, storePath);
 
     const result = await prepareWritableDirectory(path.join(linkPath, 'nested'), {
       projectRoot,
@@ -134,7 +134,7 @@ describe('Store action write protection', () => {
     await fs.mkdir(legacyBackup, { recursive: true });
     await fs.writeFile(path.join(legacyTemp, 'owner.txt'), 'project data', 'utf-8');
     await fs.writeFile(path.join(legacyBackup, 'owner.txt'), 'project backup', 'utf-8');
-    const tx = await Transaction.start(projectRoot);
+    const tx = await Transaction.start(projectRoot, storePath);
 
     await prepareWritableDirectory(linkPath, {
       projectRoot,
@@ -154,7 +154,7 @@ describe('Store action write protection', () => {
 
   it('refuses to overwrite an existing artifact owned by the same transaction', async () => {
     const { linkPath } = await createSharedDirectoryLink();
-    const tx = await Transaction.start(projectRoot);
+    const tx = await Transaction.start(projectRoot, storePath);
     const transactionTemp = path.join(
       path.dirname(linkPath),
       `.dependencies.tanmi-dock-${tx.id}-materializing`
@@ -181,7 +181,7 @@ describe('Store action write protection', () => {
   it('reports planned materialization without modifying files during dry-run', async () => {
     const { linkPath, sourcePath } = await createSharedDirectoryLink();
     const sourceIntegrityBefore = await getDirectoryIntegrity(sourcePath);
-    const tx = new Transaction(projectRoot);
+    const tx = new Transaction(projectRoot, storePath);
 
     const result = await prepareWritableDirectory(linkPath, {
       projectRoot,
@@ -206,7 +206,7 @@ describe('Store action write protection', () => {
     await fs.mkdir(platformPath, { recursive: true });
     await fs.mkdir(path.dirname(linkPath), { recursive: true });
     await fs.symlink(platformPath, linkPath, 'dir');
-    const tx = await Transaction.start(projectRoot);
+    const tx = await Transaction.start(projectRoot, storePath);
 
     await expect(
       prepareWritableDirectory(linkPath, {
@@ -228,7 +228,7 @@ describe('Store action write protection', () => {
     await fs.writeFile(path.join(generalPath, 'codepac-dep.json'), '{}', 'utf-8');
     await fs.symlink(generalPath, linkPath, 'dir');
     const integrityBefore = await getDirectoryIntegrity(generalPath);
-    const tx = await Transaction.start(projectRoot);
+    const tx = await Transaction.start(projectRoot, storePath);
 
     const result = await prepareWritableDirectory(linkPath, {
       projectRoot,
@@ -249,6 +249,26 @@ describe('Store action write protection', () => {
     await expect(isMaterializedStoreDirectory(linkPath, generalPath)).resolves.toBe(false);
   });
 
+  it('does not treat a General project copy as valid after its Store source is removed', async () => {
+    const generalPath = path.join(storePath, 'libGeneral', 'generalCommit', '_shared');
+    const linkPath = path.join(projectRoot, 'libGeneral');
+    await fs.mkdir(generalPath, { recursive: true });
+    await fs.writeFile(path.join(generalPath, 'codepac-dep.json'), '{}', 'utf-8');
+    await fs.symlink(generalPath, linkPath, 'dir');
+    const tx = await Transaction.start(projectRoot, storePath);
+
+    await prepareWritableDirectory(linkPath, {
+      projectRoot,
+      storePath,
+      reason: 'test-general-source-removal',
+      transaction: tx,
+    });
+    await tx.commit();
+    await fs.rm(generalPath, { recursive: true, force: true });
+
+    await expect(isMaterializedStoreDirectory(linkPath, generalPath)).resolves.toBe(false);
+  });
+
   it('rejects direct action targets inside Store', async () => {
     const directTarget = path.join(
       storePath,
@@ -258,7 +278,7 @@ describe('Store action write protection', () => {
       'dependencies'
     );
     await fs.mkdir(directTarget, { recursive: true });
-    const tx = await Transaction.start(projectRoot);
+    const tx = await Transaction.start(projectRoot, storePath);
 
     await expect(
       prepareWritableDirectory(directTarget, {

@@ -269,7 +269,9 @@ describe('TC-024: 事务回滚测试', () => {
 
       // 项目记录
       expect(registry.projects[projectHash]).toBeDefined();
-      expect(registry.projects[projectHash].dependencies.length).toBe(1);
+      expect(
+        registry.projects[projectHash].dependencies.map((dependency) => dependency.platform).sort()
+      ).toEqual(['iOS', 'macOS']);
 
       // 库记录
       expect(registry.libraries[libKey]).toBeDefined();

@@ -1,9 +1,10 @@
 import fs from 'fs/promises';
 import path from 'path';
 import type RegistryManager from '../registry.js';
+import { GENERAL_PLATFORM, SHARED_PLATFORM } from '../platform.js';
 import { debug, error, info, warn } from '../../utils/logger.js';
 import { CleanupJournal } from './cleanup-journal.js';
-import { isPathInsideStore, pathExists } from './meter.js';
+import { isPathInsideStore, measureDirectory, pathExists } from './meter.js';
 import { createSpaceAmount } from './types.js';
 import type {
   CleanupExecutionResult,
@@ -68,6 +69,22 @@ export class CleanupExecutor {
     private readonly options: { journalDir?: string } = {}
   ) {}
 
+  private registryOnlyPhysicalPath(
+    id: { libName: string; commit: string },
+    platform?: string
+  ): string {
+    return platform
+      ? path.join(
+          this.storePath,
+          id.libName,
+          id.commit,
+          platform === GENERAL_PLATFORM || platform === SHARED_PLATFORM
+            ? SHARED_PLATFORM
+            : platform
+        )
+      : path.join(this.storePath, id.libName, id.commit);
+  }
+
   private async validateGroup(
     plan: CleanupPlan,
     group: CleanupGroupPlan,
@@ -78,6 +95,47 @@ export class CleanupExecutor {
     }
     if (group.targetPath && !isPathInsideStore(this.storePath, group.targetPath)) {
       throw new Error(`拒绝删除 Store 目录外的目标: ${group.targetPath}`);
+    }
+    if (group.expectedRelease.quality === 'partial') {
+      throw new Error(
+        `清理目标的计划测量未完成，拒绝删除: ${group.targetPath ?? `${group.id.libName}/${group.id.commit}`}: ${group.expectedRelease.reason ?? 'unknown'}`
+      );
+    }
+    if (group.targetPath) {
+      const currentMeasurement = await measureDirectory(group.targetPath, {
+        preferredBasis: 'allocated',
+        symlinkPolicy: 'preserve',
+      });
+      debug(
+        `[space] 删除前目标复核: plan=${plan.id}, lib=${group.id.libName}, commit=${group.id.commit}, platform=${group.platform ?? 'all'}, target=${group.targetPath}, bytes=${currentMeasurement.bytes}, basis=${currentMeasurement.basis}, quality=${currentMeasurement.quality}, reason=${currentMeasurement.reason ?? 'none'}`
+      );
+      if (currentMeasurement.quality === 'partial') {
+        throw new Error(
+          `删除前空间测量未完成，已保留目标: ${group.targetPath}: ${currentMeasurement.reason ?? 'unknown'}`
+        );
+      }
+      if (
+        currentMeasurement.bytes !== group.expectedRelease.bytes ||
+        currentMeasurement.basis !== group.expectedRelease.basis ||
+        currentMeasurement.quality !== group.expectedRelease.quality
+      ) {
+        throw new Error(
+          `清理目标在计划后发生变化，已保留目标: ${group.targetPath}: ` +
+          `plannedBytes=${group.expectedRelease.bytes}, currentBytes=${currentMeasurement.bytes}, ` +
+          `plannedBasis=${group.expectedRelease.basis}, currentBasis=${currentMeasurement.basis}, ` +
+          `plannedQuality=${group.expectedRelease.quality}, currentQuality=${currentMeasurement.quality}`
+        );
+      }
+    } else if (group.deleteKind === 'registry-only') {
+      const physicalTarget = this.registryOnlyPhysicalPath(group.id, group.platform);
+      const exists = await pathExists(physicalTarget);
+      debug(
+        `[space] Registry-only 目标复核: plan=${plan.id}, lib=${group.id.libName}, ` +
+        `commit=${group.id.commit}, platform=${group.platform ?? 'all'}, target=${physicalTarget}, exists=${exists}`
+      );
+      if (exists) {
+        throw new Error(`Registry-only 目标重新出现，已保留登记: ${physicalTarget}`);
+      }
     }
     if (group.requireUnreferenced) {
       const referenced = group.storeKeys.filter((key) => {
@@ -136,6 +194,7 @@ export class CleanupExecutor {
 
         if (group.targetPath) {
           await fs.rm(group.targetPath, { recursive: true, force: true });
+          filesRemoved = true;
           const stillExists = await pathExists(group.targetPath);
           debug(
             `[space] 文件删除返回: plan=${plan.id}, index=${index}, target=${group.targetPath}, existsAfterDelete=${stillExists}`
@@ -207,11 +266,13 @@ export class CleanupExecutor {
           break;
         }
         if (group.state === 'registrySaved' || group.state === 'failed') continue;
-        const targetStillExists = group.targetPath ? await pathExists(group.targetPath) : false;
+        const verificationPath =
+          group.targetPath ?? this.registryOnlyPhysicalPath(group.id, group.platform);
+        const targetStillExists = await pathExists(verificationPath);
         if (targetStillExists) {
           await journal.updateGroup(group.index, 'failed', '恢复时目标目录仍存在，保留注册记录');
           warn(
-            `[space] 清理恢复保留目标: plan=${data.planId}, target=${group.targetPath}, state=${group.state}`
+            `[space] 清理恢复保留目标: plan=${data.planId}, target=${verificationPath}, state=${group.state}`
           );
           continue;
         }

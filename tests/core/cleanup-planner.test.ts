@@ -100,6 +100,65 @@ describe('cleanup planner', () => {
     expect(plan.groups[0].storeKeys).toEqual(['libA:commit-a:macOS']);
   });
 
+  it('creates a registry-only group when the registered Store directory is missing', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'td-cleanup-plan-missing-'));
+    cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+    const snapshot = await buildStoreSpaceSnapshot(registry([entry('macOS', 100)]), root, {
+      mode: 'targeted',
+      targets: [{ libName: 'libA', commit: 'commit-a' }],
+    });
+
+    const plan = buildCleanupPlan(
+      {
+        reason: 'repair',
+        selections: [
+          { id: { libName: 'libA', commit: 'commit-a' }, platforms: ['macOS'] },
+        ],
+        requireUnreferenced: false,
+      },
+      snapshot
+    );
+
+    expect(plan.groups).toHaveLength(1);
+    expect(plan.groups[0]).toMatchObject({
+      deleteKind: 'registry-only',
+      expectedRelease: {
+        bytes: 0,
+        quality: 'exact',
+        reason: '目录不存在',
+      },
+    });
+    expect(plan.groups[0].targetPath).toBeUndefined();
+  });
+
+  it('skips a newly referenced platform with complete evidence and keeps other cleanup groups', async () => {
+    const root = await createStore();
+    const macOS = entry('macOS', 100);
+    macOS.usedBy = ['project-a'];
+    const snapshot = await buildStoreSpaceSnapshot(
+      registry([macOS, entry('iOS', 200), entry('_shared', 300)]),
+      root,
+      { mode: 'targeted', targets: [{ libName: 'libA', commit: 'commit-a' }] }
+    );
+
+    const plan = buildCleanupPlan(
+      {
+        reason: 'unreferenced',
+        selections: [{ id: { libName: 'libA', commit: 'commit-a' }, platforms: 'all' }],
+        requireUnreferenced: true,
+      },
+      snapshot
+    );
+
+    expect(plan.groups).toHaveLength(1);
+    expect(plan.groups[0]).toMatchObject({ deleteKind: 'platform', platform: 'iOS' });
+    expect(plan.warnings).toContainEqual(expect.stringContaining(
+      'libA/commit-a/macOS 仍被项目引用，已跳过'
+    ));
+    expect(plan.warnings[0]).toContain('projects=project-a');
+    expect(plan.warnings[0]).toContain('store-entry:project=project-a');
+  });
+
   it('keeps platform boundaries when every platform is selected for calibration', async () => {
     const root = await createStore();
     const snapshot = await buildStoreSpaceSnapshot(registry([entry('_shared', 300)]), root, {
@@ -140,6 +199,95 @@ describe('cleanup planner', () => {
     expect(plan.groups).toHaveLength(2);
     expect(plan.groups.every((group) => group.deleteKind === 'platform')).toBe(true);
     expect(plan.warnings[0]).toContain('未登记内容');
+  });
+
+  it('does not promote a partial commit measurement to a whole commit deletion', async () => {
+    const root = await createStore();
+    const snapshot = await buildStoreSpaceSnapshot(
+      registry([entry('macOS', 100), entry('iOS', 200), entry('_shared', 300)]),
+      root,
+      { mode: 'targeted', targets: [{ libName: 'libA', commit: 'commit-a' }] }
+    );
+    snapshot.commits[0].measured = {
+      ...snapshot.commits[0].measured!,
+      quality: 'partial',
+      reason: 'permission denied',
+    };
+
+    const plan = buildCleanupPlan(
+      {
+        reason: 'unreferenced',
+        selections: [{ id: { libName: 'libA', commit: 'commit-a' }, platforms: 'all' }],
+        requireUnreferenced: true,
+      },
+      snapshot
+    );
+
+    expect(plan.groups).toHaveLength(2);
+    expect(plan.groups.every((group) => group.deleteKind === 'platform')).toBe(true);
+    expect(plan.warnings).toContainEqual(expect.stringContaining(
+      'libA/commit-a/all 空间测量未完成，已跳过'
+    ));
+  });
+
+  it('skips a partial platform measurement and keeps exact platform cleanup groups', async () => {
+    const root = await createStore();
+    const snapshot = await buildStoreSpaceSnapshot(
+      registry([entry('macOS', 100), entry('iOS', 200), entry('_shared', 300)]),
+      root,
+      { mode: 'targeted', targets: [{ libName: 'libA', commit: 'commit-a' }] }
+    );
+    const macOS = snapshot.commits[0].segments.find((segment) => segment.platform === 'macOS')!;
+    macOS.measured = {
+      ...macOS.measured!,
+      quality: 'partial',
+      reason: 'input/output error',
+    };
+
+    const plan = buildCleanupPlan(
+      {
+        reason: 'unreferenced',
+        selections: [{ id: { libName: 'libA', commit: 'commit-a' }, platforms: 'all' }],
+        requireUnreferenced: true,
+      },
+      snapshot
+    );
+
+    expect(plan.groups).toHaveLength(1);
+    expect(plan.groups[0]).toMatchObject({ deleteKind: 'platform', platform: 'iOS' });
+    expect(plan.warnings).toContainEqual(expect.stringContaining(
+      'libA/commit-a/macOS 空间测量未完成，已跳过'
+    ));
+  });
+
+  it('does not promote exact platforms when the shared segment measurement is partial', async () => {
+    const root = await createStore();
+    const snapshot = await buildStoreSpaceSnapshot(
+      registry([entry('macOS', 100), entry('iOS', 200), entry('_shared', 300)]),
+      root,
+      { mode: 'targeted', targets: [{ libName: 'libA', commit: 'commit-a' }] }
+    );
+    const shared = snapshot.commits[0].segments.find((segment) => segment.kind === 'shared')!;
+    shared.measured = {
+      ...shared.measured!,
+      quality: 'partial',
+      reason: 'shared permission denied',
+    };
+
+    const plan = buildCleanupPlan(
+      {
+        reason: 'unreferenced',
+        selections: [{ id: { libName: 'libA', commit: 'commit-a' }, platforms: 'all' }],
+        requireUnreferenced: true,
+      },
+      snapshot
+    );
+
+    expect(plan.groups).toHaveLength(2);
+    expect(plan.groups.every((group) => group.deleteKind === 'platform')).toBe(true);
+    expect(plan.warnings).toContainEqual(expect.stringContaining(
+      'libA/commit-a/_shared 空间测量未完成，已跳过'
+    ));
   });
 
   it('includes shared segment during explicit shared repair while preserving unknown content', async () => {

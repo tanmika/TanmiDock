@@ -5,14 +5,59 @@
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
-import { getRegistryPath, SHARED_PLATFORM } from './platform.js';
+import { GENERAL_PLATFORM, getRegistryPath, SHARED_PLATFORM } from './platform.js';
 import { ensureConfigDir, getStorePath } from './config.js';
 import { withFileLock } from '../utils/lock.js';
-import { getDirSize } from '../utils/fs-utils.js';
+import { getDirSize, isPathMissingError } from '../utils/fs-utils.js';
 import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import * as logger from '../utils/logger.js';
 import type { Registry, ProjectInfo, LibraryInfo, StoreEntry } from '../types/index.js';
 import { EMPTY_REGISTRY } from '../types/index.js';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validateRegistryDocument(value: unknown): Partial<Registry> {
+  if (!isRecord(value)) throw new Error('Registry 根节点必须是对象');
+  for (const field of ['projects', 'libraries', 'stores', 'manualUnavailablePlatforms'] as const) {
+    if (value[field] !== undefined && !isRecord(value[field])) {
+      throw new Error(`Registry 字段 ${field} 必须是对象`);
+    }
+  }
+  if (value.version !== undefined && typeof value.version !== 'string') {
+    throw new Error('Registry 字段 version 必须是字符串');
+  }
+  return value as Partial<Registry>;
+}
+
+type ProjectPathState = 'available' | 'missing' | 'uncertain';
+
+/**
+ * 只有操作系统明确报告目录不存在时，项目登记才可以参与清理。
+ * 权限、离线卷和其他 I/O 异常都保留登记，避免把仍在使用的 Store 误判为无引用。
+ */
+async function inspectProjectPath(
+  projectHash: string,
+  projectPath: string
+): Promise<ProjectPathState> {
+  try {
+    await fs.access(projectPath);
+    return 'available';
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (isPathMissingError(err)) {
+      logger.debug(
+        `[registry] 项目目录明确缺失: project=${projectHash}, path=${projectPath}, code=${code}`
+      );
+      return 'missing';
+    }
+    logger.warn(
+      `[registry] 项目目录状态无法确认，保留项目和引用: project=${projectHash}, path=${projectPath}, code=${code ?? 'unknown'}, message=${(err as Error).message}`
+    );
+    return 'uncertain';
+  }
+}
 
 /**
  * 注册表管理器
@@ -22,6 +67,7 @@ class RegistryManager {
   private registry: Registry = { ...EMPTY_REGISTRY };
   private loaded = false;
   private migrationsApplied = false;
+  private storeImportsRecovered = false;
 
   private constructor() {}
 
@@ -35,10 +81,22 @@ class RegistryManager {
   /**
    * 加载注册表（支持懒加载，多次调用只加载一次）
    */
-  async load(options: { migrate?: boolean } = {}): Promise<void> {
+  async load(
+    options: {
+      migrate?: boolean;
+      recoverStoreImports?: boolean;
+      recoverProjectTransactions?: boolean;
+    } = {}
+  ): Promise<void> {
     const shouldMigrate = options.migrate !== false;
+    const shouldRecoverStoreImports = options.recoverStoreImports ?? shouldMigrate;
+    const shouldRecoverProjectTransactions =
+      options.recoverProjectTransactions ?? shouldMigrate;
     // 只读加载后，同一进程中的后续普通命令仍需补做迁移。
     if (this.loaded) {
+      if (shouldRecoverStoreImports && !this.storeImportsRecovered) {
+        await this.recoverStoreImports();
+      }
       if (shouldMigrate && !this.migrationsApplied) {
         await this.migrateReferences();
         await this.migrateSharedStores();
@@ -47,10 +105,18 @@ class RegistryManager {
       return;
     }
 
+    const { Transaction } = await import('./transaction.js');
+    if (shouldRecoverProjectTransactions) {
+      const recovered = await Transaction.recoverPendingTransactions();
+      logger.debug(`[registry] 项目事务前置恢复完成: recovered=${recovered}`);
+    } else {
+      await Transaction.assertNoPendingTransactions();
+    }
+
     try {
       const registryPath = getRegistryPath();
       const content = await fs.readFile(registryPath, 'utf-8');
-      const parsed = JSON.parse(content) as Partial<Registry>;
+      const parsed = validateRegistryDocument(JSON.parse(content) as unknown);
       this.registry = {
         ...EMPTY_REGISTRY,
         ...parsed,
@@ -59,11 +125,21 @@ class RegistryManager {
         stores: parsed.stores ?? {},
         manualUnavailablePlatforms: parsed.manualUnavailablePlatforms ?? {},
       };
-    } catch {
-      this.registry = { ...EMPTY_REGISTRY };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.registry = structuredClone(EMPTY_REGISTRY);
+      } else {
+        logger.error(
+          `[registry] Registry 加载失败，原文件保持不变: path=${getRegistryPath()}, message=${(err as Error).message}`
+        );
+        throw new Error(`Registry 无法安全加载: ${(err as Error).message}`);
+      }
     }
     // 标记为已加载，这样 migration 中调用的方法可以正常工作
     this.loaded = true;
+    if (shouldRecoverStoreImports) {
+      await this.recoverStoreImports();
+    }
     // 自动迁移旧版引用数据（如果有需要迁移的数据，会立即保存）
     if (shouldMigrate) {
       await this.migrateReferences();
@@ -229,7 +305,21 @@ class RegistryManager {
   async reload(): Promise<void> {
     this.loaded = false;
     this.migrationsApplied = false;
+    this.storeImportsRecovered = false;
     await this.load();
+  }
+
+  /** 所有正常读写命令在扫描 Store 前统一完成中断导入的前向恢复。 */
+  private async recoverStoreImports(): Promise<void> {
+    const storePath = await getStorePath();
+    if (!storePath) {
+      this.storeImportsRecovered = true;
+      return;
+    }
+    const { StoreImportService } = await import('./store-import.js');
+    const recovered = await StoreImportService.recoverPending(this, storePath);
+    this.storeImportsRecovered = true;
+    logger.debug(`[registry] Store 导入恢复完成: recovered=${recovered}, store=${storePath}`);
   }
 
   /**
@@ -279,6 +369,150 @@ class RegistryManager {
       await writeTextFileAtomic(registryPath, JSON.stringify(draft, null, 2));
     });
     this.registry = draft;
+  }
+
+  /**
+   * 只持久化已经完成完整性验证的 Store 缓存，不保存当前内存中尚未提交的项目与引用变化。
+   * Store 导入和项目链接使用不同事务，因此项目失败后仍能保留合法的无引用缓存。
+   */
+  async mergeImportedStoresAtomically(
+    entries: StoreEntry[],
+    libraries: LibraryInfo[],
+    removeStoreKeys: string[] = []
+  ): Promise<void> {
+    this.ensureLoaded();
+    if (entries.length === 0 && libraries.length === 0 && removeStoreKeys.length === 0) return;
+
+    for (const key of removeStoreKeys) {
+      const current = this.registry.stores[key];
+      if (current && (current.usedBy ?? []).length > 0) {
+        throw new Error(`Store 类型转换仍有项目引用，拒绝移除登记: ${key}`);
+      }
+    }
+
+    const registryPath = getRegistryPath();
+    const now = Date.now();
+    const mergeEntry = (existing: StoreEntry | undefined, imported: StoreEntry): StoreEntry => {
+      const usedBy = [...(existing?.usedBy ?? imported.usedBy ?? [])];
+      const merged: StoreEntry = {
+        ...imported,
+        usedBy,
+        createdAt: existing?.createdAt ?? imported.createdAt,
+        lastAccess: imported.lastAccess,
+      };
+      if (usedBy.length > 0) {
+        delete merged.unlinkedAt;
+      } else {
+        merged.unlinkedAt = existing?.unlinkedAt ?? imported.unlinkedAt ?? now;
+      }
+      return merged;
+    };
+    const mergeLibrary = (
+      existing: LibraryInfo | undefined,
+      imported: LibraryInfo
+    ): LibraryInfo => ({
+      ...imported,
+      branch: existing?.branch || imported.branch,
+      url: existing?.url || imported.url,
+      referencedBy: [...(existing?.referencedBy ?? imported.referencedBy ?? [])],
+      createdAt: existing?.createdAt ?? imported.createdAt,
+      unavailablePlatforms: existing?.unavailablePlatforms
+        ? [...existing.unavailablePlatforms]
+        : imported.unavailablePlatforms,
+    });
+    const rebuildLibrary = (
+      targetRegistry: Registry,
+      imported: LibraryInfo
+    ): LibraryInfo | null => {
+      const existing = targetRegistry.libraries[this.getLibraryKey(imported.libName, imported.commit)];
+      const metadata = mergeLibrary(existing, imported);
+      const stores = Object.values(targetRegistry.stores).filter(
+        (entry) => entry.libName === imported.libName && entry.commit === imported.commit
+      );
+      const concretePlatforms = [
+        ...new Set(
+          stores
+            .map((entry) => entry.platform)
+            .filter(
+              (platform) => platform !== GENERAL_PLATFORM && platform !== SHARED_PLATFORM
+            )
+        ),
+      ].sort();
+      const general = stores.find((entry) => entry.platform === GENERAL_PLATFORM);
+      const shared = stores.find((entry) => entry.platform === SHARED_PLATFORM);
+      const isGeneral = concretePlatforms.length === 0 && general !== undefined;
+      const platforms = isGeneral ? [GENERAL_PLATFORM] : concretePlatforms;
+      if (platforms.length === 0) return null;
+
+      const concreteSize = stores
+        .filter((entry) => concretePlatforms.includes(entry.platform))
+        .reduce((total, entry) => total + entry.size, 0);
+      const size = isGeneral ? general.size : concreteSize + (shared?.size ?? general?.size ?? 0);
+      return {
+        ...metadata,
+        platforms,
+        size,
+        isGeneral,
+      };
+    };
+
+    await ensureConfigDir();
+    await withFileLock(registryPath, async () => {
+      let diskRegistry: Registry;
+      try {
+        const parsed = validateRegistryDocument(
+          JSON.parse(await fs.readFile(registryPath, 'utf-8')) as unknown
+        );
+        diskRegistry = {
+          ...EMPTY_REGISTRY,
+          ...parsed,
+          projects: parsed.projects ?? {},
+          libraries: parsed.libraries ?? {},
+          stores: parsed.stores ?? {},
+          manualUnavailablePlatforms: parsed.manualUnavailablePlatforms ?? {},
+        };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        diskRegistry = structuredClone(EMPTY_REGISTRY);
+      }
+
+      for (const key of removeStoreKeys) {
+        const current = diskRegistry.stores[key];
+        if (current && (current.usedBy ?? []).length > 0) {
+          throw new Error(`Store 类型转换仍有项目引用，拒绝移除登记: ${key}`);
+        }
+        delete diskRegistry.stores[key];
+      }
+      for (const entry of entries) {
+        const key = this.getStoreKey(entry.libName, entry.commit, entry.platform);
+        diskRegistry.stores[key] = mergeEntry(diskRegistry.stores[key], entry);
+      }
+      for (const library of libraries) {
+        const key = this.getLibraryKey(library.libName, library.commit);
+        const rebuilt = rebuildLibrary(diskRegistry, library);
+        if (rebuilt) diskRegistry.libraries[key] = rebuilt;
+        else delete diskRegistry.libraries[key];
+      }
+      await writeTextFileAtomic(registryPath, JSON.stringify(diskRegistry, null, 2));
+    });
+
+    // 只合并 Store 字段，保留当前链接事务尚未提交的项目与引用内存状态。
+    for (const key of removeStoreKeys) delete this.registry.stores[key];
+    for (const entry of entries) {
+      const key = this.getStoreKey(entry.libName, entry.commit, entry.platform);
+      this.registry.stores[key] = mergeEntry(this.registry.stores[key], entry);
+    }
+    for (const library of libraries) {
+      const key = this.getLibraryKey(library.libName, library.commit);
+      const rebuilt = rebuildLibrary(this.registry, library);
+      if (rebuilt) this.registry.libraries[key] = rebuilt;
+      else delete this.registry.libraries[key];
+    }
+    logger.debug(
+      `[registry] Store 导入登记保存完成: entries=${entries.length}, libraries=${libraries.length}, removed=${removeStoreKeys.join(',') || 'none'}, keys=${entries
+        .map((entry) => this.getStoreKey(entry.libName, entry.commit, entry.platform))
+        .join(',')}`
+    );
   }
 
   /**
@@ -692,6 +926,50 @@ class RegistryManager {
   }
 
   /**
+   * 使用一次链接事务确认出的完整 Store key 集合替换项目引用。
+   * 先验证全部目标存在，再统一移除历史引用并添加真实引用，避免部分更新留下虚假 usedBy。
+   */
+  replaceProjectReferences(
+    projectHash: string,
+    storeKeys: Iterable<string>
+  ): { added: string[]; removed: string[]; retained: string[] } {
+    this.ensureLoaded();
+    const expected = new Set(storeKeys);
+    const missing = [...expected].filter((storeKey) => !this.registry.stores[storeKey]);
+    logger.debug(
+      `[registry] 项目引用替换开始: project=${projectHash}, expected=${expected.size}, ` +
+      `current=${this.getProjectStoreKeys(projectHash).length}, missing=${missing.join(',') || 'none'}`
+    );
+    if (missing.length > 0) {
+      throw new Error(`项目引用对应的 Store 条目不存在: ${missing.join(', ')}`);
+    }
+
+    const added: string[] = [];
+    const removed: string[] = [];
+    const retained: string[] = [];
+    for (const [storeKey, entry] of Object.entries(this.registry.stores)) {
+      const hasReference = entry.usedBy.includes(projectHash);
+      const shouldReference = expected.has(storeKey);
+      if (hasReference && shouldReference) {
+        retained.push(storeKey);
+      } else if (hasReference) {
+        this.removeStoreReference(storeKey, projectHash);
+        removed.push(storeKey);
+      } else if (shouldReference) {
+        this.addStoreReference(storeKey, projectHash);
+        added.push(storeKey);
+      }
+    }
+
+    logger.debug(
+      `[registry] 项目引用替换完成: project=${projectHash}, expected=${expected.size}, ` +
+      `added=${added.join(',') || 'none'}, removed=${removed.join(',') || 'none'}, ` +
+      `retained=${retained.join(',') || 'none'}, final=${this.getProjectStoreKeys(projectHash).length}`
+    );
+    return { added, removed, retained };
+  }
+
+  /**
    * 获取库的所有 Store keys
    * @param libName 库名
    * @param commit commit hash
@@ -710,13 +988,13 @@ class RegistryManager {
   }
 
   /**
-   * 获取项目的 Store keys
+   * 获取 StoreEntry.usedBy 中实际登记给该项目的全部 Store keys。
    */
   getProjectStoreKeys(projectHash: string): string[] {
     this.ensureLoaded();
-    const project = this.registry.projects[projectHash];
-    if (!project) return [];
-    return project.dependencies.map((d) => this.getStoreKey(d.libName, d.commit, d.platform));
+    return Object.entries(this.registry.stores)
+      .filter(([, entry]) => entry.usedBy.includes(projectHash))
+      .map(([storeKey]) => storeKey);
   }
 
   // ========== 引用关系管理 (deprecated, 仅保留读取) ==========
@@ -749,25 +1027,52 @@ class RegistryManager {
     return this.registry;
   }
 
+  /** 项目事务提交前保存内存状态，Store 导入结果已经包含在该快照中。 */
+  snapshotState(): Registry {
+    this.ensureLoaded();
+    return structuredClone(this.registry);
+  }
+
+  /** 文件事务回滚后同步恢复 Registry 内存状态，避免同一进程继续读取未提交引用。 */
+  restoreState(snapshot: Registry): void {
+    this.ensureLoaded();
+    this.registry = structuredClone(snapshot);
+    logger.debug(
+      `[registry] 内存状态恢复完成: projects=${Object.keys(this.registry.projects).length}, ` +
+      `stores=${Object.keys(this.registry.stores).length}, libraries=${Object.keys(this.registry.libraries).length}`
+    );
+  }
+
   /**
-   * 清理过期项目（路径不存在的项目）
+   * 只读查找目录明确不存在的项目。暂时无法访问的项目不属于过期项目。
    */
-  async cleanStaleProjects(): Promise<string[]> {
+  async findStaleProjects(): Promise<string[]> {
     this.ensureLoaded();
     const staleHashes: string[] = [];
 
+    logger.debug(
+      `[registry] 过期项目检查开始: projects=${Object.keys(this.registry.projects).length}`
+    );
+
     for (const [hash, project] of Object.entries(this.registry.projects)) {
-      try {
-        await fs.access(project.path);
-      } catch {
-        staleHashes.push(hash);
-      }
+      const state = await inspectProjectPath(hash, project.path);
+      if (state === 'missing') staleHashes.push(hash);
     }
 
-    for (const hash of staleHashes) {
-      this.removeProject(hash);
-    }
+    logger.debug(
+      `[registry] 过期项目检查完成: missing=${staleHashes.join(',') || 'none'}`
+    );
 
+    return staleHashes;
+  }
+
+  /** 清理目录明确不存在的项目。 */
+  async cleanStaleProjects(): Promise<string[]> {
+    const staleHashes = await this.findStaleProjects();
+    for (const hash of staleHashes) this.removeProject(hash);
+    logger.debug(
+      `[registry] 过期项目清理完成: removed=${staleHashes.join(',') || 'none'}, remaining=${Object.keys(this.registry.projects).length}`
+    );
     return staleHashes;
   }
 
@@ -779,6 +1084,11 @@ class RegistryManager {
   async cleanStaleReferences(): Promise<number> {
     this.ensureLoaded();
     let cleaned = 0;
+    const projectStates = new Map<string, ProjectPathState>();
+
+    logger.debug(
+      `[registry] Store 引用检查开始: stores=${Object.keys(this.registry.stores).length}, projects=${Object.keys(this.registry.projects).length}`
+    );
 
     // 清理 stores.usedBy 中的失效引用
     for (const entry of Object.values(this.registry.stores)) {
@@ -787,11 +1097,14 @@ class RegistryManager {
       for (const projectHash of entry.usedBy) {
         const project = this.registry.projects[projectHash];
         if (project) {
-          // 检查项目路径是否存在
-          try {
-            await fs.access(project.path);
+          let state = projectStates.get(projectHash);
+          if (!state) {
+            state = await inspectProjectPath(projectHash, project.path);
+            projectStates.set(projectHash, state);
+          }
+          if (state !== 'missing') {
             validRefs.push(projectHash);
-          } catch {
+          } else {
             cleaned++;
           }
         } else {
@@ -808,6 +1121,10 @@ class RegistryManager {
         }
       }
     }
+
+    logger.debug(
+      `[registry] Store 引用检查完成: removed=${cleaned}, checkedProjects=${projectStates.size}`
+    );
 
     // 清理 libraries.referencedBy 中的残留数据（迁移遗留）
     for (const lib of Object.values(this.registry.libraries)) {

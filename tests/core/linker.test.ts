@@ -21,6 +21,8 @@ vi.mock('fs/promises', () => ({
 // Mock platform
 vi.mock('../../src/core/platform.js', () => ({
   isWindows: vi.fn(() => false),
+  isPlatformDir: vi.fn((name: string) => ['macOS', 'iOS'].includes(name)),
+  normalizePlatformValue: vi.fn((name: string) => name),
   KNOWN_PLATFORM_VALUES: [
     'macOS',
     'macOS-asan',
@@ -39,6 +41,11 @@ vi.mock('../../src/core/platform.js', () => ({
 // Mock fs-utils
 vi.mock('../../src/utils/fs-utils.js', () => ({
   copyDir: vi.fn(),
+  isPathMissingError: vi.fn(
+    (err: unknown) =>
+      (err as NodeJS.ErrnoException).code === 'ENOENT' ||
+      (err as NodeJS.ErrnoException).code === 'ENOTDIR'
+  ),
 }));
 
 describe('linker', () => {
@@ -194,9 +201,15 @@ describe('linker', () => {
       fsMock.symlink.mockResolvedValue(undefined);
       fsMock.copyFile.mockResolvedValue(undefined);
       copyDirMock.mockResolvedValue(undefined);
-      // Mock readdir for _shared: 返回 .git 目录、其他目录和文件
+      // Mock readdir for _shared: 返回 .git、项目可变缓存、其他目录和文件
       fsMock.readdir.mockResolvedValue([
         { name: '.git', isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false },
+        {
+          name: '.cache',
+          isDirectory: () => true,
+          isFile: () => false,
+          isSymbolicLink: () => false,
+        },
         {
           name: 'cmake',
           isDirectory: () => true,
@@ -225,13 +238,51 @@ describe('linker', () => {
         path.join('/project/3rdParty/libtest', 'cmake'),
         'dir'
       );
+      // `.cache` 是项目可变目录，即使开启共享目录链接也必须复制为物理目录。
+      expect(copyDirMock).toHaveBeenCalledWith(
+        path.join('/store/libtest/abc123', '_shared', '.cache'),
+        path.join('/project/3rdParty/libtest', '.cache'),
+        { preserveSymlinks: false }
+      );
       // 验证文件被复制
       expect(fsMock.copyFile).toHaveBeenCalledWith(
         path.join('/store/libtest/abc123', '_shared', 'config.json'),
         path.join('/project/3rdParty/libtest', 'config.json')
       );
-      // 验证复制没有被调用（因为使用符号链接）
-      expect(copyDirMock).not.toHaveBeenCalled();
+      expect(copyDirMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('should copy a linked shared cache directory instead of linking it into the project', async () => {
+      const { linkLib } = await import('../../src/core/linker.js');
+
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.access.mockResolvedValue(undefined);
+      fsMock.symlink.mockResolvedValue(undefined);
+      fsMock.stat.mockResolvedValue({ isDirectory: () => true });
+      fsMock.readdir
+        .mockResolvedValueOnce([
+          {
+            name: '.cache',
+            isDirectory: () => false,
+            isFile: () => false,
+            isSymbolicLink: () => true,
+          },
+        ])
+        .mockResolvedValueOnce(['macOS', '.cache']);
+      copyDirMock.mockResolvedValue(undefined);
+
+      await linkLib('/project/3rdParty/libtest', '/store/libtest/abc123', ['macOS']);
+
+      expect(copyDirMock).toHaveBeenCalledWith(
+        '/store/libtest/abc123/_shared/.cache',
+        '/project/3rdParty/libtest/.cache',
+        { preserveSymlinks: false }
+      );
+      expect(fsMock.symlink).not.toHaveBeenCalledWith(
+        '/store/libtest/abc123/_shared/.cache',
+        '/project/3rdParty/libtest/.cache'
+      );
     });
 
     it('should skip non-existent platforms without error', async () => {
@@ -260,6 +311,25 @@ describe('linker', () => {
         path.join('/project/3rdParty/libtest', 'macOS'),
         'dir'
       );
+    });
+
+    it('should reject an inaccessible Store platform instead of treating it as missing', async () => {
+      const { linkLib } = await import('../../src/core/linker.js');
+
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.access.mockRejectedValueOnce(
+        Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      );
+
+      await expect(
+        linkLib('/project/3rdParty/libtest', '/store/libtest/abc123', ['macOS'])
+      ).rejects.toThrow('permission denied');
+      expect(fsMock.symlink).not.toHaveBeenCalled();
+      expect(fsMock.rm).toHaveBeenCalledWith('/project/3rdParty/libtest', {
+        recursive: true,
+        force: true,
+      });
     });
 
     it('should skip _shared copy when it does not exist', async () => {
@@ -421,6 +491,29 @@ describe('linker', () => {
     });
   });
 
+  describe('cleanupLocalExtraPlatforms', () => {
+    it('backs up each extra platform before removing it', async () => {
+      const { cleanupLocalExtraPlatforms } = await import('../../src/core/linker.js');
+      const beforeRemove = vi.fn().mockResolvedValue(undefined);
+      fsMock.lstat.mockResolvedValue({ isSymbolicLink: () => false });
+      fsMock.readdir.mockResolvedValue([
+        { name: 'macOS', isDirectory: () => false },
+        { name: 'iOS', isDirectory: () => true },
+        { name: 'README.md', isDirectory: () => false },
+      ]);
+      fsMock.rm.mockResolvedValue(undefined);
+
+      await cleanupLocalExtraPlatforms('/project/lib', ['macOS'], beforeRemove);
+
+      expect(beforeRemove).toHaveBeenCalledTimes(1);
+      expect(beforeRemove).toHaveBeenCalledWith('/project/lib/iOS');
+      expect(fsMock.rm).toHaveBeenCalledWith('/project/lib/iOS', {
+        recursive: true,
+        force: true,
+      });
+    });
+  });
+
   describe('isValidLink', () => {
     it('should return true for valid symlink with existing target', async () => {
       const { isValidLink } = await import('../../src/core/linker.js');
@@ -454,6 +547,15 @@ describe('linker', () => {
       fsMock.lstat.mockRejectedValue({ code: 'ENOENT' });
 
       expect(await isValidLink('/project/3rdparty/mylib')).toBe(false);
+    });
+
+    it('should propagate permission failures instead of reporting a broken link', async () => {
+      const { isValidLink } = await import('../../src/core/linker.js');
+      fsMock.lstat.mockRejectedValue(
+        Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      );
+
+      await expect(isValidLink('/project/inaccessible')).rejects.toThrow('permission denied');
     });
   });
 
@@ -512,6 +614,17 @@ describe('linker', () => {
 
       expect(status).toBe('missing');
     });
+
+    it('should propagate I/O failures instead of reporting a missing path', async () => {
+      const { getPathStatus } = await import('../../src/core/linker.js');
+      fsMock.lstat.mockRejectedValue(
+        Object.assign(new Error('input/output error'), { code: 'EIO' })
+      );
+
+      await expect(getPathStatus('/project/inaccessible', '/store/target')).rejects.toThrow(
+        'input/output error'
+      );
+    });
   });
 
   describe('linkGeneral', () => {
@@ -564,6 +677,8 @@ describe('linker', () => {
       // 临时修改 isWindows 返回值
       vi.doMock('../../src/core/platform.js', () => ({
         isWindows: vi.fn(() => true),
+        isPlatformDir: vi.fn((name: string) => ['macOS', 'iOS'].includes(name)),
+        normalizePlatformValue: vi.fn((name: string) => name),
         KNOWN_PLATFORM_VALUES: [
           'macOS',
           'macOS-asan',
@@ -593,6 +708,34 @@ describe('linker', () => {
         '/project/3rdparty/eigen',
         'junction'
       );
+    });
+  });
+
+  describe('cleanupLocalExtraPlatforms', () => {
+    it('should ignore a missing local directory', async () => {
+      const { cleanupLocalExtraPlatforms } = await import('../../src/core/linker.js');
+      fsMock.lstat.mockRejectedValue({ code: 'ENOENT' });
+
+      await expect(
+        cleanupLocalExtraPlatforms('/project/3rdparty/libMissing', ['macOS'])
+      ).resolves.toBeUndefined();
+      expect(fsMock.readdir).not.toHaveBeenCalled();
+    });
+
+    it('should propagate transaction preparation failures', async () => {
+      const { cleanupLocalExtraPlatforms } = await import('../../src/core/linker.js');
+      fsMock.lstat.mockResolvedValue({ isSymbolicLink: () => false });
+      fsMock.readdir.mockResolvedValue([
+        { name: 'macOS', isDirectory: () => true },
+        { name: 'iOS', isDirectory: () => true },
+      ]);
+      const beforeRemove = vi.fn().mockRejectedValue(new Error('transaction save failed'));
+
+      await expect(
+        cleanupLocalExtraPlatforms('/project/3rdparty/libA', ['macOS'], beforeRemove)
+      ).rejects.toThrow('transaction save failed');
+      expect(beforeRemove).toHaveBeenCalledWith('/project/3rdparty/libA/iOS');
+      expect(fsMock.rm).not.toHaveBeenCalled();
     });
   });
 });

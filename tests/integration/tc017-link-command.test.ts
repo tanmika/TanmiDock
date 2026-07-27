@@ -20,6 +20,11 @@ import fs from 'fs/promises';
 import * as codepac from '../../src/core/codepac.js';
 import * as logger from '../../src/utils/logger.js';
 import { getDirectoryIntegrity } from '../../src/utils/fs-utils.js';
+import { Transaction } from '../../src/core/transaction.js';
+import RegistryManager, { getRegistry, resetRegistry } from '../../src/core/registry.js';
+import { SpaceService } from '../../src/core/space/service.js';
+import { StoreImportService } from '../../src/core/store-import.js';
+import { ProgressTracker } from '../../src/utils/progress.js';
 import {
   createTestEnv,
   createMockStoreDataV2,
@@ -700,6 +705,9 @@ describe('TC-017: link 命令测试', () => {
       expect(registryAfter.libraries[`${libName}:${commit}`].isGeneral).toBe(false);
       expect(registryAfter.libraries[`${libName}:${commit}`].platforms).toEqual(['wasm']);
       expect(registryAfter.stores[`${libName}:${commit}:wasm`].usedBy).toContain(hashPath(env.projectDir));
+      expect(registryAfter.stores[`${libName}:${commit}:general`].usedBy).not.toContain(
+        hashPath(env.projectDir)
+      );
     });
   });
 
@@ -744,7 +752,7 @@ describe('TC-017: link 命令测试', () => {
 
       // projects 记录应存在
       expect(registry.projects[projectHash]).toBeDefined();
-      expect(registry.projects[projectHash].dependencies).toHaveLength(1);
+      expect(registry.projects[projectHash].dependencies).toHaveLength(2);
     });
 
     it('should update references when re-linking with different platforms', async () => {
@@ -790,6 +798,139 @@ describe('TC-017: link 命令测试', () => {
       registry = await loadRegistry(env);
       expect(registry.projects[projectHash].platforms).toContain('iOS');
       expect(registry.projects[projectHash].platforms).toContain('macOS');
+      expect(
+        registry.projects[projectHash].dependencies
+          .filter((dependency) => dependency.libName === libName && dependency.commit === commit)
+          .map((dependency) => dependency.platform)
+          .sort()
+      ).toEqual(['iOS', 'macOS']);
+      expect(registry.stores[`${libName}:${commit}:iOS`].usedBy).toContain(projectHash);
+      expect(registry.stores[`${libName}:${commit}:macOS`].usedBy).toContain(projectHash);
+
+      // 第三次只链接 iOS，最终提交应清除 macOS 的历史引用。
+      await runCommand('link', { platform: ['iOS'], yes: true }, env, env.projectDir);
+      registry = await loadRegistry(env);
+      expect(
+        registry.projects[projectHash].dependencies
+          .filter((dependency) => dependency.libName === libName && dependency.commit === commit)
+          .map((dependency) => dependency.platform)
+      ).toEqual(['iOS']);
+      expect(registry.stores[`${libName}:${commit}:iOS`].usedBy).toContain(projectHash);
+      expect(registry.stores[`${libName}:${commit}:macOS`].usedBy).not.toContain(projectHash);
+    });
+
+    it('should roll back the project transaction when real platform links cannot be inspected', async () => {
+      env = await createTestEnv();
+      const libName = 'libUnreadableLinkedPlatforms';
+      const commit = 'unreadablelinkedplatforms123456789';
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      await createTestProject(env, [{ libName, commit, createLocal: false }]);
+
+      const localPath = path.join(env.projectDir, '3rdparty', libName);
+      const localPlatformPath = path.join(localPath, 'macOS');
+      const originalReadlink = fs.readlink.bind(fs);
+      const errorSpy = vi.spyOn(logger, 'error');
+      vi.spyOn(fs, 'readlink').mockImplementation(async (target, options) => {
+        if (String(target) === localPlatformPath) {
+          throw Object.assign(new Error('simulated permission denied'), { code: 'EACCES' });
+        }
+        return originalReadlink(target, options as never) as never;
+      });
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      await expect(fs.lstat(localPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      const registryAfter = await loadRegistry(env);
+      const projectHash = hashPath(env.projectDir);
+      expect(registryAfter.projects[projectHash]).toBeUndefined();
+      expect(registryAfter.stores[`${libName}:${commit}:macOS`].usedBy).toEqual([]);
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `无法确认项目真实平台: lib=${libName}, commit=${commit}, local=${localPath}, store=${path.join(env.storeDir, libName, commit)}, detail=simulated permission denied`
+        )
+      );
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      expect(await Transaction.getPendingTransactions()).toEqual([]);
+    });
+
+    it('should register every real platform linked inside a submodule scope', async () => {
+      env = await createTestEnv();
+      const libName = 'libSubmoduleMultiPlatform';
+      const commit = 'submodulemultiplatform1234567890';
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['macOS', 'wasm'],
+        referencedBy: [],
+      });
+      await createTestProject(env, []);
+
+      const submodulePath = path.join(env.projectDir, 'modules', 'SubMulti');
+      const submoduleConfigDir = path.join(submodulePath, '3rdparty');
+      await fs.mkdir(submoduleConfigDir, { recursive: true });
+      await fs.writeFile(
+        path.join(env.projectDir, '.gitmodules'),
+        [
+          '[submodule "SubMulti"]',
+          '  path = modules/SubMulti',
+          '  url = https://github.com/test/SubMulti.git',
+        ].join('\n'),
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(submoduleConfigDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${libName}.git`,
+                  commit,
+                  branch: 'main',
+                  dir: libName,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      await runCommand(
+        'link',
+        { platform: ['macOS', 'wasm'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      const registryAfter = await loadRegistry(env);
+      const projectHash = hashPath(env.projectDir);
+      const dependencies = registryAfter.projects[projectHash].dependencies.filter(
+        (dependency) => dependency.libName === libName
+      );
+      expect(dependencies.map((dependency) => dependency.platform).sort()).toEqual([
+        'macOS',
+        'wasm',
+      ]);
+      expect(dependencies.every((dependency) => dependency.scope === 'modules/SubMulti')).toBe(true);
+      expect(registryAfter.stores[`${libName}:${commit}:macOS`].usedBy).toContain(projectHash);
+      expect(registryAfter.stores[`${libName}:${commit}:wasm`].usedBy).toContain(projectHash);
     });
 
     it('should clean stale extra platform links even when requested platform is already linked', async () => {
@@ -1586,6 +1727,595 @@ describe('TC-017: link 命令测试', () => {
       await expect(fs.access(path.join(levelTwoDir, leafLib.libName))).rejects.toThrow();
     });
 
+    it('should isolate a historical Store-backed cache directory used by a recursive action', async () => {
+      env = await createTestEnv();
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      const config = await import('../../src/core/config.js');
+      await config.set('sharedSymlinkFolders', true);
+
+      const parentLib = {
+        libName: 'libCacheParent',
+        commit: 'cacheparent1234567890123456789012345678',
+      };
+      const middleLib = {
+        libName: 'libImageCodec',
+        commit: 'imagecodeccache123456789012345678901234',
+      };
+      const leafLib = {
+        libName: 'libJxlFromCacheAction',
+        commit: 'jxlcacheaction1234567890123456789012345',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const parentSharedDir = path.join(
+        env.storeDir,
+        parentLib.libName,
+        parentLib.commit,
+        '_shared'
+      );
+      const parentDependenciesDir = path.join(parentSharedDir, 'dependencies');
+      const middleSharedDir = path.join(
+        env.storeDir,
+        middleLib.libName,
+        middleLib.commit,
+        '_shared'
+      );
+      const middleCacheDir = path.join(middleSharedDir, '.cache');
+      const middleConfigPath = path.join(middleSharedDir, 'codepac-dep.json');
+
+      await createMockStoreDataV2(env, { ...parentLib, platforms: ['macOS'] });
+      await createMockStoreDataV2(env, { ...middleLib, platforms: ['macOS'] });
+      await createMockStoreDataV2(env, { ...leafLib, platforms: ['macOS'] });
+
+      const middleConfigContent = JSON.stringify(
+        {
+          version: '1.0.0',
+          vars: {},
+          repos: {
+            common: [
+              {
+                url: `https://github.com/test/${leafLib.libName}.git`,
+                commit: leafLib.commit,
+                branch: 'main',
+                dir: leafLib.libName,
+              },
+            ],
+          },
+        },
+        null,
+        2
+      );
+      await fs.writeFile(middleConfigPath, middleConfigContent, 'utf-8');
+      await fs.mkdir(middleCacheDir, { recursive: true });
+      await fs.writeFile(
+        path.join(middleCacheDir, 'codepac-dep.json'),
+        '{"version":"historical-store-cache"}',
+        'utf-8'
+      );
+      const linkedCacheSource = path.join(middleSharedDir, 'historical-cache-source.json');
+      const linkedCacheEntry = path.join(middleCacheDir, 'linked-entry.json');
+      await fs.writeFile(linkedCacheSource, '{"source":"store"}', 'utf-8');
+      await fs.symlink(linkedCacheSource, linkedCacheEntry);
+
+      await fs.mkdir(parentDependenciesDir, { recursive: true });
+      await fs.writeFile(
+        path.join(parentDependenciesDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${middleLib.libName}.git`,
+                  commit: middleLib.commit,
+                  branch: 'main',
+                  dir: middleLib.libName,
+                },
+              ],
+            },
+            actions: {
+              common: [
+                {
+                  name: 'installLeafFromImageCodec',
+                  command: `codepac install ${leafLib.libName} --configdir ${middleLib.libName} --targetdir .`,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      const registryBefore = await loadRegistry(env);
+      const parentIntegrityBefore = await getDirectoryIntegrity(parentSharedDir);
+      const middleIntegrityBefore = await getDirectoryIntegrity(middleSharedDir);
+      const leafSharedDir = path.join(
+        env.storeDir,
+        leafLib.libName,
+        leafLib.commit,
+        '_shared'
+      );
+      const leafIntegrityBefore = await getDirectoryIntegrity(leafSharedDir);
+      registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`] = {
+        ...registryBefore.stores[`${parentLib.libName}:${parentLib.commit}:_shared`],
+        ...parentIntegrityBefore,
+      };
+      registryBefore.stores[`${middleLib.libName}:${middleLib.commit}:_shared`] = {
+        ...registryBefore.stores[`${middleLib.libName}:${middleLib.commit}:_shared`],
+        ...middleIntegrityBefore,
+      };
+      await saveRegistry(env, registryBefore);
+
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${parentLib.libName}.git`,
+                  commit: parentLib.commit,
+                  branch: 'main',
+                  dir: parentLib.libName,
+                },
+              ],
+            },
+            actions: {
+              common: [
+                {
+                  name: 'installImageCodecFromParent',
+                  command: `codepac install ${middleLib.libName} --configdir ${parentLib.libName}/dependencies`,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      const errorSpy = vi.spyOn(logger, 'error');
+      const downloadSpy = vi.spyOn(codepac, 'downloadToTemp');
+      const projectMiddleDir = path.join(
+        thirdPartyDir,
+        parentLib.libName,
+        'dependencies',
+        middleLib.libName
+      );
+      const projectCacheDir = path.join(projectMiddleDir, '.cache');
+      const projectCachePath = path.join(projectCacheDir, 'codepac-dep.json');
+
+      // 新创建的平台库从首次链接开始就应复制 `.cache`，避免生成新的 Store 缓存链接。
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+      expect((await fs.lstat(projectCacheDir)).isSymbolicLink()).toBe(false);
+      expect((await fs.lstat(path.join(projectCacheDir, 'linked-entry.json'))).isSymbolicLink()).toBe(
+        false
+      );
+
+      // 再模拟旧版本已经留下的目录链接，验证重复 link 会事务化转换历史状态。
+      await fs.rm(projectCacheDir, { recursive: true, force: true });
+      await fs.symlink(middleCacheDir, projectCacheDir, 'dir');
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      expect((await fs.lstat(projectCacheDir)).isSymbolicLink()).toBe(false);
+      expect((await fs.lstat(projectCachePath)).isSymbolicLink()).toBe(false);
+      expect((await fs.lstat(path.join(projectCacheDir, 'linked-entry.json'))).isSymbolicLink()).toBe(
+        false
+      );
+      await expect(fs.readFile(projectCachePath, 'utf-8')).resolves.toBe(middleConfigContent);
+      await expect(
+        fs.readFile(path.join(middleCacheDir, 'codepac-dep.json'), 'utf-8')
+      ).resolves.toBe('{"version":"historical-store-cache"}');
+      expect((await fs.lstat(linkedCacheEntry)).isSymbolicLink()).toBe(true);
+      await expect(fs.readFile(linkedCacheSource, 'utf-8')).resolves.toBe('{"source":"store"}');
+      expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrityBefore);
+      expect(await getDirectoryIntegrity(middleSharedDir)).toEqual(middleIntegrityBefore);
+      expect(await getDirectoryIntegrity(leafSharedDir)).toEqual(leafIntegrityBefore);
+      expect(
+        errorSpy.mock.calls.some(([message]) => String(message).includes('[link-cache] 同步失败'))
+      ).toBe(false);
+      expect(downloadSpy).not.toHaveBeenCalled();
+
+      const statusOutput: string[] = [];
+      const consoleSpy = vi.spyOn(console, 'log').mockImplementation((message) => {
+        statusOutput.push(String(message));
+      });
+      await runCommand('status', { json: true }, env, env.projectDir);
+      consoleSpy.mockRestore();
+      const statusJson = JSON.parse(statusOutput.at(-1)!);
+      expect(statusJson.dependencies).toMatchObject({ broken: 0, unlinked: 0 });
+      expect(statusJson.dependencies.linked).toBe(statusJson.dependencies.total);
+
+      const { collectCheckResultForTest } = await import('../../src/commands/check.js');
+      const checkResult = await collectCheckResultForTest({ integrity: true, readOnly: true });
+      expect(checkResult.summary.integrityIssues).toBe(0);
+      expect(checkResult.summary.uncachedDependencies).toBe(0);
+      expect(checkResult.summary.spaceIssues).toBe(0);
+
+      await runCommand('unlink', { remove: false }, env, env.projectDir);
+      await expect(fs.readFile(projectCachePath, 'utf-8')).resolves.toBe(middleConfigContent);
+      expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrityBefore);
+      expect(await getDirectoryIntegrity(middleSharedDir)).toEqual(middleIntegrityBefore);
+      expect(await getDirectoryIntegrity(leafSharedDir)).toEqual(leafIntegrityBefore);
+      const registryAfterUnlink = await loadRegistry(env);
+      expect(Object.keys(registryAfterUnlink.projects)).toHaveLength(0);
+    });
+
+    it('should fail and roll back when a required cache file cannot be synchronized', async () => {
+      env = await createTestEnv();
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const configPath = path.join(thirdPartyDir, 'codepac-dep.json');
+      await fs.mkdir(path.join(thirdPartyDir, '.cache', 'codepac-dep.json'), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        configPath,
+        JSON.stringify({ version: '1.0.0', vars: {}, repos: { common: [] } }, null, 2),
+        'utf-8'
+      );
+      const successSpy = vi.spyOn(logger, 'success');
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      expect(successSpy).toHaveBeenCalledWith('事务已回滚');
+      const registry = await loadRegistry(env);
+      expect(Object.keys(registry.projects)).toHaveLength(0);
+      const transactionDir = path.join(env.homeDir, 'transactions');
+      const remainingTransactions = await fs.readdir(transactionDir).catch(() => []);
+      expect(remainingTransactions).toEqual([]);
+    });
+
+    it('should restore an existing library directory when a later cache synchronization fails', async () => {
+      env = await createTestEnv();
+      const libName = 'libReplaceBeforeCacheFailure';
+      const commit = 'replacebeforecachefailure123456789012345';
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      await createTestProject(env, [{ libName, commit, createLocal: false }]);
+
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const localLibDir = path.join(thirdPartyDir, libName);
+      const localWorkFile = path.join(localLibDir, 'local-work.txt');
+      await fs.mkdir(localLibDir, { recursive: true });
+      await fs.writeFile(localWorkFile, 'must survive cache failure', 'utf-8');
+      await fs.mkdir(path.join(thirdPartyDir, '.cache', 'codepac-dep.json'), {
+        recursive: true,
+      });
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      await expect(fs.readFile(localWorkFile, 'utf-8')).resolves.toBe(
+        'must survive cache failure'
+      );
+      expect((await fs.lstat(localLibDir)).isSymbolicLink()).toBe(false);
+      await expect(fs.access(path.join(localLibDir, 'macOS'))).rejects.toThrow();
+      const registry = await loadRegistry(env);
+      expect(Object.keys(registry.projects)).toHaveLength(0);
+      const remainingTransactions = await fs
+        .readdir(path.join(env.homeDir, 'transactions'))
+        .catch(() => []);
+      expect(remainingTransactions).toEqual([]);
+    });
+
+    it('should restore an extra local platform removed before cache synchronization fails', async () => {
+      env = await createTestEnv();
+      const libName = 'libExtraPlatformRollback';
+      const commit = 'extraplatformrollback123456789012345678';
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      await createTestProject(env, [{ libName, commit, createLocal: false }]);
+
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const localLibDir = path.join(thirdPartyDir, libName);
+      const extraPlatformFile = path.join(localLibDir, 'iOS', 'local-only.txt');
+      await fs.mkdir(path.dirname(extraPlatformFile), { recursive: true });
+      await fs.writeFile(extraPlatformFile, 'restore this platform', 'utf-8');
+      await fs.symlink(
+        path.join(env.storeDir, libName, commit, 'macOS'),
+        path.join(localLibDir, 'macOS'),
+        'dir'
+      );
+      await fs.mkdir(path.join(thirdPartyDir, '.cache', 'codepac-dep.json'), {
+        recursive: true,
+      });
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      await expect(fs.readFile(extraPlatformFile, 'utf-8')).resolves.toBe(
+        'restore this platform'
+      );
+      const remainingTransactions = await fs
+        .readdir(path.join(env.homeDir, 'transactions'))
+        .catch(() => []);
+      expect(remainingTransactions).toEqual([]);
+    });
+
+    it('should keep the pending transaction and stop when cache rollback cannot finish', async () => {
+      env = await createTestEnv();
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const configPath = path.join(thirdPartyDir, 'codepac-dep.json');
+      const projectCacheDir = path.join(thirdPartyDir, '.cache');
+      const storeCacheDir = path.join(
+        env.storeDir,
+        'libRollbackFailure',
+        'rollbackfailurecommit',
+        '_shared',
+        '.cache'
+      );
+      await fs.mkdir(path.join(storeCacheDir, 'codepac-dep.json'), { recursive: true });
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        configPath,
+        JSON.stringify({ version: '1.0.0', vars: {}, repos: { common: [] } }, null, 2),
+        'utf-8'
+      );
+      await fs.symlink(storeCacheDir, projectCacheDir, 'dir');
+
+      const realRename = fs.rename.bind(fs);
+      const renameSpy = vi.spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+        if (
+          String(source).includes('.cache.tanmi-dock-') &&
+          String(source).endsWith('-link-backup') &&
+          destination === projectCacheDir
+        ) {
+          throw new Error('simulated cache link restore failure');
+        }
+        return realRename(source, destination);
+      });
+      const errorSpy = vi.spyOn(logger, 'error');
+      const successSpy = vi.spyOn(logger, 'success');
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      expect(successSpy).not.toHaveBeenCalledWith('事务已回滚');
+      expect(
+        errorSpy.mock.calls.some(([message]) =>
+          String(message).includes('当前事务恢复失败')
+        )
+      ).toBe(true);
+      const transactionDir = path.join(env.homeDir, 'transactions');
+      const pendingAfterFailure = await fs.readdir(transactionDir);
+      expect(pendingAfterFailure).toHaveLength(1);
+
+      // 下一次 link 必须停在历史事务恢复阶段，不能创建第二个事务继续修改项目。
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/仍有 1 项未恢复/);
+      expect(await fs.readdir(transactionDir)).toEqual(pendingAfterFailure);
+      expect(
+        errorSpy.mock.calls.some(([message]) =>
+          String(message).includes('历史事务恢复失败')
+        )
+      ).toBe(true);
+
+      renameSpy.mockRestore();
+    });
+
+    it('should recover every pending transaction before starting a new link', async () => {
+      env = await createTestEnv();
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({ version: '1.0.0', vars: {}, repos: { common: [] } }, null, 2),
+        'utf-8'
+      );
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      const stateDir = path.join(thirdPartyDir, 'transaction-state');
+      const stateFile = path.join(stateDir, 'state.txt');
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(stateFile, 'original', 'utf-8');
+
+      const olderTx = await Transaction.start(env.projectDir, env.storeDir);
+      await olderTx.preparePathReplacement(stateDir, 'middle-state');
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(stateFile, 'middle', 'utf-8');
+
+      const newerTx = await Transaction.start(env.projectDir, env.storeDir);
+      await newerTx.preparePathReplacement(stateDir, 'latest-state');
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(stateFile, 'latest', 'utf-8');
+
+      const transactionDir = path.join(env.homeDir, 'transactions');
+      for (const [tx, startTime] of [
+        [olderTx, '2026-07-24T00:00:00.000Z'],
+        [newerTx, '2026-07-24T00:00:01.000Z'],
+      ] as const) {
+        const logPath = path.join(transactionDir, `${tx.id}.json`);
+        const log = JSON.parse(await fs.readFile(logPath, 'utf-8'));
+        log.startTime = startTime;
+        await fs.writeFile(logPath, JSON.stringify(log, null, 2), 'utf-8');
+      }
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      await expect(fs.readFile(stateFile, 'utf-8')).resolves.toBe('original');
+      const remainingTransactions = await fs.readdir(transactionDir).catch(() => []);
+      expect(remainingTransactions).toEqual([]);
+    });
+
+    it('should not roll back a committed link when post-link space reporting fails', async () => {
+      env = await createTestEnv();
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({ version: '1.0.0', vars: {}, repos: { common: [] } }, null, 2),
+        'utf-8'
+      );
+      vi.spyOn(SpaceService.prototype, 'buildSnapshot').mockRejectedValueOnce(
+        new Error('simulated post-link space report failure')
+      );
+      const errorSpy = vi.spyOn(logger, 'error');
+      const successSpy = vi.spyOn(logger, 'success');
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      expect(successSpy).not.toHaveBeenCalledWith('事务已回滚');
+      expect(
+        errorSpy.mock.calls.some(([message]) =>
+          String(message).includes('链接事务提交后的处理失败')
+        )
+      ).toBe(true);
+      const registry = await loadRegistry(env);
+      expect(Object.keys(registry.projects)).toHaveLength(1);
+    });
+
+    it('should restore Registry and project paths when transaction commit fails', async () => {
+      env = await createTestEnv();
+      const libName = 'libCommitFailure';
+      const commit = 'commitfailure1234567890123456789012345';
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      await createTestProject(env, [{ libName, commit, createLocal: false }]);
+      vi.spyOn(Transaction.prototype, 'commit').mockRejectedValueOnce(
+        new Error('simulated transaction commit failure')
+      );
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      const localLibDir = path.join(env.projectDir, '3rdparty', libName);
+      await expect(fs.access(localLibDir)).rejects.toThrow();
+      const inMemoryRegistry = getRegistry();
+      const projectHash = hashPath(env.projectDir);
+      expect(inMemoryRegistry.getProject(projectHash)).toBeUndefined();
+      expect(
+        inMemoryRegistry.getStore(`${libName}:${commit}:macOS`)?.usedBy
+      ).toEqual([]);
+      const registry = await loadRegistry(env);
+      expect(Object.keys(registry.projects)).toHaveLength(0);
+      expect(
+        Object.values(registry.stores).every((entry) => entry.usedBy.length === 0)
+      ).toBe(true);
+      const remainingTransactions = await fs
+        .readdir(path.join(env.homeDir, 'transactions'))
+        .catch(() => []);
+      expect(remainingTransactions).toEqual([]);
+    });
+
+    it('should restore Registry and project paths when Registry save fails', async () => {
+      env = await createTestEnv();
+      const libName = 'libRegistrySaveFailure';
+      const commit = 'registrysavefailure12345678901234567890';
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      await createTestProject(env, [{ libName, commit, createLocal: false }]);
+      vi.spyOn(RegistryManager.prototype, 'save').mockRejectedValueOnce(
+        new Error('simulated Registry save failure')
+      );
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      const localLibDir = path.join(env.projectDir, '3rdparty', libName);
+      await expect(fs.access(localLibDir)).rejects.toThrow();
+      const inMemoryRegistry = getRegistry();
+      const projectHash = hashPath(env.projectDir);
+      expect(inMemoryRegistry.getProject(projectHash)).toBeUndefined();
+      expect(
+        inMemoryRegistry.getStore(`${libName}:${commit}:macOS`)?.usedBy
+      ).toEqual([]);
+      const registry = await loadRegistry(env);
+      expect(Object.keys(registry.projects)).toHaveLength(0);
+      expect(
+        Object.values(registry.stores).every((entry) => entry.usedBy.length === 0)
+      ).toBe(true);
+      const remainingTransactions = await fs
+        .readdir(path.join(env.homeDir, 'transactions'))
+        .catch(() => []);
+      expect(remainingTransactions).toEqual([]);
+    });
+
     it('should leave a shared config link unchanged when action parsing fails', async () => {
       env = await createTestEnv();
 
@@ -1925,7 +2655,7 @@ describe('TC-017: link 命令测试', () => {
       );
     });
 
-    it('should only link requested platform after absorbing nested local multi-platform library', async () => {
+    it('should remove stale nested action platforms when a later link narrows the selection', async () => {
       env = await createTestEnv();
 
       const nestedLib = {
@@ -1974,13 +2704,142 @@ describe('TC-017: link 命令测试', () => {
       );
       await createLocalCodepacLibrary(localLibDir, nestedLib.commit, ['macOS', 'iOS']);
 
+      const storeCommitPath = path.join(env.storeDir, nestedLib.libName, nestedLib.commit);
+      await runCommand(
+        'link',
+        { platform: ['macOS', 'iOS'], yes: true },
+        env,
+        env.projectDir
+      );
+      await verifySymlink(path.join(localLibDir, 'macOS'), path.join(storeCommitPath, 'macOS'));
+      await verifySymlink(path.join(localLibDir, 'iOS'), path.join(storeCommitPath, 'iOS'));
+
       await runCommand('link', { platform: ['iOS'], yes: true }, env, env.projectDir);
 
-      const storeCommitPath = path.join(env.storeDir, nestedLib.libName, nestedLib.commit);
       await verifyDirectoryExists(path.join(storeCommitPath, 'macOS'));
       await verifyDirectoryExists(path.join(storeCommitPath, 'iOS'));
       await verifySymlink(path.join(localLibDir, 'iOS'), path.join(storeCommitPath, 'iOS'));
       await expect(fs.lstat(path.join(localLibDir, 'macOS'))).rejects.toThrow();
+
+      const registryAfter = await loadRegistry(env);
+      const projectHash = hashPath(env.projectDir);
+      expect(
+        registryAfter.projects[projectHash].dependencies
+          .filter((dependency) => dependency.libName === nestedLib.libName)
+          .map((dependency) => dependency.platform)
+      ).toEqual(['iOS']);
+      expect(
+        registryAfter.stores[`${nestedLib.libName}:${nestedLib.commit}:iOS`].usedBy
+      ).toContain(projectHash);
+      expect(
+        registryAfter.stores[`${nestedLib.libName}:${nestedLib.commit}:macOS`].usedBy
+      ).not.toContain(projectHash);
+    });
+
+    it('should isolate same-name platform and General dependencies by commit and project location', async () => {
+      env = await createTestEnv();
+
+      const libName = 'libSameNameIdentity';
+      const platformCommit = 'samenameplatform1234567890';
+      const generalCommit = 'samenamegeneral1234567890';
+      await createMockStoreDataV2(env, {
+        libName,
+        commit: platformCommit,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      await createMockGeneralStoreData(env, libName, generalCommit);
+
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const nestedDir = path.join(thirdPartyDir, 'NestedIdentity');
+      await fs.mkdir(nestedDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${libName}.git`,
+                  commit: platformCommit,
+                  branch: 'main',
+                  dir: libName,
+                },
+              ],
+            },
+            actions: {
+              common: [
+                {
+                  name: 'prepareSameNameGeneral',
+                  command:
+                    `codepac install ${libName} --configdir NestedIdentity ` +
+                    '--targetdir NestedIdentity',
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(nestedDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${libName}.git`,
+                  commit: generalCommit,
+                  branch: 'main',
+                  dir: libName,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      const registryAfter = await loadRegistry(env);
+      const projectHash = hashPath(env.projectDir);
+      const dependencies = registryAfter.projects[projectHash].dependencies.filter(
+        (dependency) => dependency.libName === libName
+      );
+      expect(dependencies).toContainEqual(
+        expect.objectContaining({
+          commit: platformCommit,
+          platform: 'macOS',
+          linkedPath: path.join('3rdparty', libName),
+        })
+      );
+      expect(dependencies).toContainEqual(
+        expect.objectContaining({
+          commit: generalCommit,
+          platform: 'general',
+          linkedPath: path.join('3rdparty', 'NestedIdentity', libName),
+        })
+      );
+      expect(registryAfter.stores[`${libName}:${platformCommit}:macOS`].usedBy).toContain(
+        projectHash
+      );
+      expect(registryAfter.stores[`${libName}:${generalCommit}:general`].usedBy).toContain(
+        projectHash
+      );
     });
 
     it('should skip nested action by action name', async () => {
@@ -2039,6 +2898,90 @@ describe('TC-017: link 命令测试', () => {
       );
 
       await expect(fs.lstat(path.join(thirdPartyDir, nestedLib.libName))).rejects.toThrow();
+    });
+
+    it('should preserve real nested links when an action is skipped or its config is unavailable', async () => {
+      env = await createTestEnv();
+
+      const nestedLib = { libName: 'libRetainedAction', commit: 'retainedaction123' };
+      await createMockStoreDataV2(env, {
+        ...nestedLib,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const nestedConfigDir = path.join(thirdPartyDir, 'RetainedActionConfig');
+      const nestedConfigPath = path.join(nestedConfigDir, 'codepac-dep.json');
+      await fs.mkdir(nestedConfigDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: { common: [] },
+            actions: {
+              common: [
+                {
+                  name: 'prepareRetainedAction',
+                  command:
+                    `codepac install ${nestedLib.libName} ` +
+                    '--configdir RetainedActionConfig --targetdir .',
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+      await fs.writeFile(
+        nestedConfigPath,
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            vars: {},
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${nestedLib.libName}.git`,
+                  commit: nestedLib.commit,
+                  branch: 'main',
+                  dir: nestedLib.libName,
+                },
+              ],
+            },
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+
+      await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+      const projectHash = hashPath(env.projectDir);
+      const storeKey = `${nestedLib.libName}:${nestedLib.commit}:macOS`;
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, skipAction: ['prepareRetainedAction'] },
+        env,
+        env.projectDir
+      );
+      let registryAfter = await loadRegistry(env);
+      expect(registryAfter.stores[storeKey].usedBy).toContain(projectHash);
+      expect(
+        registryAfter.projects[projectHash].dependencies.some(
+          (dependency) =>
+            dependency.libName === nestedLib.libName && dependency.platform === 'macOS'
+        )
+      ).toBe(true);
+
+      await fs.rm(nestedConfigPath);
+      await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+      registryAfter = await loadRegistry(env);
+      expect(registryAfter.stores[storeKey].usedBy).toContain(projectHash);
     });
 
     it('should not skip nested action by command text or unnamed action', async () => {
@@ -2455,7 +3398,13 @@ describe('TC-017: link 命令测试', () => {
       // 验证 Registry
       const registry = await loadRegistry(env);
       const projectHash = hashPath(env.projectDir);
-      expect(registry.projects[projectHash].dependencies).toHaveLength(2);
+      expect(
+        new Set(
+          registry.projects[projectHash].dependencies.map(
+            (dependency) => `${dependency.libName}:${dependency.platform}`
+          )
+        )
+      ).toEqual(new Set(['libFirst:macOS', 'libSecond:macOS']));
     });
 
     it('should not create empty local directory when requested platform is marked unavailable', async () => {
@@ -2806,6 +3755,277 @@ describe('TC-017: link 命令测试', () => {
       const registryAfter = await loadRegistry(env);
       expect(registryAfter.libraries[`${libName}:${newCommit}`]).toBeDefined();
       expect(registryAfter.libraries[`${libName}:${newCommit}`].platforms).toContain('macOS');
+    });
+  });
+
+  describe('Store 导入事务集成', () => {
+    it('本地导入失败时停止已启动的进度显示', async () => {
+      env = await createTestEnv();
+      const libName = 'libImportProgressFailure';
+      const commit = 'importprogressfailure123456789012345';
+      await createTestProject(env, [
+        { libName, commit, createLocal: true, localPlatforms: ['macOS'] },
+      ]);
+      vi.spyOn(StoreImportService.prototype, 'importLibrary').mockImplementationOnce(
+        async (options) => {
+          options.onProgress?.(1, 1, 'macOS');
+          throw new Error('simulated Store import failure after progress');
+        }
+      );
+      const startSpy = vi.spyOn(ProgressTracker.prototype, 'start');
+      const stopSpy = vi.spyOn(ProgressTracker.prototype, 'stop');
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('项目缓存同步失败后保留合法无引用缓存且没有孤立库', async () => {
+      env = await createTestEnv();
+      const libName = 'libImportedBeforeProjectFailure';
+      const commit = 'importedbeforeprojectfailure1234567890';
+      await createTestProject(env, [
+        { libName, commit, createLocal: true, localPlatforms: ['macOS'] },
+      ]);
+      const localPath = path.join(env.projectDir, '3rdparty', libName);
+      const invalidCacheTarget = path.join(
+        env.projectDir,
+        '3rdparty',
+        '.cache',
+        'codepac-dep.json'
+      );
+      await fs.mkdir(invalidCacheTarget, { recursive: true });
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      await expect(fs.readFile(path.join(localPath, 'macOS', 'lib.a'), 'utf-8')).resolves.toBe(
+        'Local library for macOS'
+      );
+      await expect(
+        fs.readFile(path.join(env.storeDir, libName, commit, 'macOS', 'lib.a'), 'utf-8')
+      ).resolves.toBe('Local library for macOS');
+      const registryData = await loadRegistry(env);
+      expect(registryData.projects).toEqual({});
+      expect(registryData.stores[`${libName}:${commit}:macOS`]).toMatchObject({ usedBy: [] });
+      expect(registryData.libraries[`${libName}:${commit}`]).toMatchObject({
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+
+      resetRegistry();
+      const { collectCheckResultForTest } = await import('../../src/commands/check.js');
+      const checkResult = await collectCheckResultForTest({ integrity: true, readOnly: true });
+      expect(checkResult.integrity.orphanLibraries).toEqual([]);
+      expect(checkResult.summary.spaceIssues).toBe(0);
+      resetRegistry();
+    });
+
+    it('新下载缓存在项目缓存同步失败后保留且健康检查一致', async () => {
+      env = await createTestEnv();
+      const libName = 'libDownloadedBeforeProjectFailure';
+      const commit = 'downloadedbeforeprojectfailure12345678';
+      await createTestProject(env, [{ libName, commit, createLocal: false }]);
+      const invalidCacheTarget = path.join(
+        env.projectDir,
+        '3rdparty',
+        '.cache',
+        'codepac-dep.json'
+      );
+      await fs.mkdir(invalidCacheTarget, { recursive: true });
+      let downloadTempDir = '';
+      vi.spyOn(codepac, 'downloadToTemp').mockImplementation(async () => {
+        downloadTempDir = await fs.mkdtemp(path.join(env!.tempDir, 'new-download-'));
+        const libDir = path.join(downloadTempDir, libName);
+        await fs.mkdir(path.join(libDir, 'macOS'), { recursive: true });
+        await fs.writeFile(path.join(libDir, 'macOS', 'lib.a'), 'downloaded cache', 'utf-8');
+        return {
+          tempDir: downloadTempDir,
+          libDir,
+          allPlatformDirs: ['macOS'],
+          platformDirs: ['macOS'],
+          sharedFiles: [],
+          cleanedPlatforms: [],
+        };
+      });
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: true },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      await expect(
+        fs.access(path.join(env.projectDir, '3rdparty', libName))
+      ).rejects.toThrow();
+      await expect(fs.access(downloadTempDir)).rejects.toThrow();
+      await expect(
+        fs.readFile(path.join(env.storeDir, libName, commit, 'macOS', 'lib.a'), 'utf-8')
+      ).resolves.toBe('downloaded cache');
+      const registryData = await loadRegistry(env);
+      expect(registryData.projects).toEqual({});
+      expect(registryData.stores[`${libName}:${commit}:macOS`]).toMatchObject({ usedBy: [] });
+      expect(registryData.libraries[`${libName}:${commit}`]).toMatchObject({
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+
+      resetRegistry();
+      const { collectCheckResultForTest } = await import('../../src/commands/check.js');
+      const checkResult = await collectCheckResultForTest({ integrity: true, readOnly: true });
+      expect(checkResult.integrity.orphanLibraries).toEqual([]);
+      expect(checkResult.summary.spaceIssues).toBe(0);
+      resetRegistry();
+    });
+
+    it('补充平台后项目失败时保留原平台和新平台的无引用登记', async () => {
+      env = await createTestEnv();
+      const libName = 'libSupplementBeforeProjectFailure';
+      const commit = 'supplementbeforeprojectfailure12345678';
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      await createTestProject(env, [{ libName, commit, createLocal: false }]);
+      const invalidCacheTarget = path.join(
+        env.projectDir,
+        '3rdparty',
+        '.cache',
+        'codepac-dep.json'
+      );
+      await fs.mkdir(invalidCacheTarget, { recursive: true });
+      let downloadTempDir = '';
+      vi.spyOn(codepac, 'downloadToTemp').mockImplementation(async () => {
+        downloadTempDir = await fs.mkdtemp(path.join(env!.tempDir, 'supplement-download-'));
+        const libDir = path.join(downloadTempDir, libName);
+        await fs.mkdir(path.join(libDir, 'iOS'), { recursive: true });
+        await fs.writeFile(path.join(libDir, 'iOS', 'lib.a'), 'iOS cache', 'utf-8');
+        return {
+          tempDir: downloadTempDir,
+          libDir,
+          allPlatformDirs: ['iOS'],
+          platformDirs: ['iOS'],
+          sharedFiles: [],
+          cleanedPlatforms: [],
+        };
+      });
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS', 'iOS'], yes: true, download: true },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      await expect(
+        fs.access(path.join(env.storeDir, libName, commit, 'macOS'))
+      ).resolves.toBeUndefined();
+      await expect(
+        fs.readFile(path.join(env.storeDir, libName, commit, 'iOS', 'lib.a'), 'utf-8')
+      ).resolves.toBe('iOS cache');
+      await expect(fs.access(downloadTempDir)).rejects.toThrow();
+      const registryData = await loadRegistry(env);
+      expect(registryData.projects).toEqual({});
+      expect(registryData.stores[`${libName}:${commit}:macOS`].usedBy).toEqual([]);
+      expect(registryData.stores[`${libName}:${commit}:iOS`].usedBy).toEqual([]);
+      expect(registryData.libraries[`${libName}:${commit}`].platforms).toEqual(
+        expect.arrayContaining(['macOS', 'iOS'])
+      );
+    });
+
+    it('并行导入出现致命错误时等待其他任务结束后再回滚项目', async () => {
+      env = await createTestEnv();
+      const failingLib = 'libParallelFatal';
+      const delayedLib = 'libParallelDelayed';
+      const failingCommit = 'parallelfatal1234567890123456789012';
+      const delayedCommit = 'paralleldelayed12345678901234567890';
+      await createTestProject(env, [
+        { libName: failingLib, commit: failingCommit, createLocal: false },
+        { libName: delayedLib, commit: delayedCommit, createLocal: false },
+      ]);
+      const tempDirs: string[] = [];
+      vi.spyOn(codepac, 'downloadToTemp').mockImplementation(async (options) => {
+        const tempDir = await fs.mkdtemp(path.join(env!.tempDir, 'parallel-download-'));
+        tempDirs.push(tempDir);
+        const libDir = path.join(tempDir, options.libName);
+        await fs.mkdir(path.join(libDir, 'macOS'), { recursive: true });
+        await fs.writeFile(
+          path.join(libDir, 'macOS', 'lib.a'),
+          `${options.libName} cache`,
+          'utf-8'
+        );
+        return {
+          tempDir,
+          libDir,
+          allPlatformDirs: ['macOS'],
+          platformDirs: ['macOS'],
+          sharedFiles: [],
+          cleanedPlatforms: [],
+        };
+      });
+      const originalImport = StoreImportService.prototype.importLibrary;
+      let delayedCompleted = false;
+      vi.spyOn(StoreImportService.prototype, 'importLibrary').mockImplementation(async function (options) {
+        if (options.libName === delayedLib) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          const result = await originalImport.call(this, options);
+          delayedCompleted = true;
+          return result;
+        }
+        const result = await originalImport.call(this, options);
+        if (options.libName === failingLib) {
+          throw new Error('simulated post-import failure');
+        }
+        return result;
+      });
+      const originalRollback = Transaction.prototype.rollback;
+      let rollbackObservedDelayedCompletion = false;
+      vi.spyOn(Transaction.prototype, 'rollback').mockImplementation(async function () {
+        rollbackObservedDelayedCompletion = delayedCompleted;
+        return originalRollback.call(this);
+      });
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: true },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow(/process\.exit/);
+
+      expect(rollbackObservedDelayedCompletion).toBe(true);
+      await Promise.all(tempDirs.map((tempDir) => expect(fs.access(tempDir)).rejects.toThrow()));
+      const registryData = await loadRegistry(env);
+      expect(registryData.projects).toEqual({});
+      for (const [libName, commit] of [
+        [failingLib, failingCommit],
+        [delayedLib, delayedCommit],
+      ]) {
+        expect(registryData.stores[`${libName}:${commit}:macOS`]).toMatchObject({ usedBy: [] });
+        expect(registryData.libraries[`${libName}:${commit}`]).toBeDefined();
+      }
     });
   });
 });

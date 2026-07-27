@@ -3,10 +3,9 @@
  * 支持 link 操作的原子性，中断后可恢复
  */
 import fs from 'fs/promises';
-import { lstatSync } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { getConfigDir } from './platform.js';
+import { getConfigDir, getRegistryPath } from './platform.js';
 import { debug, warn } from '../utils/logger.js';
 
 /**
@@ -19,7 +18,9 @@ export type OperationType =
   | 'absorb'
   | 'replace'
   | 'download'
-  | 'materialize';
+  | 'materialize'
+  | 'replace-file'
+  | 'replace-path';
 
 export interface Operation {
   type: OperationType;
@@ -35,9 +36,15 @@ export interface Operation {
  * 事务日志
  */
 export interface TransactionLog {
+  version: 1;
   id: string;
   startTime: string;
-  projectPath: string;
+  projectRoot: string;
+  projectRealRoot: string;
+  storeRoot: string;
+  storeRealRoot: string;
+  allowedProjectRoots: string[];
+  allowedProjectRealRoots: string[];
   operations: Operation[];
   status: 'pending' | 'committed' | 'rolledback';
 }
@@ -68,6 +75,233 @@ function generateTransactionId(): string {
   return crypto.randomBytes(8).toString('hex');
 }
 
+const TRANSACTION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const RECOVERABLE_OPERATION_TYPES = new Set<OperationType>([
+  'materialize',
+  'replace-file',
+  'replace-path',
+]);
+const TRANSACTION_STATUSES = new Set<TransactionLog['status']>([
+  'pending',
+  'committed',
+  'rolledback',
+]);
+
+function comparablePath(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPathInside(root: string, target: string, allowEqual = true): boolean {
+  const relative = path.relative(comparablePath(root), comparablePath(target));
+  if (relative === '') return allowEqual;
+  return !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+function isNormalizedAbsolutePath(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    path.isAbsolute(value) &&
+    transactionPathsEqual(value, path.resolve(value))
+  );
+}
+
+function isProjectTarget(log: TransactionLog, target: string): boolean {
+  return log.allowedProjectRoots.some((root) => isPathInside(root, target, false));
+}
+
+function expectedReplacementBackup(
+  target: string,
+  id: string,
+  operationIndex: number,
+  artifactKind: 'path' | 'file'
+): string {
+  return path.join(
+    path.dirname(target),
+    `.${path.basename(target)}.tanmi-dock-${id}-${operationIndex}-${artifactKind}-backup`
+  );
+}
+
+function assertOptionalPath(value: unknown, label: string): asserts value is string | undefined {
+  if (value !== undefined && !isNormalizedAbsolutePath(value)) {
+    throw new Error(`${label} 必须是规范化绝对路径`);
+  }
+}
+
+function assertOperationValid(log: TransactionLog, op: Operation, index: number): void {
+  if (!op || typeof op !== 'object') throw new Error(`操作 ${index} 不是对象`);
+  if (!RECOVERABLE_OPERATION_TYPES.has(op.type)) {
+    throw new Error(`操作 ${index} 使用不支持自动恢复的旧类型: ${String(op.type)}`);
+  }
+  if (!isNormalizedAbsolutePath(op.target)) {
+    throw new Error(`操作 ${index} 的 target 不是规范化绝对路径`);
+  }
+  if (typeof op.completed !== 'boolean') throw new Error(`操作 ${index} 缺少 completed 状态`);
+  if (op.targetExisted !== undefined && typeof op.targetExisted !== 'boolean') {
+    throw new Error(`操作 ${index} 的 targetExisted 状态无效`);
+  }
+  assertOptionalPath(op.backup, `操作 ${index} 的 backup`);
+  assertOptionalPath(op.temp, `操作 ${index} 的 temp`);
+
+  const registryTarget = transactionPathsEqual(op.target, getRegistryPath());
+  if (!isProjectTarget(log, op.target) && !registryTarget) {
+    throw new Error(`操作 ${index} 的 target 超出项目和 Registry 范围: ${op.target}`);
+  }
+
+  if (op.type === 'materialize') {
+    if (registryTarget || !op.source || !isNormalizedAbsolutePath(op.source)) {
+      throw new Error(`物化操作 ${index} 的来源或目标无效`);
+    }
+    if (
+      !isPathInside(log.storeRoot, op.source, false) &&
+      !isPathInside(log.storeRealRoot, op.source, false)
+    ) {
+      throw new Error(`物化操作 ${index} 的来源超出 Store: ${op.source}`);
+    }
+    const prefix = `.${path.basename(op.target)}.tanmi-dock-${log.id}`;
+    const expectedBackup = path.join(path.dirname(op.target), `${prefix}-link-backup`);
+    const expectedTemp = path.join(path.dirname(op.target), `${prefix}-materializing`);
+    if (!op.backup || !transactionPathsEqual(op.backup, expectedBackup)) {
+      throw new Error(`物化操作 ${index} 的 backup 与事务目标不匹配`);
+    }
+    if (!op.temp || !transactionPathsEqual(op.temp, expectedTemp)) {
+      throw new Error(`物化操作 ${index} 的 temp 与事务目标不匹配`);
+    }
+    if (op.targetExisted !== undefined) {
+      throw new Error(`物化操作 ${index} 不应包含 targetExisted`);
+    }
+    return;
+  }
+
+  if (op.type === 'replace-path') {
+    if (registryTarget || op.temp !== undefined || typeof op.targetExisted !== 'boolean') {
+      throw new Error(`项目路径替换操作 ${index} 的状态无效`);
+    }
+    const expectedBackup = expectedReplacementBackup(op.target, log.id, index, 'path');
+    if (op.targetExisted) {
+      if (!op.backup || !transactionPathsEqual(op.backup, expectedBackup)) {
+        throw new Error(`项目路径替换操作 ${index} 的 backup 与事务目标不匹配`);
+      }
+    } else if (op.backup !== undefined) {
+      throw new Error(`新建项目路径操作 ${index} 不应包含 backup`);
+    }
+    if (
+      op.source !== undefined &&
+      !(typeof op.source === 'string' && /^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$/.test(op.source)) &&
+      !(
+        isNormalizedAbsolutePath(op.source) &&
+        (isPathInside(log.storeRoot, op.source, true) ||
+          isPathInside(log.storeRealRoot, op.source, true))
+      )
+    ) {
+      throw new Error(`项目路径替换操作 ${index} 的 source 无效`);
+    }
+    return;
+  }
+
+  if (typeof op.targetExisted !== 'boolean') {
+    throw new Error(`文件替换操作 ${index} 缺少 targetExisted`);
+  }
+  if (registryTarget) {
+    const expectedBackup = expectedReplacementBackup(op.target, log.id, index, 'file');
+    if (op.source !== 'registry-save' || op.temp !== undefined) {
+      throw new Error(`Registry 替换操作 ${index} 的来源或临时路径无效`);
+    }
+    if (op.targetExisted) {
+      if (!op.backup || !transactionPathsEqual(op.backup, expectedBackup)) {
+        throw new Error(`Registry 替换操作 ${index} 的 backup 与事务目标不匹配`);
+      }
+    } else if (op.backup !== undefined) {
+      throw new Error(`新建 Registry 操作 ${index} 不应包含 backup`);
+    }
+    return;
+  }
+
+  if (
+    path.basename(path.dirname(op.target)) !== '.cache' ||
+    !op.source ||
+    !isNormalizedAbsolutePath(op.source) ||
+    !isProjectTarget(log, op.source) ||
+    path.basename(op.source) !== path.basename(op.target)
+  ) {
+    throw new Error(`缓存文件替换操作 ${index} 的 target 或 source 无效`);
+  }
+  const prefix = `.${path.basename(op.source)}.tanmi-dock-${log.id}`;
+  const expectedBackup = path.join(path.dirname(op.target), `${prefix}-cache-backup`);
+  const expectedTemp = path.join(path.dirname(op.target), `${prefix}-cache-writing`);
+  if (!op.backup || !transactionPathsEqual(op.backup, expectedBackup)) {
+    throw new Error(`缓存文件替换操作 ${index} 的 backup 与事务目标不匹配`);
+  }
+  if (!op.temp || !transactionPathsEqual(op.temp, expectedTemp)) {
+    throw new Error(`缓存文件替换操作 ${index} 的 temp 与事务目标不匹配`);
+  }
+}
+
+function validateTransactionLog(log: unknown, logPath: string): TransactionLog {
+  if (!log || typeof log !== 'object') throw new Error('日志内容不是对象');
+  const candidate = log as Partial<TransactionLog>;
+  if (candidate.version !== 1) throw new Error('日志版本缺失或不受支持');
+  if (typeof candidate.id !== 'string' || !TRANSACTION_ID_PATTERN.test(candidate.id)) {
+    throw new Error('事务编号无效');
+  }
+  if (path.basename(logPath) !== `${candidate.id}.json`) {
+    throw new Error('日志文件名与事务编号不一致');
+  }
+  if (typeof candidate.startTime !== 'string' || !Number.isFinite(Date.parse(candidate.startTime))) {
+    throw new Error('事务开始时间无效');
+  }
+  if (!candidate.status || !TRANSACTION_STATUSES.has(candidate.status)) {
+    throw new Error('事务状态无效');
+  }
+  const roots = [
+    candidate.projectRoot,
+    candidate.projectRealRoot,
+    candidate.storeRoot,
+    candidate.storeRealRoot,
+  ];
+  if (roots.some((root) => !isNormalizedAbsolutePath(root))) {
+    throw new Error('项目或 Store 根目录无效');
+  }
+  if (
+    !Array.isArray(candidate.allowedProjectRoots) ||
+    !Array.isArray(candidate.allowedProjectRealRoots) ||
+    candidate.allowedProjectRoots.length === 0 ||
+    candidate.allowedProjectRoots.length !== candidate.allowedProjectRealRoots.length ||
+    candidate.allowedProjectRoots.some((root) => !isNormalizedAbsolutePath(root)) ||
+    candidate.allowedProjectRealRoots.some((root) => !isNormalizedAbsolutePath(root)) ||
+    !candidate.allowedProjectRoots.some((root) =>
+      transactionPathsEqual(root, candidate.projectRoot as string)
+    )
+  ) {
+    throw new Error('允许的项目根目录列表无效');
+  }
+  if (!Array.isArray(candidate.operations)) throw new Error('事务操作列表无效');
+
+  const validated = candidate as TransactionLog;
+  validated.operations.forEach((operation, index) =>
+    assertOperationValid(validated, operation, index)
+  );
+  return validated;
+}
+
+async function resolveThroughExistingAncestor(targetPath: string): Promise<string> {
+  const missingSegments: string[] = [];
+  let current = path.resolve(targetPath);
+  while (true) {
+    try {
+      await fs.lstat(current);
+      const realCurrent = await fs.realpath(current);
+      return path.resolve(realCurrent, ...missingSegments.reverse());
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      const parent = path.dirname(current);
+      if (parent === current) throw err;
+      missingSegments.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 function transactionPathsEqual(left: string, right: string): boolean {
   const resolvedLeft = path.resolve(left);
   const resolvedRight = path.resolve(right);
@@ -89,13 +323,22 @@ export class Transaction {
   /**
    * 创建新事务实例（需调用 begin() 开始）
    */
-  constructor(projectPath: string) {
+  constructor(projectRoot: string, storeRoot: string, allowedProjectRoots: string[] = [projectRoot]) {
     const id = generateTransactionId();
+    const resolvedProjectRoot = path.resolve(projectRoot);
+    const resolvedStoreRoot = path.resolve(storeRoot);
+    const resolvedAllowedRoots = [...new Set(allowedProjectRoots.map((root) => path.resolve(root)))];
     this.id = id;
     this.log = {
+      version: 1,
       id,
       startTime: new Date().toISOString(),
-      projectPath,
+      projectRoot: resolvedProjectRoot,
+      projectRealRoot: resolvedProjectRoot,
+      storeRoot: resolvedStoreRoot,
+      storeRealRoot: resolvedStoreRoot,
+      allowedProjectRoots: resolvedAllowedRoots,
+      allowedProjectRealRoots: [...resolvedAllowedRoots],
       operations: [],
       status: 'pending',
     };
@@ -120,6 +363,14 @@ export class Transaction {
    */
   async begin(): Promise<void> {
     const txDir = getTransactionDir();
+    const [projectRealRoot, storeRealRoot, allowedProjectRealRoots] = await Promise.all([
+      fs.realpath(this.log.projectRoot),
+      fs.realpath(this.log.storeRoot),
+      Promise.all(this.log.allowedProjectRoots.map((root) => fs.realpath(root))),
+    ]);
+    this.log.projectRealRoot = path.resolve(projectRealRoot);
+    this.log.storeRealRoot = path.resolve(storeRealRoot);
+    this.log.allowedProjectRealRoots = allowedProjectRealRoots.map((root) => path.resolve(root));
     await fs.mkdir(txDir, { recursive: true });
     await this.save();
   }
@@ -127,8 +378,12 @@ export class Transaction {
   /**
    * 静态方法：开始新事务
    */
-  static async start(projectPath: string): Promise<Transaction> {
-    const tx = new Transaction(projectPath);
+  static async start(
+    projectRoot: string,
+    storeRoot: string,
+    allowedProjectRoots: string[] = [projectRoot]
+  ): Promise<Transaction> {
+    const tx = new Transaction(projectRoot, storeRoot, allowedProjectRoots);
     await tx.begin();
     return tx;
   }
@@ -149,26 +404,43 @@ export class Transaction {
       }
     }
 
+    for (const stored of storedLogs) {
+      if (stored.log.status !== 'rolledback') continue;
+      try {
+        await fs.unlink(stored.logPath);
+        debug(`[transaction] 已回滚事务日志清理完成: transaction=${stored.log.id}`);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          warn(
+            `[transaction] 已回滚事务日志清理失败: transaction=${stored.log.id}, path=${stored.logPath}, message=${(err as Error).message}`
+          );
+        }
+      }
+    }
+
     const pending = storedLogs
-      .map((stored) => stored.log)
-      .filter((log) => log.status === 'pending');
+      .filter((stored) => stored.log.status === 'pending')
+      .sort((left, right) => right.log.startTime.localeCompare(left.log.startTime));
     if (pending.length === 0) return null;
-    const log = pending[0];
-    const logPath = getTransactionPath(log.id);
-    return Transaction.fromLog(log, logPath);
+    return Transaction.fromLog(pending[0].log, pending[0].logPath);
   }
 
   /**
    * 从日志恢复事务
    */
   static async recover(id: string): Promise<Transaction | null> {
+    if (!TRANSACTION_ID_PATTERN.test(id)) {
+      throw new Error(`事务编号无效: ${id}`);
+    }
     const logPath = getTransactionPath(id);
     try {
       const content = await fs.readFile(logPath, 'utf-8');
-      const log = JSON.parse(content) as TransactionLog;
+      const log = validateTransactionLog(JSON.parse(content) as unknown, logPath);
+      await Transaction.assertPhysicalRoots(log);
       return Transaction.fromLog(log, logPath);
-    } catch {
-      return null;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw new Error(`事务日志无法安全恢复: ${logPath}: ${(err as Error).message}`);
     }
   }
 
@@ -180,6 +452,42 @@ export class Transaction {
     return storedLogs.map((stored) => stored.log).filter((log) => log.status === 'pending');
   }
 
+  /** 所有非 link 命令在读取 Registry 前调用，避免旧备份覆盖后续命令的修改。 */
+  static async assertNoPendingTransactions(): Promise<void> {
+    const pending = await Transaction.getPendingTransactions();
+    if (pending.length === 0) return;
+    throw new Error(
+      `存在 ${pending.length} 个待恢复项目事务，请先运行 td link 完成恢复: ${pending
+        .map((log) => log.id.slice(0, 8))
+        .join(', ')}`
+    );
+  }
+
+  /**
+   * 在持有全局锁的写命令中恢复全部项目事务。
+   * 事务按开始时间从新到旧回滚，任何一项失败都会保留日志并阻止命令继续修改数据。
+   */
+  static async recoverPendingTransactions(): Promise<number> {
+    let recovered = 0;
+    while (true) {
+      const transaction = await Transaction.findPending();
+      if (!transaction) return recovered;
+      debug(
+        `[transaction] 命令前置恢复开始: transaction=${transaction.id}, project=${transaction.getProjectPath()}, recovered=${recovered}`
+      );
+      const errors = await transaction.rollback();
+      if (errors.length > 0) {
+        throw new Error(
+          `项目事务 ${transaction.id.slice(0, 8)} 恢复未完成: ${errors.join(' | ')}`
+        );
+      }
+      recovered++;
+      debug(
+        `[transaction] 命令前置恢复完成: transaction=${transaction.id}, project=${transaction.getProjectPath()}, recovered=${recovered}`
+      );
+    }
+  }
+
   private static async readStoredLogs(): Promise<StoredTransactionLog[]> {
     const txDir = getTransactionDir();
     const logs: StoredTransactionLog[] = [];
@@ -188,26 +496,80 @@ export class Transaction {
       const files = await fs.readdir(txDir);
       for (const file of files) {
         if (!file.endsWith('.json')) continue;
+        const logPath = path.join(txDir, file);
         try {
-          const content = await fs.readFile(path.join(txDir, file), 'utf-8');
-          const log = JSON.parse(content) as TransactionLog;
-          logs.push({ log, logPath: path.join(txDir, file) });
-        } catch {
-          // 忽略损坏的日志文件
+          const content = await fs.readFile(logPath, 'utf-8');
+          const log = validateTransactionLog(JSON.parse(content) as unknown, logPath);
+          await Transaction.assertPhysicalRoots(log);
+          logs.push({ log, logPath });
+        } catch (err) {
+          throw new Error(`事务日志损坏或不可安全恢复: ${logPath}: ${(err as Error).message}`);
         }
       }
-    } catch {
-      // 目录不存在
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw err;
     }
 
     return logs;
+  }
+
+  private static async assertPhysicalRoots(log: TransactionLog): Promise<void> {
+    const [projectRealRoot, storeRealRoot, allowedProjectRealRoots] = await Promise.all([
+      fs.realpath(log.projectRoot),
+      fs.realpath(log.storeRoot),
+      Promise.all(log.allowedProjectRoots.map((root) => fs.realpath(root))),
+    ]);
+    if (!transactionPathsEqual(projectRealRoot, log.projectRealRoot)) {
+      throw new Error(`项目根目录物理位置发生变化: ${log.projectRoot}`);
+    }
+    if (!transactionPathsEqual(storeRealRoot, log.storeRealRoot)) {
+      throw new Error(`Store 根目录物理位置发生变化: ${log.storeRoot}`);
+    }
+    for (let index = 0; index < allowedProjectRealRoots.length; index++) {
+      if (!transactionPathsEqual(allowedProjectRealRoots[index], log.allowedProjectRealRoots[index])) {
+        throw new Error(`允许的项目根目录物理位置发生变化: ${log.allowedProjectRoots[index]}`);
+      }
+    }
+  }
+
+  private async assertOperationPhysicalBoundaries(op: Operation, index: number): Promise<void> {
+    const registryTarget = transactionPathsEqual(op.target, getRegistryPath());
+    const targetParentRealPath = await resolveThroughExistingAncestor(path.dirname(op.target));
+    if (registryTarget) {
+      const registryParentRealPath = await fs.realpath(path.dirname(getRegistryPath()));
+      if (!transactionPathsEqual(targetParentRealPath, registryParentRealPath)) {
+        throw new Error(`操作 ${index} 的 Registry 父目录物理位置发生变化`);
+      }
+    } else {
+      const rootIndex = this.log.allowedProjectRoots.findIndex((root) =>
+        isPathInside(root, op.target, false)
+      );
+      if (
+        rootIndex < 0 ||
+        !isPathInside(this.log.allowedProjectRealRoots[rootIndex], targetParentRealPath, true)
+      ) {
+        throw new Error(`操作 ${index} 的目标父目录越出项目物理范围: ${op.target}`);
+      }
+    }
+
+    if (op.type === 'materialize' && op.source) {
+      const sourceRealPath = await fs.realpath(op.source);
+      if (!isPathInside(this.log.storeRealRoot, sourceRealPath, false)) {
+        throw new Error(`物化操作 ${index} 的来源越出 Store 物理范围: ${op.source}`);
+      }
+    }
   }
 
   /**
    * 记录操作（执行前调用）
    */
   async recordOperation(op: Omit<Operation, 'completed'>): Promise<number> {
-    const operationIndex = this.log.operations.push({ ...op, completed: false }) - 1;
+    const operationIndex = this.log.operations.length;
+    const operation: Operation = { ...op, completed: false };
+    assertOperationValid(this.log, operation, operationIndex);
+    await this.assertOperationPhysicalBoundaries(operation, operationIndex);
+    this.log.operations.push(operation);
     await this.save();
     return operationIndex;
   }
@@ -219,18 +581,72 @@ export class Transaction {
    * @param source 来源路径（可选）
    */
   async recordOp(type: OperationType, target: string, source?: string): Promise<void> {
-    let targetExisted: boolean | undefined;
-    if (type === 'link') {
+    throw new Error(
+      `事务简化记录接口已停止使用: type=${type}, target=${target}, source=${source ?? 'none'}；请使用带备份关系校验的事务接口`
+    );
+  }
+
+  /**
+   * 在重建库链接前备份原项目路径。
+   * 操作会先持久化，再移动原路径；进程在任意阶段中断时都能根据日志恢复。
+   */
+  async preparePathReplacement(target: string, source?: string): Promise<void> {
+    await this.prepareReplacementBackup('replace-path', target, source, 'path');
+  }
+
+  /** 在写入 Registry 等关键文件前备份原文件，使文件与项目目录共用同一事务。 */
+  async prepareFileReplacement(target: string, source?: string): Promise<void> {
+    await this.prepareReplacementBackup('replace-file', target, source, 'file');
+  }
+
+  private async prepareReplacementBackup(
+    type: 'replace-path' | 'replace-file',
+    target: string,
+    source: string | undefined,
+    artifactKind: 'path' | 'file'
+  ): Promise<void> {
+    let targetExisted = false;
+    try {
+      await fs.lstat(target);
+      targetExisted = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+
+    const operationNumber = this.log.operations.length;
+    const backup = targetExisted
+      ? path.join(
+          path.dirname(target),
+          `.${path.basename(target)}.tanmi-dock-${this.id}-${operationNumber}-${artifactKind}-backup`
+        )
+      : undefined;
+    if (backup) {
       try {
-        lstatSync(target);
-        targetExisted = true;
+        await fs.lstat(backup);
+        throw new Error(`路径替换备份已经存在，拒绝覆盖: ${backup}`);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-        targetExisted = false;
       }
     }
-    this.log.operations.push({ type, target, source, targetExisted, completed: true });
-    await this.save();
+
+    const operationIndex = await this.recordOperation({
+      type,
+      target,
+      source,
+      backup,
+      targetExisted,
+    });
+    debug(
+      `[transaction] 替换操作已登记: transaction=${this.id}, operation=${operationIndex}, type=${type}, target=${target}, source=${source ?? 'none'}, targetExisted=${targetExisted}, backup=${backup ?? 'none'}, state=prepared`
+    );
+
+    if (backup) {
+      await fs.rename(target, backup);
+      debug(
+        `[transaction] 原目标已备份: transaction=${this.id}, operation=${operationIndex}, type=${type}, target=${target}, backup=${backup}, state=backed-up`
+      );
+    }
+    await this.markCompleted(operationIndex);
   }
 
   /**
@@ -272,13 +688,26 @@ export class Transaction {
   }
 
   /**
-   * 清理已经提交事务遗留的物化备份。此阶段只删除事务专属产物，
-   * 不再回滚项目目录，因此进程中断后可以安全重试。
+   * 清理已经提交事务遗留的目录物化和文件替换产物。
+   * 此阶段不再回滚项目内容，因此进程中断后可以安全重试。
    */
   private async finalizeCommitted(): Promise<string[]> {
     const errors: string[] = [];
-    for (const op of this.log.operations) {
-      if (op.type !== 'materialize') continue;
+    for (let index = 0; index < this.log.operations.length; index++) {
+      const op = this.log.operations[index];
+      if (
+        op.type !== 'materialize' &&
+        op.type !== 'replace-file' &&
+        op.type !== 'replace-path'
+      ) {
+        continue;
+      }
+      try {
+        await this.assertOperationPhysicalBoundaries(op, index);
+      } catch (err) {
+        errors.push(`事务产物边界验证失败: ${(err as Error).message}`);
+        continue;
+      }
       for (const artifact of [op.backup, op.temp]) {
         if (!artifact) continue;
         try {
@@ -317,17 +746,38 @@ export class Transaction {
     }
 
     const errors: string[] = [];
+    debug(
+      `[transaction] 回滚开始: transaction=${this.id}, state=${this.log.status}, operations=${this.log.operations.length}, project=${this.log.projectRoot}, store=${this.log.storeRoot}`
+    );
 
     // 逆序回滚已完成的操作
     for (let i = this.log.operations.length - 1; i >= 0; i--) {
       const op = this.log.operations[i];
-      // materialize 在替换链接前就持久化，进程可能在标记完成前中断。
-      if (!op.completed && op.type !== 'materialize') continue;
+      // 目录物化和文件替换都在修改前持久化，进程可能在标记完成前中断。
+      if (
+        !op.completed &&
+        op.type !== 'materialize' &&
+        op.type !== 'replace-file' &&
+        op.type !== 'replace-path'
+      ) {
+        continue;
+      }
 
       try {
+        debug(
+          `[transaction] 回滚操作开始: transaction=${this.id}, operation=${i}, type=${op.type}, target=${op.target}, source=${op.source ?? 'none'}, state=restoring`
+        );
+        await this.assertOperationPhysicalBoundaries(op, i);
         await this.rollbackOperation(op);
+        debug(
+          `[transaction] 回滚操作完成: transaction=${this.id}, operation=${i}, type=${op.type}, target=${op.target}, state=restored`
+        );
       } catch (err) {
-        errors.push(`回滚操作 ${op.type} (${op.target}) 失败: ${(err as Error).message}`);
+        const message = `回滚操作 ${op.type} (${op.target}) 失败: ${(err as Error).message}`;
+        errors.push(message);
+        warn(
+          `[transaction] 回滚操作失败: transaction=${this.id}, operation=${i}, type=${op.type}, target=${op.target}, source=${op.source ?? 'none'}, state=failed, message=${(err as Error).message}`
+        );
       }
     }
 
@@ -338,10 +788,19 @@ export class Transaction {
     if (errors.length === 0) {
       try {
         await fs.unlink(this.logPath);
-      } catch {
-        // 忽略
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          errors.push(`删除已回滚事务日志失败: ${(err as Error).message}`);
+          warn(
+            `[transaction] 已回滚事务日志删除失败: transaction=${this.id}, path=${this.logPath}, state=rolledback, message=${(err as Error).message}`
+          );
+        }
       }
     }
+
+    debug(
+      `[transaction] 回滚结束: transaction=${this.id}, state=${this.log.status}, restored=${this.log.operations.length - errors.length}, errors=${errors.length}`
+    );
 
     return errors;
   }
@@ -357,22 +816,23 @@ export class Transaction {
           debug(`[transaction] 新建链接容器回滚完成: transaction=${this.id}, target=${op.target}`);
           break;
         }
+        if (!op.backup) {
+          throw new Error(
+            '旧版链接事务没有原路径备份，无法安全自动恢复；请保留现场并运行 td check'
+          );
+        }
         // 删除创建的符号链接
         try {
           const stat = await fs.lstat(op.target);
           if (stat.isSymbolicLink()) {
             await fs.unlink(op.target);
           }
-        } catch {
-          // 链接不存在
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
         }
         // 如果有备份，恢复
         if (op.backup) {
-          try {
-            await fs.rename(op.backup, op.target);
-          } catch {
-            // 备份不存在
-          }
+          await fs.rename(op.backup, op.target);
         }
         break;
 
@@ -384,37 +844,25 @@ export class Transaction {
         break;
 
       case 'move':
-      case 'absorb':
         // 移动操作的回滚：移回原位置
         if (op.source) {
-          try {
-            await fs.rename(op.target, op.source);
-          } catch {
-            // 目标可能不存在或已被修改
-          }
+          await fs.rename(op.target, op.source);
         }
         break;
 
+      case 'absorb':
+        throw new Error(
+          '旧版整目录吸收事务无法安全自动恢复；Store 可能包含原有平台，请保留现场并运行 td check'
+        );
+
       case 'replace':
-        // replace 删除了原目录并创建了链接，回滚时删除链接
-        // 注意：原目录已被删除，无法完全恢复
-        try {
-          const stat = await fs.lstat(op.target);
-          if (stat.isSymbolicLink()) {
-            await fs.unlink(op.target);
-          }
-        } catch {
-          // 链接不存在
-        }
-        break;
+        throw new Error(
+          '旧版替换事务没有原目录备份，无法安全自动恢复；请保留现场并运行 td check'
+        );
 
       case 'download':
         // download 创建了新目录，回滚时删除
-        try {
-          await fs.rm(op.target, { recursive: true, force: true });
-        } catch {
-          // 目录不存在
-        }
+        await fs.rm(op.target, { recursive: true, force: true });
         break;
 
       case 'materialize': {
@@ -461,6 +909,78 @@ export class Transaction {
         }
         break;
       }
+
+      case 'replace-file': {
+        const backupExists = op.backup
+          ? await fs
+              .lstat(op.backup)
+              .then(() => true)
+              .catch(() => false)
+          : false;
+
+        if (backupExists && op.backup) {
+          await fs.rm(op.target, { recursive: true, force: true });
+          await fs.rename(op.backup, op.target);
+          debug(
+            `[transaction] 文件替换回滚完成: transaction=${this.id}, target=${op.target}, restored=backup`
+          );
+        } else if (op.targetExisted === false) {
+          await fs.rm(op.target, { recursive: true, force: true });
+          debug(
+            `[transaction] 新建文件回滚完成: transaction=${this.id}, target=${op.target}, restored=removed`
+          );
+        } else {
+          const targetExists = await fs
+            .lstat(op.target)
+            .then(() => true)
+            .catch(() => false);
+          if (!targetExists) {
+            throw new Error(`原文件和事务备份均不存在: ${op.target}`);
+          }
+          debug(
+            `[transaction] 文件替换尚未备份: transaction=${this.id}, target=${op.target}, restored=original-present`
+          );
+        }
+
+        if (op.temp) {
+          await fs.rm(op.temp, { recursive: true, force: true });
+        }
+        break;
+      }
+
+      case 'replace-path': {
+        const backupExists = op.backup
+          ? await fs
+              .lstat(op.backup)
+              .then(() => true)
+              .catch(() => false)
+          : false;
+
+        if (backupExists && op.backup) {
+          await fs.rm(op.target, { recursive: true, force: true });
+          await fs.rename(op.backup, op.target);
+          debug(
+            `[transaction] 项目路径恢复完成: transaction=${this.id}, target=${op.target}, restored=backup`
+          );
+        } else if (op.targetExisted === false) {
+          await fs.rm(op.target, { recursive: true, force: true });
+          debug(
+            `[transaction] 新建项目路径回滚完成: transaction=${this.id}, target=${op.target}, restored=removed`
+          );
+        } else {
+          const targetExists = await fs
+            .lstat(op.target)
+            .then(() => true)
+            .catch(() => false);
+          if (!targetExists || op.completed) {
+            throw new Error(`原项目路径的事务备份无法恢复: ${op.target}`);
+          }
+          debug(
+            `[transaction] 路径替换尚未备份: transaction=${this.id}, target=${op.target}, restored=original-present`
+          );
+        }
+        break;
+      }
     }
   }
 
@@ -503,7 +1023,7 @@ export class Transaction {
    * 获取项目路径
    */
   getProjectPath(): string {
-    return this.log.projectPath;
+    return this.log.projectRoot;
   }
 }
 

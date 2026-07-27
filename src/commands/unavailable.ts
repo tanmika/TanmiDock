@@ -2,6 +2,7 @@ import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
 import { getBaseKeyForCodepac, KNOWN_PLATFORM_VALUES } from '../core/platform.js';
 import { getRegistry } from '../core/registry.js';
+import { withGlobalLock } from '../utils/global-lock.js';
 import { resolveProjectRootPath } from '../core/parser.js';
 import { collectProjectDependencyGraph } from './link.js';
 import {
@@ -217,7 +218,7 @@ export async function listUnavailableRules(): Promise<void> {
   await ensureInitialized();
   const projectRoot = await resolveProjectRootOrThrow();
   const registry = getRegistry();
-  await registry.load();
+  await registry.load({ migrate: false, recoverStoreImports: false });
 
   const dependencies = await collectProjectDependencyChoices(projectRoot);
   const rules = collectRelevantRules(dependencies);
@@ -244,14 +245,14 @@ export function createUnavailableCommand(): Command {
     .command('add')
     .description('交互式添加平台缺失规则')
     .action(async () => {
-      await addUnavailableInteractive();
+      await withGlobalLock(() => addUnavailableInteractive());
     });
 
   command
     .command('remove')
     .description('交互式移除平台缺失规则')
     .action(async () => {
-      await removeUnavailableInteractive();
+      await withGlobalLock(() => removeUnavailableInteractive());
     });
 
   command

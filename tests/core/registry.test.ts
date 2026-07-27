@@ -10,6 +10,8 @@ vi.mock('fs/promises', () => ({
     open: vi.fn(),
     rename: vi.fn(),
     rm: vi.fn(),
+    readdir: vi.fn(),
+    realpath: vi.fn(),
   },
 }));
 
@@ -32,6 +34,8 @@ describe('registry', () => {
     open: ReturnType<typeof vi.fn>;
     rename: ReturnType<typeof vi.fn>;
     rm: ReturnType<typeof vi.fn>;
+    readdir: ReturnType<typeof vi.fn>;
+    realpath: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(async () => {
@@ -45,7 +49,11 @@ describe('registry', () => {
     fsMock.open.mockReset();
     fsMock.rename.mockReset();
     fsMock.rm.mockReset();
+    fsMock.readdir.mockReset();
+    fsMock.realpath.mockReset();
     fsMock.rm.mockResolvedValue(undefined);
+    fsMock.readdir.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+    fsMock.realpath.mockImplementation(async (target: string) => target);
     fsMock.open.mockResolvedValue({
       writeFile: fsMock.writeFile,
       sync: vi.fn().mockResolvedValue(undefined),
@@ -66,7 +74,7 @@ describe('registry', () => {
     });
 
     it('should load empty registry when file not exists', async () => {
-      fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+      fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
@@ -98,6 +106,80 @@ describe('registry', () => {
       await registry.load();
 
       expect(registry.listProjects()).toHaveLength(1);
+    });
+
+    it('should preserve a malformed Registry file and stop loading', async () => {
+      fsMock.readFile.mockResolvedValue('{invalid-json');
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+
+      await expect(registry.load()).rejects.toThrow('Registry 无法安全加载');
+      expect(fsMock.writeFile).not.toHaveBeenCalled();
+      expect(fsMock.rename).not.toHaveBeenCalled();
+      expect(registry.isLoaded()).toBe(false);
+    });
+
+    it('should preserve Registry data when the file cannot be read', async () => {
+      fsMock.readFile.mockRejectedValue(
+        Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+
+      await expect(registry.load()).rejects.toThrow('permission denied');
+      expect(fsMock.writeFile).not.toHaveBeenCalled();
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('should reject Registry collections with an invalid structure', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({ version: '1.0.0', projects: [], libraries: {}, stores: {} })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+
+      await expect(registry.load()).rejects.toThrow('Registry 字段 projects 必须是对象');
+      expect(fsMock.writeFile).not.toHaveBeenCalled();
+    });
+
+    it('should block Registry loading while a project transaction is pending', async () => {
+      const pendingLog = {
+        version: 1,
+        id: 'pending-project-write',
+        startTime: '2026-07-24T00:00:00.000Z',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/mock/store',
+        storeRealRoot: '/mock/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
+        operations: [],
+        status: 'pending',
+      };
+      fsMock.readdir.mockImplementation(async (target: string) => {
+        if (target.endsWith('/transactions')) return [`${pendingLog.id}.json`];
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      });
+      fsMock.readFile.mockImplementation(async (target: string) => {
+        if (target.endsWith(`${pendingLog.id}.json`)) return JSON.stringify(pendingLog);
+        return JSON.stringify({ version: '1.0.0', projects: {}, libraries: {}, stores: {} });
+      });
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+
+      await expect(
+        registry.load({
+          migrate: false,
+          recoverStoreImports: false,
+          recoverProjectTransactions: false,
+        })
+      ).rejects.toThrow('待恢复项目事务');
+      expect(fsMock.writeFile).not.toHaveBeenCalled();
+      expect(registry.isLoaded()).toBe(false);
     });
 
     it('should defer migrations during read-only load and apply them on a later normal load', async () => {
@@ -157,7 +239,7 @@ describe('registry', () => {
     });
 
     it('should save registry', async () => {
-      fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+      fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
       fsMock.writeFile.mockResolvedValue(undefined);
 
       const { getRegistry } = await import('../../src/core/registry.js');
@@ -208,9 +290,253 @@ describe('registry', () => {
       expect(registry.getStore('mylib:commit1:macOS')?.size).toBe(10);
     });
 
+    it('persists imported stores and libraries without saving pending project changes', async () => {
+      const diskRegistry = {
+        version: '1.0.0',
+        projects: {},
+        libraries: {},
+        stores: {},
+        manualUnavailablePlatforms: {},
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(diskRegistry));
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      registry.addProject({
+        path: '/pending-project',
+        configPath: '3rdparty/codepac-dep.json',
+        lastLinked: '2026-01-01',
+        platforms: ['macOS'],
+        dependencies: [],
+      });
+
+      await registry.mergeImportedStoresAtomically(
+        [
+          {
+            libName: 'mylib',
+            commit: 'commit1',
+            platform: 'macOS',
+            branch: 'main',
+            url: '',
+            size: 10,
+            usedBy: [],
+            unlinkedAt: 100,
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+          },
+        ],
+        [
+          {
+            libName: 'mylib',
+            commit: 'commit1',
+            branch: 'main',
+            url: '',
+            platforms: ['macOS'],
+            size: 10,
+            isGeneral: false,
+            referencedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+          },
+        ]
+      );
+
+      const persistedCall = fsMock.writeFile.mock.calls.at(-1);
+      const persisted = JSON.parse(String(persistedCall?.[0]));
+      expect(persisted.projects).toEqual({});
+      expect(persisted.stores['mylib:commit1:macOS']).toMatchObject({
+        usedBy: [],
+        unlinkedAt: 100,
+      });
+      expect(persisted.libraries['mylib:commit1']).toMatchObject({
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      expect(registry.getProjectByPath('/pending-project')).toBeDefined();
+    });
+
+    it('merges imported stores into registry data that predates reference arrays', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {
+            'mylib:commit1': {
+              libName: 'mylib',
+              commit: 'commit1',
+              branch: 'main',
+              url: '',
+              platforms: ['macOS'],
+              size: 10,
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+          stores: {
+            'mylib:commit1:macOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 10,
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+          manualUnavailablePlatforms: {},
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+
+      await expect(
+        registry.mergeImportedStoresAtomically(
+          [
+            {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 12,
+              usedBy: [],
+              createdAt: '2026-01-02',
+              lastAccess: '2026-01-02',
+            },
+          ],
+          [
+            {
+              libName: 'mylib',
+              commit: 'commit1',
+              branch: 'main',
+              url: '',
+              platforms: ['macOS'],
+              size: 12,
+              isGeneral: false,
+              referencedBy: [],
+              createdAt: '2026-01-02',
+              lastAccess: '2026-01-02',
+            },
+          ]
+        )
+      ).resolves.toBeUndefined();
+
+      expect(registry.getStore('mylib:commit1:macOS')?.usedBy).toEqual([]);
+      expect(registry.getLibrary('mylib:commit1')?.referencedBy).toEqual([]);
+    });
+
+    it('preserves disk Registry and memory state when an import merge sees invalid structure', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {},
+          manualUnavailablePlatforms: {},
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      fsMock.writeFile.mockClear();
+      fsMock.readFile.mockResolvedValueOnce(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: [],
+          libraries: {},
+          stores: {},
+        })
+      );
+
+      await expect(
+        registry.mergeImportedStoresAtomically(
+          [
+            {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 12,
+              usedBy: [],
+              createdAt: '2026-01-02',
+              lastAccess: '2026-01-02',
+            },
+          ],
+          []
+        )
+      ).rejects.toThrow('Registry 字段 projects 必须是对象');
+
+      expect(fsMock.writeFile).not.toHaveBeenCalled();
+      expect(registry.getStore('mylib:commit1:macOS')).toBeUndefined();
+    });
+
+    it('rebuilds library platforms and size from all stores after independent imports', async () => {
+      let persisted = JSON.stringify({
+        version: '1.0.0',
+        projects: {},
+        libraries: {},
+        stores: {},
+        manualUnavailablePlatforms: {},
+      });
+      fsMock.readFile.mockImplementation(async () => persisted);
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      const makeEntry = (platform: string, size: number) => ({
+        libName: 'mylib',
+        commit: 'commit1',
+        platform,
+        branch: 'main',
+        url: '',
+        size,
+        usedBy: [],
+        createdAt: '2026-01-01',
+        lastAccess: '2026-01-01',
+      });
+      const makeLibrary = (platform: string, size: number) => ({
+        libName: 'mylib',
+        commit: 'commit1',
+        branch: 'main',
+        url: '',
+        platforms: [platform],
+        size,
+        isGeneral: false,
+        referencedBy: [],
+        createdAt: '2026-01-01',
+        lastAccess: '2026-01-01',
+      });
+
+      await registry.mergeImportedStoresAtomically(
+        [makeEntry('macOS', 10), makeEntry('_shared', 3)],
+        [makeLibrary('macOS', 13)]
+      );
+      persisted = String(fsMock.writeFile.mock.calls.at(-1)?.[0]);
+      await registry.mergeImportedStoresAtomically(
+        [makeEntry('iOS', 20), makeEntry('_shared', 3)],
+        [makeLibrary('iOS', 23)]
+      );
+
+      const library = registry.getLibrary('mylib:commit1');
+      expect(library?.platforms).toEqual(['iOS', 'macOS']);
+      expect(library?.size).toBe(33);
+      const diskRegistry = JSON.parse(String(fsMock.writeFile.mock.calls.at(-1)?.[0]));
+      expect(diskRegistry.libraries['mylib:commit1']).toMatchObject({
+        platforms: ['iOS', 'macOS'],
+        size: 33,
+        isGeneral: false,
+      });
+    });
+
     describe('hashPath', () => {
       it('should generate consistent hash for same path', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -222,7 +548,7 @@ describe('registry', () => {
       });
 
       it('should generate different hash for different paths', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -234,7 +560,7 @@ describe('registry', () => {
       });
 
       it('should return 12-char hash', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -247,7 +573,7 @@ describe('registry', () => {
 
     describe('getLibraryKey', () => {
       it('should combine libName and commit', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -260,7 +586,7 @@ describe('registry', () => {
 
     describe('project operations', () => {
       it('should add and get project', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -281,7 +607,7 @@ describe('registry', () => {
       });
 
       it('should get project by path', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -301,7 +627,7 @@ describe('registry', () => {
       });
 
       it('should update project', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -324,7 +650,7 @@ describe('registry', () => {
       });
 
       it('should list all projects', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -352,7 +678,7 @@ describe('registry', () => {
 
     describe('library operations', () => {
       it('should add and get library', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -377,7 +703,7 @@ describe('registry', () => {
       });
 
       it('should update library', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -403,7 +729,7 @@ describe('registry', () => {
       });
 
       it('should remove library', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -428,7 +754,7 @@ describe('registry', () => {
       });
 
       it('should list all libraries', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -464,7 +790,7 @@ describe('registry', () => {
 
     describe('reference operations', () => {
       it('should add reference to StoreEntry', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -492,7 +818,7 @@ describe('registry', () => {
       });
 
       it('should not add duplicate reference to StoreEntry', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -519,7 +845,7 @@ describe('registry', () => {
       });
 
       it('should remove reference from StoreEntry and set unlinkedAt', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -547,7 +873,7 @@ describe('registry', () => {
       });
 
       it('should get unreferenced libraries', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -584,7 +910,7 @@ describe('registry', () => {
 
     describe('removeProject', () => {
       it('should remove project and its StoreEntry references', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -655,7 +981,7 @@ describe('registry', () => {
 
     describe('getStoreKey', () => {
       it('should combine libName, commit and platform', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -668,7 +994,7 @@ describe('registry', () => {
 
     describe('store operations', () => {
       it('should add and get store entry', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -693,7 +1019,7 @@ describe('registry', () => {
       });
 
       it('should update store entry', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -719,7 +1045,7 @@ describe('registry', () => {
       });
 
       it('should remove store entry', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -744,7 +1070,7 @@ describe('registry', () => {
       });
 
       it('should list all store entries', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -778,7 +1104,7 @@ describe('registry', () => {
       });
 
       it('should get library platforms from store entries', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -840,7 +1166,7 @@ describe('registry', () => {
       });
 
       it('should return empty array for non-existent library', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -851,7 +1177,7 @@ describe('registry', () => {
       });
 
       it('should get unreferenced store entries', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -888,7 +1214,7 @@ describe('registry', () => {
 
     describe('store reference operations', () => {
       it('should add reference and clear unlinkedAt', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -916,7 +1242,7 @@ describe('registry', () => {
       });
 
       it('should not add duplicate reference', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -943,7 +1269,7 @@ describe('registry', () => {
       });
 
       it('should remove reference and set unlinkedAt when empty', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -971,7 +1297,7 @@ describe('registry', () => {
       });
 
       it('should not overwrite existing unlinkedAt', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -998,8 +1324,65 @@ describe('registry', () => {
         expect(entry?.unlinkedAt).toBe(existingUnlinkedAt);
       });
 
+      it('replaces every project Store reference from one complete desired set', async () => {
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+
+        const { getRegistry } = await import('../../src/core/registry.js');
+        const registry = getRegistry();
+        await registry.load();
+        const projectHash = 'project-hash-replace';
+        for (const platform of ['macOS', 'iOS', 'wasm']) {
+          registry.addStore({
+            libName: 'mylib',
+            commit: 'abc123',
+            platform,
+            branch: 'main',
+            url: 'https://github.com/test/mylib.git',
+            size: 1000,
+            usedBy: platform === 'macOS' || platform === 'iOS' ? [projectHash] : [],
+            createdAt: '2026-01-05',
+            lastAccess: '2026-01-05',
+          });
+        }
+        const wasmKey = registry.getStoreKey('mylib', 'abc123', 'wasm');
+
+        const result = registry.replaceProjectReferences(projectHash, [wasmKey]);
+
+        expect(result.added).toEqual([wasmKey]);
+        expect(result.removed).toEqual([
+          registry.getStoreKey('mylib', 'abc123', 'macOS'),
+          registry.getStoreKey('mylib', 'abc123', 'iOS'),
+        ]);
+        expect(registry.getProjectStoreKeys(projectHash)).toEqual([wasmKey]);
+      });
+
+      it('does not change references when a desired Store entry is missing', async () => {
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+
+        const { getRegistry } = await import('../../src/core/registry.js');
+        const registry = getRegistry();
+        await registry.load();
+        const projectHash = 'project-hash-missing';
+        registry.addStore({
+          libName: 'mylib',
+          commit: 'abc123',
+          platform: 'macOS',
+          branch: 'main',
+          url: 'https://github.com/test/mylib.git',
+          size: 1000,
+          usedBy: [projectHash],
+          createdAt: '2026-01-05',
+          lastAccess: '2026-01-05',
+        });
+
+        expect(() =>
+          registry.replaceProjectReferences(projectHash, ['mylib:abc123:wasm'])
+        ).toThrow('项目引用对应的 Store 条目不存在');
+        expect(registry.getProjectStoreKeys(projectHash)).toEqual(['mylib:abc123:macOS']);
+      });
+
       it('should remove references from all platforms when unlink (multi-platform scenario)', async () => {
-        fsMock.readFile.mockRejectedValue(new Error('ENOENT'));
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
@@ -1043,6 +1426,98 @@ describe('registry', () => {
           expect(entry?.usedBy).toHaveLength(0);
           expect(entry?.unlinkedAt).toBeDefined();
         }
+      });
+    });
+
+    describe('stale project and reference cleanup', () => {
+      async function createReferencedProject() {
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+        const { getRegistry } = await import('../../src/core/registry.js');
+        const registry = getRegistry();
+        await registry.load();
+        const projectPath = '/Volumes/offline/project-a';
+        const projectHash = registry.hashPath(projectPath);
+        registry.addProject({
+          path: projectPath,
+          configPath: 'codepac-dep.json',
+          lastLinked: '2026-07-24',
+          platforms: ['wasm'],
+          dependencies: [
+            {
+              libName: 'libA',
+              commit: 'commit-a',
+              platform: 'wasm',
+              linkedPath: '3rdparty/libA',
+            },
+          ],
+        });
+        registry.addStore({
+          libName: 'libA',
+          commit: 'commit-a',
+          platform: 'wasm',
+          branch: 'main',
+          url: 'https://example.com/libA.git',
+          size: 1024,
+          usedBy: [projectHash],
+          createdAt: '2026-07-24',
+          lastAccess: '2026-07-24',
+        });
+        return { registry, projectHash, projectPath };
+      }
+
+      it('removes a project only when its directory is explicitly missing', async () => {
+        const { registry, projectHash } = await createReferencedProject();
+        fsMock.access.mockRejectedValueOnce(
+          Object.assign(new Error('directory not found'), { code: 'ENOENT' })
+        );
+
+        await expect(registry.cleanStaleProjects()).resolves.toEqual([projectHash]);
+
+        expect(registry.getProject(projectHash)).toBeUndefined();
+      });
+
+      it('preserves a project when its directory cannot be accessed', async () => {
+        const { registry, projectHash, projectPath } = await createReferencedProject();
+        const logger = await import('../../src/utils/logger.js');
+        const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        fsMock.access.mockRejectedValueOnce(
+          Object.assign(new Error('permission denied'), { code: 'EACCES' })
+        );
+
+        await expect(registry.cleanStaleProjects()).resolves.toEqual([]);
+
+        expect(registry.getProject(projectHash)).toBeDefined();
+        expect(warning).toHaveBeenCalledWith(
+          expect.stringContaining(
+            `project=${projectHash}, path=${projectPath}, code=EACCES, message=permission denied`
+          )
+        );
+      });
+
+      it('preserves Store references when the project directory is temporarily unavailable', async () => {
+        const { registry, projectHash } = await createReferencedProject();
+        fsMock.access.mockRejectedValueOnce(
+          Object.assign(new Error('volume is offline'), { code: 'EIO' })
+        );
+
+        await expect(registry.cleanStaleReferences()).resolves.toBe(0);
+
+        const entry = registry.getStore('libA:commit-a:wasm');
+        expect(entry?.usedBy).toEqual([projectHash]);
+        expect(entry?.unlinkedAt).toBeUndefined();
+      });
+
+      it('removes Store references when a project path component is not a directory', async () => {
+        const { registry } = await createReferencedProject();
+        fsMock.access.mockRejectedValueOnce(
+          Object.assign(new Error('not a directory'), { code: 'ENOTDIR' })
+        );
+
+        await expect(registry.cleanStaleReferences()).resolves.toBe(1);
+
+        const entry = registry.getStore('libA:commit-a:wasm');
+        expect(entry?.usedBy).toEqual([]);
+        expect(entry?.unlinkedAt).toEqual(expect.any(Number));
       });
     });
   });
