@@ -39,6 +39,11 @@ import {
   type StoreReplacementTarget,
 } from './store-replacement-journal.js';
 import {
+  StoreLayoutConversionJournal,
+  type StoreLayoutConversionJournalData,
+  type StoreLayoutConversionTarget,
+} from './store-layout-conversion-journal.js';
+import {
   classifyIntegrityVersion,
   findUnknownIntegrityStores,
 } from './store-integrity.js';
@@ -72,16 +77,32 @@ interface StoreImportServiceOptions {
   journalDir?: string;
 }
 
-interface GeneralImportResult {
+export interface GeneralImportResult {
   sharedPath: string;
   added: boolean;
   nestedLibraries: NestedAbsorbInfo[];
+}
+
+export interface StoreLayoutConversionResult extends GeneralImportResult {
+  /** 外层项目事务提交后清理旧布局备份。 */
+  finalize(): Promise<void>;
+  /** 外层项目事务恢复 Registry 后恢复旧 Store 布局。 */
+  rollback(): Promise<void>;
 }
 
 interface GeneralImportValidation {
   requestedReplacementTargets: Set<string>;
   generalEntry?: StoreEntry;
   reuseLegacyGeneral: boolean;
+}
+
+interface StoreLayoutConversionPlan {
+  root: PhysicalStoreRoot;
+  commitRoot: string;
+  sourcePath: string;
+  oldEntries: StoreEntry[];
+  oldLibrary: LibraryInfo | null;
+  targets: StoreLayoutConversionTarget[];
 }
 
 type StoreImportAncestry = ReadonlySet<string>;
@@ -571,6 +592,264 @@ export class StoreImportService {
 
   async importGeneral(options: StoreImportOptions): Promise<GeneralImportResult> {
     return this.importGeneralWithAncestry(options, new Set());
+  }
+
+  /**
+   * 将已登记的具体平台布局转换为 General。普通 importGeneral 继续拒绝类型冲突；
+   * 只有已经迁移全部项目链接和项目登记的调用方可以进入此专用事务。
+   */
+  async convertPlatformLayoutToGeneral(
+    options: StoreImportOptions,
+    migratedProjectHashes: string[]
+  ): Promise<StoreLayoutConversionResult> {
+    await this.planPlatformLayoutConversion(options, migratedProjectHashes);
+    // 同一提交的旧平台布局在首次导入时已经处理嵌套内容；这里仅修正父库布局，
+    // 避免项目事务回滚时撤销嵌套登记却保留已经独立提交的嵌套 Store 内容。
+    return this.serializeImport(options, () =>
+      this.convertPlatformLayoutToGeneralLocked(options, migratedProjectHashes, [])
+    );
+  }
+
+  private async convertPlatformLayoutToGeneralLocked(
+    options: StoreImportOptions,
+    migratedProjectHashes: string[],
+    nestedLibraries: NestedAbsorbInfo[]
+  ): Promise<StoreLayoutConversionResult> {
+    const {
+      root,
+      commitRoot,
+      sourcePath,
+      oldEntries,
+      oldLibrary,
+      targets,
+    } = await this.planPlatformLayoutConversion(options, migratedProjectHashes);
+    const layoutJournalDir = this.options.journalDir
+      ? path.join(this.options.journalDir, 'layout-conversions')
+      : undefined;
+    const journal = await StoreLayoutConversionJournal.create(
+      {
+        libName: options.libName,
+        commit: options.commit,
+        storePath: this.storePath,
+        sourcePath,
+        targets,
+        oldEntries,
+        oldLibrary,
+        migratedProjectHashes: [...new Set(migratedProjectHashes)].sort(),
+      },
+      layoutJournalDir
+    );
+    const data = journal.getData();
+    debug(
+      `[store-layout-conversion] 转换开始: transaction=${data.id}, lib=${options.libName}, ` +
+        `commit=${options.commit}, source=${sourcePath}, oldPlatforms=${targets
+          .map((target) => target.platform)
+          .join(',')}, migratedProjects=${data.migratedProjectHashes.join(',') || 'none'}, ` +
+        `state=${data.phase}`
+    );
+    try {
+      await assertSafeWritablePath(root, data.stagingPath, true, 'layout-conversion-staging');
+      await this.copyReplacementSource(sourcePath, data.stagingPath);
+      const newIntegrity = await getDirectoryIntegrity(data.stagingPath);
+      const now = new Date().toISOString();
+      const newEntry: StoreEntry = {
+        libName: options.libName,
+        commit: options.commit,
+        platform: GENERAL_PLATFORM,
+        branch: options.branch ?? oldEntries[0]?.branch ?? '',
+        url: options.url ?? oldEntries[0]?.url ?? '',
+        ...newIntegrity,
+        usedBy: [...data.migratedProjectHashes],
+        createdAt: oldLibrary?.createdAt ?? oldEntries[0]?.createdAt ?? now,
+        lastAccess: now,
+      };
+      const newLibrary = this.registry.previewLibraryFromStores(
+        {
+          libName: options.libName,
+          commit: options.commit,
+          branch: newEntry.branch,
+          url: newEntry.url,
+          lastAccess: now,
+        },
+        [newEntry],
+        oldEntries.map((entry) =>
+          this.registry.getStoreKey(entry.libName, entry.commit, entry.platform)
+        )
+      );
+      if (!newLibrary) throw new Error(`Store 布局转换无法生成 General 库登记`);
+      await journal.setOutput(newEntry, newLibrary);
+      await journal.updatePhase('staged');
+      await journal.updatePhase('replacing');
+      for (let index = 0; index < data.targets.length; index++) {
+        const target = journal.getData().targets[index];
+        await assertSafeWritablePath(root, target.targetPath, true, `layout-conversion-target-${target.platform}`);
+        await assertSafeWritablePath(root, target.backupPath, false, `layout-conversion-backup-${target.platform}`);
+        if (!(await this.layoutTargetMatchesOld(target))) {
+          throw new Error(`Store 布局转换前旧目标发生变化: ${target.platform}`);
+        }
+        await fs.rename(target.targetPath, target.backupPath);
+        await journal.updateTarget(index, 'backed-up');
+        debug(
+          `[store-layout-conversion] 旧布局备份完成: transaction=${data.id}, ` +
+            `platform=${target.platform}, source=${target.targetPath}, backup=${target.backupPath}`
+        );
+      }
+      const sharedPath = path.join(commitRoot, SHARED_PLATFORM);
+      await fs.rename(data.stagingPath, sharedPath);
+      const promoted = await getDirectoryIntegrity(sharedPath);
+      if (
+        promoted.contentHash !== newIntegrity.contentHash ||
+        promoted.nodeCount !== newIntegrity.nodeCount ||
+        promoted.fileCount !== newIntegrity.fileCount
+      ) throw new Error('Store 布局转换 General 提升验证失败');
+      await journal.updatePhase('promoted');
+      const convertedLibrary = await this.registry.convertStoreLayoutToGeneralAtomically(
+        newEntry,
+        oldEntries,
+        data.migratedProjectHashes
+      );
+      await journal.setOutput(newEntry, convertedLibrary);
+      await journal.updatePhase('registry-saved');
+      debug(
+        `[store-layout-conversion] Registry 转换完成: transaction=${data.id}, ` +
+          `general=${sharedPath}, hash=${newEntry.contentHash}, size=${newEntry.size}, ` +
+          'state=registry-saved, action=await-project-transaction'
+      );
+      return {
+        sharedPath,
+        added: true,
+        nestedLibraries,
+        finalize: () => this.finalizeLayoutConversion(journal),
+        rollback: () => this.rollbackLayoutConversion(journal),
+      };
+    } catch (err) {
+      error(
+        `[store-layout-conversion] 转换失败: transaction=${data.id}, lib=${options.libName}, ` +
+          `commit=${options.commit}, phase=${journal.getData().phase}, message=${(err as Error).message}`
+      );
+      if (await this.layoutConversionCommitted(journal.getData())) {
+        warn(
+          `[store-layout-conversion] Registry 已保存 General: transaction=${data.id}, ` +
+            'action=keep-backups-for-project-transaction'
+        );
+      } else {
+        await this.rollbackLayoutConversion(journal);
+      }
+      throw err;
+    }
+  }
+
+  private async planPlatformLayoutConversion(
+    options: StoreImportOptions,
+    migratedProjectHashes: string[]
+  ): Promise<StoreLayoutConversionPlan> {
+    assertSafeImportRequest(this.storePath, options);
+    await this.assertImportDestination(options, [], true);
+    this.assertNoUnknownIntegrityVersions(options.libName, options.commit);
+    const root = await resolvePhysicalStoreRoot(this.storePath);
+    const commitRoot = path.join(this.storePath, options.libName, options.commit);
+    await assertSafeWritablePath(root, commitRoot, true, 'layout-conversion-commit');
+
+    const oldEntries = this.registry.getPersistedLibraryStores(
+      options.libName,
+      options.commit
+    );
+    const concreteEntries = oldEntries.filter(
+      (entry) => entry.platform !== GENERAL_PLATFORM && entry.platform !== SHARED_PLATFORM
+    );
+    if (concreteEntries.length === 0 || oldEntries.some((entry) => entry.platform === GENERAL_PLATFORM)) {
+      throw new Error(`Store 布局转换要求现有具体平台登记: ${options.libName}@${options.commit}`);
+    }
+    const sourceShared = path.join(options.libDir, SHARED_PLATFORM);
+    const sourcePath = (await pathExists(sourceShared)) ? sourceShared : options.libDir;
+    const sourceStat = await fs.lstat(sourcePath);
+    if (!sourceStat.isDirectory() || !(await directoryHasVisibleContent(sourcePath))) {
+      throw new Error(`Store 布局转换来源不是有效目录: ${sourcePath}`);
+    }
+    const [physicalCommitRoot, physicalSourcePath] = await Promise.all([
+      fs.realpath(commitRoot),
+      fs.realpath(sourcePath),
+    ]);
+    if (isPathInside(physicalCommitRoot, physicalSourcePath)) {
+      error(
+        `[store-layout-conversion] 预检失败: lib=${options.libName}, commit=${options.commit}, ` +
+          `source=${sourcePath}, physicalSource=${physicalSourcePath}, target=${physicalCommitRoot}, ` +
+          'reason=source-inside-target-commit, action=keep-store-and-stop'
+      );
+      throw new Error(`Store 布局转换来源不能位于目标版本目录内: ${sourcePath}`);
+    }
+
+    const registeredPlatforms = new Set(concreteEntries.map((entry) => entry.platform));
+    const physicalEntries = await fs.readdir(commitRoot, { withFileTypes: true });
+    const unregisteredPlatforms = physicalEntries
+      .filter((entry) => isPlatformDir(entry.name))
+      .map((entry) => normalizePlatformValue(entry.name))
+      .filter((platform) => !registeredPlatforms.has(platform));
+    if (unregisteredPlatforms.length > 0) {
+      error(
+        `[store-layout-conversion] 预检失败: lib=${options.libName}, commit=${options.commit}, ` +
+          `source=${sourcePath}, unregisteredPlatforms=${unregisteredPlatforms.join(',')}, ` +
+          'reason=unregistered-physical-platform, action=keep-store-and-stop'
+      );
+      throw new Error(`Store 存在未登记物理平台，拒绝转换: ${unregisteredPlatforms.join(', ')}`);
+    }
+
+    const targetEntries = oldEntries.filter(
+      (entry) => entry.platform !== GENERAL_PLATFORM && entry.platform !== SHARED_PLATFORM
+    );
+    const targets: StoreLayoutConversionTarget[] = [];
+    for (const entry of targetEntries) {
+      const targetPath = entry.platform === SHARED_PLATFORM
+        ? path.join(commitRoot, SHARED_PLATFORM)
+        : path.join(commitRoot, entry.platform);
+      if (!(await directoryHasVisibleContent(targetPath))) {
+        throw new Error(`Store 布局转换旧内容缺失或为空: ${entry.platform}`);
+      }
+      const oldIntegrity = await getDirectoryIntegrity(targetPath);
+      targets.push({
+        platform: entry.platform,
+        targetPath,
+        backupPath: '',
+        oldIntegrity,
+        state: 'planned',
+      });
+    }
+    const oldSharedPath = path.join(commitRoot, SHARED_PLATFORM);
+    const oldSharedExists = await pathExists(oldSharedPath);
+    const registeredShared = oldEntries.some((entry) => entry.platform === SHARED_PLATFORM);
+    if (registeredShared && !oldSharedExists) {
+      throw new Error(`Store 布局转换旧内容缺失: ${SHARED_PLATFORM}`);
+    }
+    if (oldSharedExists) {
+      const sharedStat = await fs.lstat(oldSharedPath);
+      if (!sharedStat.isDirectory()) {
+        throw new Error(`Store 布局转换旧 shared 不是目录: ${oldSharedPath}`);
+      }
+      targets.push({
+        platform: SHARED_PLATFORM,
+        targetPath: oldSharedPath,
+        backupPath: '',
+        oldIntegrity: await getDirectoryIntegrity(oldSharedPath),
+        state: 'planned',
+      });
+    }
+    const oldLibrary = this.registry.getLibrary(
+      this.registry.getLibraryKey(options.libName, options.commit)
+    ) ?? null;
+    await this.registry.validateStoreLayoutConversionReferences(
+      options.libName,
+      options.commit,
+      oldEntries,
+      migratedProjectHashes
+    );
+    debug(
+      `[store-layout-conversion] 预检完成: lib=${options.libName}, commit=${options.commit}, ` +
+        `source=${sourcePath}, oldPlatforms=${targets
+          .map((target) => target.platform)
+          .join(',')}, migratedProjects=${migratedProjectHashes.join(',') || 'none'}, ` +
+        'output=ready'
+    );
+    return { root, commitRoot, sourcePath, oldEntries, oldLibrary, targets };
   }
 
   private async importGeneralWithAncestry(
@@ -1078,13 +1357,14 @@ export class StoreImportService {
     options: StoreImportServiceOptions = {}
   ): Promise<number> {
     const service = new StoreImportService(registry, storePath, options);
+    const layoutRecovered = await service.recoverLayoutConversions();
     const replacementRecovered = await service.recoverLegacyReplacements();
     const inspection = await StoreImportJournal.inspectPending(options.journalDir);
     if (inspection.corruptedFiles.length > 0) {
       throw new Error(`Store 导入日志损坏: ${inspection.corruptedFiles.join(', ')}`);
     }
 
-    let recovered = replacementRecovered;
+    let recovered = layoutRecovered + replacementRecovered;
     for (const journal of inspection.journals) {
       const data = journal.getData();
       const [recordedRoot, currentRoot] = await Promise.all([
@@ -1166,6 +1446,198 @@ export class StoreImportService {
       recovered++;
     }
     return recovered;
+  }
+
+  private async recoverLayoutConversions(): Promise<number> {
+    const journalDir = this.options.journalDir
+      ? path.join(this.options.journalDir, 'layout-conversions')
+      : undefined;
+    const inspection = await StoreLayoutConversionJournal.inspect(journalDir);
+    if (inspection.corruptedFiles.length > 0) {
+      throw new Error(`Store 布局转换日志损坏: ${inspection.corruptedFiles.join(', ')}`);
+    }
+    for (const journal of inspection.journals) {
+      const data = journal.getData();
+      const [recordedRoot, currentRoot] = await Promise.all([
+        resolvePhysicalStoreRoot(data.storePath),
+        resolvePhysicalStoreRoot(this.storePath),
+      ]);
+      if (!pathsEqual(recordedRoot.physicalPath, currentRoot.physicalPath)) {
+        throw new Error(
+          `Store 布局转换日志目标不一致: transaction=${data.id}, ` +
+            `recorded=${recordedRoot.physicalPath}, current=${currentRoot.physicalPath}`
+        );
+      }
+      this.assertRecoveryIntegrityVersion(
+        data.libName,
+        data.commit,
+        data.id,
+        'store-layout-conversion'
+      );
+      await this.assertLayoutConversionRecoveryPaths(data, recordedRoot);
+      const committed = await this.layoutConversionCommitted(data);
+      debug(
+        `[store-layout-conversion] 中断恢复开始: transaction=${data.id}, phase=${data.phase}, ` +
+          `lib=${data.libName}, commit=${data.commit}, registry=${committed ? 'general-v2' : 'old-layout'}, ` +
+          `action=${committed ? 'finalize' : 'restore-old-store'}`
+      );
+      if (committed) await this.finalizeLayoutConversion(journal);
+      else await this.rollbackLayoutConversion(journal);
+    }
+    return inspection.journals.length;
+  }
+
+  private async assertLayoutConversionRecoveryPaths(
+    data: StoreLayoutConversionJournalData,
+    root: PhysicalStoreRoot
+  ): Promise<void> {
+    const commitRoot = path.join(data.storePath, data.libName, data.commit);
+    await assertSafeWritablePath(root, commitRoot, true, 'layout-conversion-recovery-commit');
+    await assertSafeWritablePath(root, data.stagingPath, true, 'layout-conversion-recovery-staging');
+    for (const target of data.targets) {
+      await assertSafeWritablePath(
+        root,
+        target.targetPath,
+        true,
+        `layout-conversion-recovery-target-${target.platform}`
+      );
+      await assertSafeWritablePath(
+        root,
+        target.backupPath,
+        false,
+        `layout-conversion-recovery-backup-${target.platform}`
+      );
+    }
+  }
+
+  private layoutEntryMatches(left: StoreEntry, right: StoreEntry): boolean {
+    return (
+      left.libName === right.libName &&
+      left.commit === right.commit &&
+      left.platform === right.platform &&
+      left.integrityVersion === right.integrityVersion &&
+      left.size === right.size &&
+      left.fileCount === right.fileCount &&
+      left.nodeCount === right.nodeCount &&
+      left.contentHash === right.contentHash &&
+      right.usedBy.every((projectHash) => left.usedBy.includes(projectHash))
+    );
+  }
+
+  private async layoutConversionCommitted(data: StoreLayoutConversionJournalData): Promise<boolean> {
+    const general = this.registry.getStore(
+      this.registry.getStoreKey(data.libName, data.commit, GENERAL_PLATFORM)
+    );
+    const oldKeys = data.oldEntries.map((entry) =>
+      this.registry.getStoreKey(entry.libName, entry.commit, entry.platform)
+    );
+    const anyOld = oldKeys.some((key) => this.registry.getStore(key) !== undefined);
+    if (general && data.newEntry && this.layoutEntryMatches(general, data.newEntry) && !anyOld) {
+      return true;
+    }
+    if (general || anyOld !== true) {
+      error(
+        `[store-layout-conversion] Registry 状态无法判定: transaction=${data.id}, ` +
+          `general=${general ? 'present' : 'missing'}, oldEntries=${anyOld ? 'present' : 'missing'}, ` +
+          'action=keep-journal-and-stop'
+      );
+      throw new Error(`Store 布局转换 Registry 状态与事务快照不一致: ${data.id}`);
+    }
+    for (const oldEntry of data.oldEntries) {
+      const current = this.registry.getStore(
+        this.registry.getStoreKey(oldEntry.libName, oldEntry.commit, oldEntry.platform)
+      );
+      if (!current || JSON.stringify(current) !== JSON.stringify(oldEntry)) {
+        throw new Error(`Store 布局转换旧 Registry 快照不一致: ${oldEntry.platform}`);
+      }
+    }
+    return false;
+  }
+
+  private async layoutTargetMatchesOld(target: StoreLayoutConversionTarget): Promise<boolean> {
+    try {
+      const actual = await getDirectoryIntegrity(target.targetPath);
+      return (
+        actual.integrityVersion === target.oldIntegrity.integrityVersion &&
+        actual.nodeCount === target.oldIntegrity.nodeCount &&
+        actual.fileCount === target.oldIntegrity.fileCount &&
+        actual.contentHash === target.oldIntegrity.contentHash
+      );
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw err;
+    }
+  }
+
+  private async rollbackLayoutConversion(journal: StoreLayoutConversionJournal): Promise<void> {
+    const data = journal.getData();
+    if (await this.layoutConversionCommitted(data)) {
+      throw new Error(`Registry 仍是 General，不能恢复旧 Store 布局: ${data.id}`);
+    }
+    const hasOldShared = data.targets.some((target) => target.platform === SHARED_PLATFORM);
+    const sharedPath = path.join(data.storePath, data.libName, data.commit, SHARED_PLATFORM);
+    if (!hasOldShared && (await pathExists(sharedPath))) {
+      if (data.newEntry) {
+        const actual = await getDirectoryIntegrity(sharedPath);
+        if (
+          actual.contentHash !== data.newEntry.contentHash ||
+          actual.nodeCount !== data.newEntry.nodeCount ||
+          actual.fileCount !== data.newEntry.fileCount
+        ) {
+          throw new Error(`Store 布局转换无法恢复，General 目录身份不匹配: ${data.id}`);
+        }
+      }
+      await fs.rm(sharedPath, { recursive: true, force: true });
+    }
+    for (let index = data.targets.length - 1; index >= 0; index--) {
+      const target = journal.getData().targets[index];
+      if (await pathExists(target.backupPath)) {
+        await fs.rm(target.targetPath, { recursive: true, force: true });
+        await fs.rename(target.backupPath, target.targetPath);
+        if (!(await this.layoutTargetMatchesOld(target))) {
+          throw new Error(`Store 布局转换旧目标恢复验证失败: ${target.platform}`);
+        }
+        await journal.updateTarget(index, 'restored');
+        debug(
+          `[store-layout-conversion] 旧布局恢复完成: transaction=${data.id}, ` +
+            `platform=${target.platform}, backup=${target.backupPath}, target=${target.targetPath}`
+        );
+      } else if (!(await this.layoutTargetMatchesOld(target))) {
+        throw new Error(`Store 布局转换旧目标及备份均不可用: ${target.platform}`);
+      }
+    }
+    await fs.rm(data.stagingPath, { recursive: true, force: true });
+    await journal.complete();
+    warn(
+      `[store-layout-conversion] 旧布局恢复完成: transaction=${data.id}, lib=${data.libName}, ` +
+        `commit=${data.commit}, output=platform-layout`
+    );
+  }
+
+  private async finalizeLayoutConversion(journal: StoreLayoutConversionJournal): Promise<void> {
+    const data = journal.getData();
+    if (!(await this.layoutConversionCommitted(data))) {
+      throw new Error(`Registry 尚未提交 General，不能清理旧布局备份: ${data.id}`);
+    }
+    const sharedPath = path.join(data.storePath, data.libName, data.commit, SHARED_PLATFORM);
+    if (!data.newEntry || !(await pathExists(sharedPath))) {
+      throw new Error(`Store 布局转换 General 内容缺失: ${data.id}`);
+    }
+    const actual = await getDirectoryIntegrity(sharedPath);
+    if (
+      actual.contentHash !== data.newEntry.contentHash ||
+      actual.nodeCount !== data.newEntry.nodeCount ||
+      actual.fileCount !== data.newEntry.fileCount
+    ) throw new Error(`Store 布局转换 General 内容核验失败: ${data.id}`);
+    for (const target of data.targets) {
+      await fs.rm(target.backupPath, { recursive: true, force: true });
+    }
+    await fs.rm(data.stagingPath, { recursive: true, force: true });
+    await journal.complete();
+    debug(
+      `[store-layout-conversion] 转换提交完成: transaction=${data.id}, lib=${data.libName}, ` +
+        `commit=${data.commit}, removedBackups=${data.targets.length}, output=general-v2`
+    );
   }
 
   private async planLibraryImport(
@@ -1549,7 +2021,7 @@ export class StoreImportService {
     libName: string,
     commit: string,
     transactionId: string,
-    logScope: 'store-import' | 'store-replacement'
+    logScope: 'store-import' | 'store-replacement' | 'store-layout-conversion'
   ): void {
     const unknown = findUnknownIntegrityStores(this.registry, libName, commit);
     if (unknown.length === 0) return;

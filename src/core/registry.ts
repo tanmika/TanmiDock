@@ -770,6 +770,223 @@ class RegistryManager {
     );
   }
 
+  /**
+   * 将同一提交的具体平台布局转换为 General，并与全部项目引用迁移一起原子保存。
+   * migratedProjectHashes 必须完整覆盖旧 StoreEntry.usedBy；项目快照由当前内存状态提供，
+   * 这样外层项目事务能够先完成实际链接，再把项目登记与 Store 身份作为一个 Registry 结果提交。
+   */
+  async convertStoreLayoutToGeneralAtomically(
+    newEntry: StoreEntry,
+    oldEntries: StoreEntry[],
+    migratedProjectHashes: string[]
+  ): Promise<LibraryInfo> {
+    this.ensureLoaded();
+    if (
+      newEntry.platform !== GENERAL_PLATFORM ||
+      newEntry.integrityVersion !== 2 ||
+      oldEntries.length === 0 ||
+      oldEntries.some(
+        (entry) => entry.libName !== newEntry.libName || entry.commit !== newEntry.commit
+      )
+    ) {
+      throw new Error(`Store 布局转换登记输入无效: ${newEntry.libName}/${newEntry.commit}`);
+    }
+    this.assertCommitMutationAllowed(this.registry, newEntry.libName, newEntry.commit);
+    const { oldKeys, migrationProjects, projectSnapshots, expectedProjects } =
+      await this.prepareStoreLayoutReferenceMigration(
+        newEntry.libName,
+        newEntry.commit,
+        oldEntries,
+        migratedProjectHashes
+      );
+
+    const registryPath = getRegistryPath();
+    let persistedAfterWrite: Registry | undefined;
+    let convertedLibrary: LibraryInfo | null = null;
+    const entriesMatch = (left: StoreEntry, right: StoreEntry): boolean =>
+      JSON.stringify(left) === JSON.stringify(right);
+    const applyConversion = (target: Registry): LibraryInfo => {
+      const commitEntries = Object.entries(target.stores).filter(
+        ([, entry]) => entry.libName === newEntry.libName && entry.commit === newEntry.commit
+      );
+      const actualKeys = commitEntries.map(([key]) => key).sort();
+      if (JSON.stringify(actualKeys) !== JSON.stringify([...oldKeys].sort())) {
+        throw new Error(
+          `Store 布局转换登记集合发生变化: expected=${[...oldKeys].sort().join(',')}, ` +
+            `actual=${actualKeys.join(',')}`
+        );
+      }
+      for (const oldEntry of oldEntries) {
+        const key = this.getStoreKey(oldEntry.libName, oldEntry.commit, oldEntry.platform);
+        const current = target.stores[key];
+        if (!current || !entriesMatch(current, oldEntry)) {
+          throw new Error(`Store 布局转换旧登记发生变化: ${key}`);
+        }
+      }
+      this.assertCommitMutationAllowed(target, newEntry.libName, newEntry.commit);
+      for (const projectHash of migrationProjects) {
+        const diskProject = target.projects[projectHash];
+        if (!diskProject || this.hashPath(diskProject.path) !== projectHash) {
+          throw new Error(`Store 布局转换磁盘项目登记无效: ${projectHash}`);
+        }
+        target.projects[projectHash] = structuredClone(projectSnapshots.get(projectHash)!);
+      }
+      for (const key of oldKeys) delete target.stores[key];
+      const generalKey = this.getStoreKey(newEntry.libName, newEntry.commit, GENERAL_PLATFORM);
+      target.stores[generalKey] = {
+        ...structuredClone(newEntry),
+        usedBy: [...migrationProjects],
+        ...(migrationProjects.length > 0 ? { unlinkedAt: undefined } : {}),
+      };
+      const library = this.reconcileRegistryLibrary(target, newEntry);
+      if (!library) throw new Error(`Store 布局转换无法生成库级登记: ${newEntry.libName}/${newEntry.commit}`);
+      return library;
+    };
+
+    await ensureConfigDir();
+    await withFileLock(registryPath, async () => {
+      const diskRegistry = await this.readRegistryForMutation(registryPath);
+      const diskProjects = this.collectStoreLayoutReferencedProjects(
+        diskRegistry,
+        newEntry.libName,
+        newEntry.commit,
+        oldKeys
+      );
+      if (JSON.stringify(diskProjects) !== JSON.stringify(expectedProjects)) {
+        throw new Error(
+          `Store 布局转换磁盘引用发生变化: expected=${expectedProjects.join(',') || 'none'}, ` +
+            `actual=${diskProjects.join(',') || 'none'}`
+        );
+      }
+      convertedLibrary = applyConversion(diskRegistry);
+      this.assertDiskUnknownIntegrityPreserved(this.persistedRegistry, diskRegistry);
+      await writeTextFileAtomic(registryPath, JSON.stringify(diskRegistry, null, 2));
+      persistedAfterWrite = structuredClone(diskRegistry);
+    });
+
+    for (const key of oldKeys) delete this.registry.stores[key];
+    this.registry.stores[this.getStoreKey(newEntry.libName, newEntry.commit, GENERAL_PLATFORM)] = {
+      ...structuredClone(newEntry),
+      usedBy: [...migrationProjects],
+      ...(migrationProjects.length > 0 ? { unlinkedAt: undefined } : {}),
+    };
+    convertedLibrary = this.reconcileRegistryLibrary(this.registry, newEntry);
+    if (!convertedLibrary) {
+      throw new Error(`Store 布局转换后内存登记重建失败: ${newEntry.libName}/${newEntry.commit}`);
+    }
+    if (persistedAfterWrite) this.persistedRegistry = persistedAfterWrite;
+    logger.debug(
+      `[registry] Store 布局转换保存完成: lib=${newEntry.libName}, commit=${newEntry.commit}, ` +
+        `removed=${oldKeys.join(',')}, general=${this.getStoreKey(newEntry.libName, newEntry.commit, GENERAL_PLATFORM)}, ` +
+        `migratedProjects=${migrationProjects.join(',') || 'none'}, output=general-v2`
+    );
+    return structuredClone(convertedLibrary);
+  }
+
+  /** 在写入 Store 前验证全部旧引用项目已经具备 General 登记和可访问目录。 */
+  async validateStoreLayoutConversionReferences(
+    libName: string,
+    commit: string,
+    oldEntries: StoreEntry[],
+    migratedProjectHashes: string[]
+  ): Promise<void> {
+    this.ensureLoaded();
+    this.assertCommitMutationAllowed(this.registry, libName, commit);
+    await this.prepareStoreLayoutReferenceMigration(
+      libName,
+      commit,
+      oldEntries,
+      migratedProjectHashes
+    );
+  }
+
+  private collectStoreLayoutReferencedProjects(
+    target: Registry,
+    libName: string,
+    commit: string,
+    oldKeys: string[]
+  ): string[] {
+    const referenced = new Set(oldKeys.flatMap((key) => target.stores[key]?.usedBy ?? []));
+    const oldKeySet = new Set(oldKeys);
+    for (const [projectHash, project] of Object.entries(target.projects)) {
+      if (
+        project.dependencies.some(
+          (dependency) => dependency.libName === libName && dependency.commit === commit
+        ) ||
+        project.implicitStoreReferences?.some((reference) =>
+          reference.storeKeys.some((key) => oldKeySet.has(key))
+        )
+      ) referenced.add(projectHash);
+    }
+    return [...referenced].sort();
+  }
+
+  private async prepareStoreLayoutReferenceMigration(
+    libName: string,
+    commit: string,
+    oldEntries: StoreEntry[],
+    migratedProjectHashes: string[]
+  ): Promise<{
+    oldKeys: string[];
+    migrationProjects: string[];
+    expectedProjects: string[];
+    projectSnapshots: Map<string, ProjectInfo>;
+  }> {
+    const oldKeys = oldEntries.map((entry) =>
+      this.getStoreKey(entry.libName, entry.commit, entry.platform)
+    );
+    const expectedProjects = this.collectStoreLayoutReferencedProjects(
+      this.persistedRegistry,
+      libName,
+      commit,
+      oldKeys
+    );
+    const migrationProjects = [...new Set(migratedProjectHashes)].sort();
+    if (JSON.stringify(expectedProjects) !== JSON.stringify(migrationProjects)) {
+      throw new Error(
+        `Store 布局转换项目集合不完整: expected=${expectedProjects.join(',') || 'none'}, ` +
+          `actual=${migrationProjects.join(',') || 'none'}`
+      );
+    }
+
+    const projectSnapshots = new Map<string, ProjectInfo>();
+    for (const projectHash of migrationProjects) {
+      const project = this.registry.projects[projectHash];
+      if (!project || this.hashPath(project.path) !== projectHash) {
+        throw new Error(`Store 布局转换项目登记无效: ${projectHash}`);
+      }
+      const projectState = await inspectProjectPath(projectHash, project.path);
+      if (projectState !== 'available') {
+        throw new Error(
+          `Store 布局转换项目目录不可用: project=${projectHash}, path=${project.path}, state=${projectState}`
+        );
+      }
+      const matching = project.dependencies.filter(
+        (dependency) =>
+          dependency.libName === libName && dependency.commit === commit
+      );
+      const implicitOldKeys = new Set(oldKeys);
+      const implicitKeys = project.implicitStoreReferences?.flatMap((reference) => reference.storeKeys) ?? [];
+      if (implicitKeys.some((key) => implicitOldKeys.has(key))) {
+        throw new Error(`Store 布局转换项目仍保留旧隐式引用: ${projectHash}`);
+      }
+      const generalKey = this.getStoreKey(libName, commit, GENERAL_PLATFORM);
+      const directMigrated = matching.length > 0 &&
+        matching.every((dependency) => dependency.platform === GENERAL_PLATFORM);
+      const implicitMigrated = implicitKeys.includes(generalKey);
+      if (!directMigrated && !implicitMigrated) {
+        throw new Error(`Store 布局转换项目尚未登记 General 引用: ${projectHash}`);
+      }
+      projectSnapshots.set(projectHash, structuredClone(project));
+    }
+    logger.debug(
+      `[registry] Store 布局转换项目预检完成: lib=${libName}, commit=${commit}, ` +
+        `oldKeys=${oldKeys.join(',')}, migratedProjects=${migrationProjects.join(',') || 'none'}, ` +
+        'output=all-projects-available-and-general'
+    );
+    return { oldKeys, migrationProjects, expectedProjects, projectSnapshots };
+  }
+
   /** 以替换事务中的旧快照原子恢复 Store 条目与库级登记。 */
   async restoreStoreReplacementAtomically(
     entries: StoreEntry[],
@@ -1519,6 +1736,14 @@ class RegistryManager {
     return keys;
   }
 
+  /** 布局转换事务使用磁盘基准快照，避免把本次扫描尚未保存的访问时间当作旧登记。 */
+  getPersistedLibraryStores(libName: string, commit: string): StoreEntry[] {
+    this.ensureLoaded();
+    return Object.values(this.persistedRegistry.stores)
+      .filter((entry) => entry.libName === libName && entry.commit === commit)
+      .map((entry) => structuredClone(entry));
+  }
+
   /**
    * 获取 StoreEntry.usedBy 中实际登记给该项目的全部 Store keys。
    */
@@ -1563,6 +1788,12 @@ class RegistryManager {
   snapshotState(): Registry {
     this.ensureLoaded();
     return structuredClone(this.registry);
+  }
+
+  /** 文件事务回滚使用最近一次磁盘状态，排除扫描期间尚未保存的访问时间变化。 */
+  snapshotPersistedState(): Registry {
+    this.ensureLoaded();
+    return structuredClone(this.persistedRegistry);
   }
 
   /** 文件事务回滚后同步恢复 Registry 内存状态，避免同一进程继续读取未提交引用。 */

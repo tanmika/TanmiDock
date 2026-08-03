@@ -225,15 +225,19 @@ function assertOperationValid(log: TransactionLog, op: Operation, index: number)
   }
   if (registryTarget) {
     const expectedBackup = expectedReplacementBackup(op.target, log.id, index, 'file');
-    if (op.source !== 'registry-save' || op.temp !== undefined) {
+    const expectedSnapshotTemp = `${expectedBackup}.copying`;
+    if (
+      op.source !== 'registry-save' ||
+      (op.temp !== undefined && !transactionPathsEqual(op.temp, expectedSnapshotTemp))
+    ) {
       throw new Error(`Registry 替换操作 ${index} 的来源或临时路径无效`);
     }
     if (op.targetExisted) {
       if (!op.backup || !transactionPathsEqual(op.backup, expectedBackup)) {
         throw new Error(`Registry 替换操作 ${index} 的 backup 与事务目标不匹配`);
       }
-    } else if (op.backup !== undefined) {
-      throw new Error(`新建 Registry 操作 ${index} 不应包含 backup`);
+    } else if (op.backup !== undefined || op.temp !== undefined) {
+      throw new Error(`新建 Registry 操作 ${index} 不应包含备份产物`);
     }
     return;
   }
@@ -407,6 +411,36 @@ export class Transaction {
     const tx = new Transaction(projectRoot, storeRoot, allowedProjectRoots);
     await tx.begin();
     return tx;
+  }
+
+  /**
+   * 布局修复可能需要同时重建其他已登记项目的错误链接。新增项目根目录必须先确认
+   * 当前逻辑路径和物理路径，再写入事务日志；后续操作仍由统一边界检查限制。
+   */
+  async allowProjectRoots(projectRoots: string[]): Promise<void> {
+    const additions: Array<{ logical: string; physical: string }> = [];
+    for (const projectRoot of projectRoots) {
+      const logical = path.resolve(projectRoot);
+      if (this.log.allowedProjectRoots.some((root) => transactionPathsEqual(root, logical))) {
+        continue;
+      }
+
+      const stat = await fs.lstat(logical);
+      if (!stat.isDirectory()) {
+        throw new Error(`允许的项目根目录不是目录: ${logical}`);
+      }
+      additions.push({ logical, physical: path.resolve(await fs.realpath(logical)) });
+    }
+    if (additions.length === 0) return;
+
+    this.log.allowedProjectRoots.push(...additions.map((item) => item.logical));
+    this.log.allowedProjectRealRoots.push(...additions.map((item) => item.physical));
+    await this.save();
+    debug(
+      `[transaction] 项目修改范围扩展完成: transaction=${this.id}, ` +
+      `added=${additions.map((item) => `${item.logical}->${item.physical}`).join(',')}, ` +
+      `total=${this.log.allowedProjectRoots.length}, state=prepared`
+    );
   }
 
   /**
@@ -694,6 +728,63 @@ export class Transaction {
   /** 在写入 Registry 等关键文件前备份原文件，使文件与项目目录共用同一事务。 */
   async prepareFileReplacement(target: string, source?: string): Promise<void> {
     await this.prepareReplacementBackup('replace-file', target, source, 'file');
+  }
+
+  /**
+   * 在事务期间仍需读取并原子修改文件时创建快照备份。原文件保持原位，回滚与
+   * prepareFileReplacement 使用相同恢复流程；临时副本先完成再提升，避免中断留下半份备份。
+   */
+  async prepareFileSnapshot(target: string, source?: string): Promise<void> {
+    const logicalTarget = path.resolve(target);
+    let targetExisted = false;
+    try {
+      const stat = await fs.lstat(logicalTarget);
+      if (!stat.isFile()) throw new Error(`文件快照目标不是普通文件: ${logicalTarget}`);
+      targetExisted = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+
+    const operationNumber = this.log.operations.length;
+    const backup = targetExisted
+      ? path.join(
+          path.dirname(logicalTarget),
+          `.${path.basename(logicalTarget)}.tanmi-dock-${this.id}-${operationNumber}-file-backup`
+        )
+      : undefined;
+    const temp = backup ? `${backup}.copying` : undefined;
+    for (const candidate of [backup, temp]) {
+      if (!candidate) continue;
+      try {
+        await fs.lstat(candidate);
+        throw new Error(`文件快照产物已经存在，拒绝覆盖: ${candidate}`);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+    }
+
+    const operationIndex = await this.recordOperation({
+      type: 'replace-file',
+      target: logicalTarget,
+      source,
+      backup,
+      temp,
+      targetExisted,
+    });
+    debug(
+      `[transaction] 文件快照已登记: transaction=${this.id}, operation=${operationIndex}, ` +
+      `target=${logicalTarget}, source=${source ?? 'none'}, targetExisted=${targetExisted}, ` +
+      `backup=${backup ?? 'none'}, temp=${temp ?? 'none'}, state=prepared`
+    );
+    if (backup && temp) {
+      await fs.copyFile(logicalTarget, temp);
+      await fs.rename(temp, backup);
+      debug(
+        `[transaction] 文件快照已完成: transaction=${this.id}, operation=${operationIndex}, ` +
+        `target=${logicalTarget}, backup=${backup}, state=backed-up`
+      );
+    }
+    await this.markCompleted(operationIndex);
   }
 
   private async prepareReplacementBackup(

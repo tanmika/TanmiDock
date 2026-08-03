@@ -43,6 +43,12 @@ class TestRegistry {
     return [...this.stores.keys()].filter((key) => key.startsWith(prefix));
   }
 
+  getPersistedLibraryStores(libName: string, commit: string): StoreEntry[] {
+    return [...this.stores.values()]
+      .filter((entry) => entry.libName === libName && entry.commit === commit)
+      .map((entry) => structuredClone(entry));
+  }
+
   previewLibraryFromStores(
     metadata: LibraryInfoMetadata,
     importedEntries: StoreEntry[] = [],
@@ -89,6 +95,41 @@ class TestRegistry {
     for (const library of libraries) {
       this.libraries.set(this.getLibraryKey(library.libName, library.commit), library);
     }
+  }
+
+  async convertStoreLayoutToGeneralAtomically(
+    newEntry: StoreEntry,
+    oldEntries: StoreEntry[],
+    migratedProjectHashes: string[]
+  ): Promise<LibraryInfo> {
+    const expectedProjects = [...new Set(oldEntries.flatMap((entry) => entry.usedBy))].sort();
+    expect([...new Set(migratedProjectHashes)].sort()).toEqual(expectedProjects);
+    for (const entry of oldEntries) {
+      this.stores.delete(this.getStoreKey(entry.libName, entry.commit, entry.platform));
+    }
+    const convertedEntry = { ...newEntry, usedBy: [...migratedProjectHashes] };
+    this.stores.set(
+      this.getStoreKey(newEntry.libName, newEntry.commit, newEntry.platform),
+      convertedEntry
+    );
+    const library = deriveLibraryInfoFromStores(
+      this.stores.values(),
+      { ...newEntry, lastAccess: newEntry.lastAccess },
+      this.libraries.get(this.getLibraryKey(newEntry.libName, newEntry.commit))
+    );
+    if (!library) throw new Error('missing converted library');
+    this.libraries.set(this.getLibraryKey(library.libName, library.commit), library);
+    return structuredClone(library);
+  }
+
+  async validateStoreLayoutConversionReferences(
+    _libName: string,
+    _commit: string,
+    oldEntries: StoreEntry[],
+    migratedProjectHashes: string[]
+  ): Promise<void> {
+    const expectedProjects = [...new Set(oldEntries.flatMap((entry) => entry.usedBy))].sort();
+    expect([...new Set(migratedProjectHashes)].sort()).toEqual(expectedProjects);
   }
 
   async restoreStoreReplacementAtomically(
@@ -2225,4 +2266,233 @@ describe('StoreImportService', () => {
       );
     }
   );
+
+  it('将旧平台布局转换为 General，并在外层事务提交前保留备份', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-platform', { usedBy: [] });
+    context.registry.libraries.set('libA:commitA', createLibrarySnapshot(1));
+    await fs.writeFile(path.join(context.sourcePath, 'general.txt'), 'new-general');
+
+    const result = await context.service.convertPlatformLayoutToGeneral(
+      {
+        libDir: context.sourcePath,
+        libName: 'libA',
+        commit: 'commitA',
+        branch: 'main',
+        url: 'https://example.test/libA.git',
+        sourceKind: 'download',
+      },
+      []
+    );
+
+    expect(context.registry.stores.has('libA:commitA:macOS')).toBe(false);
+    expect(context.registry.stores.get('libA:commitA:general')).toMatchObject({
+      platform: 'general',
+      integrityVersion: 2,
+      usedBy: [],
+    });
+    await expect(fs.readFile(path.join(result.sharedPath, 'general.txt'), 'utf-8')).resolves.toBe(
+      'new-general'
+    );
+    expect(
+      (await fs.readdir(path.join(context.storePath, 'libA', 'commitA'))).some((entry) =>
+        entry.includes('-backup')
+      )
+    ).toBe(true);
+
+    await result.finalize();
+    expect(await fs.readdir(path.join(context.storePath, 'libA', 'commitA'))).toEqual(['_shared']);
+    await expect(
+      fs.access(path.join(context.journalDir, 'layout-conversions'))
+    ).rejects.toThrow();
+  });
+
+  it('外层项目事务恢复旧 Registry 后恢复旧平台布局', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-platform', { usedBy: [] });
+    const oldEntry = structuredClone(context.registry.stores.get('libA:commitA:macOS')!);
+    const oldLibrary = createLibrarySnapshot(1);
+    context.registry.libraries.set('libA:commitA', oldLibrary);
+    await fs.writeFile(path.join(context.sourcePath, 'general.txt'), 'new-general');
+
+    const result = await context.service.convertPlatformLayoutToGeneral(
+      {
+        libDir: context.sourcePath,
+        libName: 'libA',
+        commit: 'commitA',
+        sourceKind: 'download',
+      },
+      []
+    );
+    context.registry.stores.delete('libA:commitA:general');
+    context.registry.stores.set('libA:commitA:macOS', oldEntry);
+    context.registry.libraries.set('libA:commitA', oldLibrary);
+
+    await result.rollback();
+
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', 'macOS', 'old.txt'), 'utf-8')
+    ).resolves.toBe('old-platform');
+    await expect(
+      fs.access(path.join(context.storePath, 'libA', 'commitA', '_shared'))
+    ).rejects.toThrow();
+  });
+
+  it('回滚时恢复没有 StoreEntry 的历史 shared 目录', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-platform', { usedBy: [] });
+    const oldEntry = structuredClone(context.registry.stores.get('libA:commitA:macOS')!);
+    const oldSharedPath = path.join(context.storePath, 'libA', 'commitA', '_shared');
+    await fs.mkdir(oldSharedPath);
+    await fs.writeFile(path.join(oldSharedPath, 'common.txt'), 'old-shared');
+    await fs.writeFile(path.join(context.sourcePath, 'general.txt'), 'new-general');
+
+    const result = await context.service.convertPlatformLayoutToGeneral(
+      {
+        libDir: context.sourcePath,
+        libName: 'libA',
+        commit: 'commitA',
+        sourceKind: 'download',
+      },
+      []
+    );
+    context.registry.stores.delete('libA:commitA:general');
+    context.registry.stores.set('libA:commitA:macOS', oldEntry);
+
+    await result.rollback();
+
+    await expect(fs.readFile(path.join(oldSharedPath, 'common.txt'), 'utf-8')).resolves.toBe(
+      'old-shared'
+    );
+    expect(context.registry.stores.has('libA:commitA:_shared')).toBe(false);
+  });
+
+  it('中断恢复根据 General Registry 前向清理旧布局备份', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-platform', { usedBy: [] });
+    context.registry.libraries.set('libA:commitA', createLibrarySnapshot(1));
+    await fs.writeFile(path.join(context.sourcePath, 'general.txt'), 'new-general');
+    await context.service.convertPlatformLayoutToGeneral(
+      {
+        libDir: context.sourcePath,
+        libName: 'libA',
+        commit: 'commitA',
+        sourceKind: 'download',
+      },
+      []
+    );
+
+    await expect(
+      StoreImportService.recoverPending(
+        context.registry as unknown as RegistryManager,
+        context.storePath,
+        { journalDir: context.journalDir }
+      )
+    ).resolves.toBe(1);
+    expect(await fs.readdir(path.join(context.storePath, 'libA', 'commitA'))).toEqual(['_shared']);
+  });
+
+  it('未登记物理平台存在时保持原布局并停止转换', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-platform', { usedBy: [] });
+    await fs.mkdir(path.join(context.storePath, 'libA', 'commitA', 'iOS'));
+    await fs.writeFile(path.join(context.storePath, 'libA', 'commitA', 'iOS', 'lib.a'), 'orphan');
+    await fs.writeFile(path.join(context.sourcePath, 'general.txt'), 'new-general');
+
+    await expect(
+      context.service.convertPlatformLayoutToGeneral(
+        {
+          libDir: context.sourcePath,
+          libName: 'libA',
+          commit: 'commitA',
+          sourceKind: 'download',
+        },
+        []
+      )
+    ).rejects.toThrow('未登记物理平台');
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', 'macOS', 'old.txt'), 'utf-8')
+    ).resolves.toBe('old-platform');
+    expect(context.registry.stores.has('libA:commitA:macOS')).toBe(true);
+  });
+
+  it('主库转换预检失败时不导入其嵌套依赖', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-platform', { usedBy: [] });
+    await fs.mkdir(path.join(context.storePath, 'libA', 'commitA', 'iOS'));
+    await fs.writeFile(path.join(context.storePath, 'libA', 'commitA', 'iOS', 'lib.a'), 'orphan');
+    const nestedCommit = await writeGeneralWithNestedPlatform(context);
+
+    await expect(
+      context.service.convertPlatformLayoutToGeneral(
+        {
+          libDir: context.sourcePath,
+          libName: 'libA',
+          commit: 'commitA',
+          sourceKind: 'download',
+        },
+        []
+      )
+    ).rejects.toThrow('未登记物理平台');
+    await expectNestedImportAbsent(context, nestedCommit);
+  });
+
+  it('布局转换只更新父库并固定不重复导入嵌套依赖', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-platform', { usedBy: [] });
+    const nestedCommit = await writeGeneralWithNestedPlatform(context);
+
+    const result = await context.service.convertPlatformLayoutToGeneral(
+      {
+        libDir: context.sourcePath,
+        libName: 'libA',
+        commit: 'commitA',
+        sourceKind: 'download',
+      },
+      []
+    );
+
+    expect(result.nestedLibraries).toEqual([]);
+    await expectNestedImportAbsent(context, nestedCommit);
+    await result.finalize();
+  });
+
+  it('未登记平台名称被符号链接占用时停止转换', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-platform', { usedBy: [] });
+    const external = path.join(context.root, 'external-ios');
+    await fs.mkdir(external);
+    await fs.symlink(external, path.join(context.storePath, 'libA', 'commitA', 'iOS'), 'dir');
+    await fs.writeFile(path.join(context.sourcePath, 'general.txt'), 'new-general');
+
+    await expect(
+      context.service.convertPlatformLayoutToGeneral(
+        {
+          libDir: context.sourcePath,
+          libName: 'libA',
+          commit: 'commitA',
+          sourceKind: 'download',
+        },
+        []
+      )
+    ).rejects.toThrow('未登记物理平台');
+    expect(await fs.readdir(external)).toEqual([]);
+  });
+
+  it('布局转换日志损坏时停止恢复并保留原文件', async () => {
+    const context = await createContext();
+    const layoutJournalDir = path.join(context.journalDir, 'layout-conversions');
+    const corruptedPath = path.join(layoutJournalDir, 'corrupted.json');
+    await fs.mkdir(layoutJournalDir, { recursive: true });
+    await fs.writeFile(corruptedPath, '{"version":1', 'utf-8');
+
+    await expect(
+      StoreImportService.recoverPending(
+        context.registry as unknown as RegistryManager,
+        context.storePath,
+        { journalDir: context.journalDir }
+      )
+    ).rejects.toThrow('Store 布局转换日志损坏');
+    await expect(fs.readFile(corruptedPath, 'utf-8')).resolves.toBe('{"version":1');
+  });
 });

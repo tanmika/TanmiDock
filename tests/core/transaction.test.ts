@@ -13,6 +13,7 @@ vi.mock('fs/promises', () => ({
     rename: vi.fn(),
     rm: vi.fn(),
     symlink: vi.fn(),
+    copyFile: vi.fn(),
     realpath: vi.fn(),
   },
 }));
@@ -34,6 +35,7 @@ describe('Transaction', () => {
     rename: ReturnType<typeof vi.fn>;
     rm: ReturnType<typeof vi.fn>;
     symlink: ReturnType<typeof vi.fn>;
+    copyFile: ReturnType<typeof vi.fn>;
     realpath: ReturnType<typeof vi.fn>;
   };
 
@@ -50,6 +52,7 @@ describe('Transaction', () => {
     fsMock.rename.mockReset();
     fsMock.rm.mockReset();
     fsMock.symlink.mockReset();
+    fsMock.copyFile.mockReset();
     fsMock.realpath.mockReset();
     fsMock.realpath.mockImplementation(async (target: string) => target);
   });
@@ -130,7 +133,91 @@ describe('Transaction', () => {
     });
   });
 
+  describe('allowProjectRoots', () => {
+    it('persists a verified project root before allowing operations inside it', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.lstat.mockImplementation(async (target: string) => {
+        if (target.includes('.tanmi-dock-')) {
+          throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        }
+        return { isDirectory: () => true };
+      });
+      fsMock.realpath.mockImplementation(async (target: string) =>
+        target.startsWith('/test/other-project')
+          ? target.replace('/test/other-project', '/physical/other-project')
+          : target
+      );
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project', '/store');
+      await tx.begin();
+      fsMock.writeFile.mockClear();
+
+      await tx.allowProjectRoots(['/test/other-project']);
+
+      expect(fsMock.writeFile).toHaveBeenCalledOnce();
+      const writtenContent = JSON.parse(fsMock.writeFile.mock.calls[0][1]);
+      expect(writtenContent.allowedProjectRoots).toEqual([
+        '/test/project',
+        '/test/other-project',
+      ]);
+      expect(writtenContent.allowedProjectRealRoots).toEqual([
+        '/test/project',
+        '/physical/other-project',
+      ]);
+
+      await expect(tx.preparePathReplacement('/test/other-project/3rdparty/libA'))
+        .resolves.toBeUndefined();
+    });
+
+    it('rejects a project root that is not a directory', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.lstat.mockResolvedValue({ isDirectory: () => false });
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project', '/store');
+      await tx.begin();
+
+      await expect(tx.allowProjectRoots(['/test/not-directory']))
+        .rejects.toThrow('允许的项目根目录不是目录');
+    });
+  });
+
   describe('recordOperation', () => {
+    it('creates a Registry snapshot without moving the readable target', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.lstat.mockImplementation(async (target: string) => {
+        if (target === '/mock/.tanmi-dock/registry.json') {
+          return { isFile: () => true };
+        }
+        if (target === '/mock/.tanmi-dock') {
+          return { isDirectory: () => true };
+        }
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      });
+      fsMock.copyFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project', '/store');
+      await tx.begin();
+      await tx.prepareFileSnapshot('/mock/.tanmi-dock/registry.json', 'registry-save');
+
+      const backup = `/mock/.tanmi-dock/.registry.json.tanmi-dock-${tx.id}-0-file-backup`;
+      expect(fsMock.copyFile).toHaveBeenCalledWith(
+        '/mock/.tanmi-dock/registry.json',
+        `${backup}.copying`
+      );
+      expect(fsMock.rename).toHaveBeenCalledWith(`${backup}.copying`, backup);
+      expect(fsMock.rename).not.toHaveBeenCalledWith(
+        '/mock/.tanmi-dock/registry.json',
+        backup
+      );
+    });
+
     it('should persist operation before the filesystem change executes', async () => {
       fsMock.mkdir.mockResolvedValue(undefined);
       fsMock.writeFile.mockResolvedValue(undefined);

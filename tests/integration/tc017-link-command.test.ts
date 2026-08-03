@@ -2578,6 +2578,121 @@ describe('TC-017: link 命令测试', () => {
       expect(registry.stores[storeKey].usedBy).toContain(projectHash);
     });
 
+    it('嵌套平台 v1 更新下载为 General 时统一转换并重建链接', async () => {
+      env = await createTestEnv();
+      const nestedLib = {
+        libName: 'glew',
+        commit: 'b261c7f020044008f13624f60a96e1d2b7a1d386',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const nestedConfigDir = path.join(thirdPartyDir, 'NestedLegacyConfig');
+      const localLibDir = path.join(nestedConfigDir, nestedLib.libName);
+      await fs.mkdir(path.join(localLibDir, '.git'), { recursive: true });
+      await fs.writeFile(
+        path.join(localLibDir, '.git', 'commit_hash'),
+        nestedLib.commit,
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(localLibDir, 'expanded-local.h'),
+        'legacy expanded local content',
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: { common: [] },
+          actions: {
+            common: [{
+              command: 'codepac install glew --configdir NestedLegacyConfig --targetdir NestedLegacyConfig',
+            }],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(nestedConfigDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: {
+            common: [{
+              url: 'https://github.com/test/glew.git',
+              commit: nestedLib.commit,
+              branch: 'feature/2.2.0',
+              dir: nestedLib.libName,
+            }],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+      await createMockStoreDataV2(env, {
+        libName: nestedLib.libName,
+        commit: nestedLib.commit,
+        platforms: ['macOS'],
+        includeIntegrity: false,
+      });
+      const downloadSpy = vi.spyOn(codepac, 'downloadToTemp').mockImplementation(async () => {
+        const tempDir = await fs.mkdtemp(path.join(env!.tempDir, 'nested-legacy-download-'));
+        const libDir = path.join(tempDir, nestedLib.libName);
+        await fs.mkdir(libDir, { recursive: true });
+        await fs.writeFile(
+          path.join(libDir, 'general.h'),
+          'fresh nested general content',
+          'utf-8'
+        );
+        return {
+          tempDir,
+          libDir,
+          allPlatformDirs: [],
+          platformDirs: [],
+          sharedFiles: ['general.h'],
+          cleanedPlatforms: [],
+        };
+      });
+      const debugSpy = vi.spyOn(logger, 'debug');
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], download: true, yes: true },
+        env,
+        env.projectDir
+      );
+
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+      expect(debugSpy.mock.calls.some(([message]) =>
+        String(message).includes('stage=nested-dependency') &&
+        String(message).includes('result=skip-local-absorb')
+      )).toBe(true);
+      await expect(
+        fs.readFile(
+          path.join(env.storeDir, nestedLib.libName, nestedLib.commit, '_shared', 'general.h'),
+          'utf-8'
+        )
+      ).resolves.toBe('fresh nested general content');
+      expect((await fs.lstat(localLibDir)).isSymbolicLink()).toBe(true);
+      expect(await fs.realpath(localLibDir)).toBe(
+        await fs.realpath(path.join(env.storeDir, nestedLib.libName, nestedLib.commit, '_shared'))
+      );
+      await expect(
+        fs.access(path.join(env.storeDir, nestedLib.libName, nestedLib.commit, 'macOS'))
+      ).rejects.toThrow();
+      const registry = await loadRegistry(env);
+      expect(registry.stores[`${nestedLib.libName}:${nestedLib.commit}:general`])
+        .toMatchObject({ integrityVersion: 2, platform: 'general' });
+      expect(registry.stores[`${nestedLib.libName}:${nestedLib.commit}:macOS`])
+        .toBeUndefined();
+      expect(registry.projects[hashPath(env.projectDir)].dependencies).toContainEqual(
+        expect.objectContaining({
+          libName: nestedLib.libName,
+          commit: nestedLib.commit,
+          platform: 'general',
+        })
+      );
+    });
+
     it('关闭下载时保留物理目录缺失的嵌套 v1 平台登记', async () => {
       env = await createTestEnv();
       const nestedLib = {
