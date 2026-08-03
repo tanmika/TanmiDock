@@ -92,6 +92,12 @@ vi.mock('../../src/core/platform.js', async (importOriginal) => {
 vi.mock('../../src/core/transaction.js', () => ({
   Transaction: vi.fn(),
 }));
+vi.mock('../../src/core/store-write-protection.js', () => ({
+  assertPathOutsideStore: vi.fn(),
+  inspectGeneralProjectDirectory: vi.fn(),
+  isMaterializedStoreDirectory: vi.fn(),
+  prepareWritableDirectory: vi.fn(),
+}));
 vi.mock('../../src/utils/disk.js', () => ({
   formatSize: vi.fn(),
   checkDiskSpace: vi.fn(),
@@ -729,6 +735,7 @@ describe('link helpers', () => {
   describe('classifyLinkStatus', () => {
     let linkerMock: { getPathStatus: ReturnType<typeof vi.fn> };
     let fsMock: { lstat: ReturnType<typeof vi.fn> };
+    let inspectGeneralMock: ReturnType<typeof vi.fn>;
 
     beforeEach(async () => {
       const linker = await import('../../src/core/linker.js') as typeof linkerMock;
@@ -738,27 +745,26 @@ describe('link helpers', () => {
       const fs = await import('fs/promises');
       fsMock = fs.default as typeof fsMock;
       fsMock.lstat.mockReset();
+      const writeProtection = await import('../../src/core/store-write-protection.js');
+      inspectGeneralMock = vi.mocked(writeProtection.inspectGeneralProjectDirectory);
+      inspectGeneralMock.mockReset();
     });
 
     // --- General 库测试 ---
 
-    it('should return linked for General lib with correct symlink', async () => {
-      linkerMock.getPathStatus.mockResolvedValue('linked');
+    it('should migrate a correct legacy General symlink', async () => {
+      inspectGeneralMock.mockResolvedValue({ state: 'legacy-store-link' });
 
       const { classifyLinkStatus } = await import('../../src/commands/link.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/eigen', '/store/eigen/abc123', true, []
       );
 
-      expect(result).toBe('linked');
-      expect(linkerMock.getPathStatus).toHaveBeenCalledWith(
-        '/project/3rdParty/eigen',
-        '/store/eigen/abc123/_shared'
-      );
+      expect(result).toBe('relink');
     });
 
     it('should return relink for General lib with broken symlink', async () => {
-      linkerMock.getPathStatus.mockResolvedValue('broken_link');
+      inspectGeneralMock.mockResolvedValue({ state: 'foreign-link' });
 
       const { classifyLinkStatus } = await import('../../src/commands/link.js');
       const result = await classifyLinkStatus(
@@ -769,7 +775,7 @@ describe('link helpers', () => {
     });
 
     it('should return relink for General lib with wrong symlink target', async () => {
-      linkerMock.getPathStatus.mockResolvedValue('wrong_link');
+      inspectGeneralMock.mockResolvedValue({ state: 'foreign-link' });
 
       const { classifyLinkStatus } = await import('../../src/commands/link.js');
       const result = await classifyLinkStatus(
@@ -779,19 +785,28 @@ describe('link helpers', () => {
       expect(result).toBe('relink');
     });
 
-    it('should return replace for General lib that is a directory', async () => {
-      linkerMock.getPathStatus.mockResolvedValue('directory');
+    it('should stop for an unmanaged General physical directory', async () => {
+      inspectGeneralMock.mockResolvedValue({ state: 'physical-directory' });
+
+      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      await expect(
+        classifyLinkStatus('/project/3rdParty/eigen', '/store/eigen/abc123', true, [])
+      ).rejects.toThrow('未受管内容');
+    });
+
+    it('should return linked for a managed General project copy', async () => {
+      inspectGeneralMock.mockResolvedValue({ state: 'managed-copy' });
 
       const { classifyLinkStatus } = await import('../../src/commands/link.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/eigen', '/store/eigen/abc123', true, []
       );
 
-      expect(result).toBe('replace');
+      expect(result).toBe('linked');
     });
 
     it('should return link_new for General lib that is missing', async () => {
-      linkerMock.getPathStatus.mockResolvedValue('missing');
+      inspectGeneralMock.mockResolvedValue({ state: 'missing' });
 
       const { classifyLinkStatus } = await import('../../src/commands/link.js');
       const result = await classifyLinkStatus(
@@ -868,7 +883,7 @@ describe('link helpers', () => {
       // 复现场景：librocksdb 是 General 库，symlink 存在但目标已被清理
       // 旧代码只做 readLink + 字符串匹配，会误报 "已链接"
       // 修复后通过 getPathStatus 检测断链
-      linkerMock.getPathStatus.mockResolvedValue('broken_link');
+      inspectGeneralMock.mockResolvedValue({ state: 'foreign-link' });
 
       const { classifyLinkStatus } = await import('../../src/commands/link.js');
       const result = await classifyLinkStatus(

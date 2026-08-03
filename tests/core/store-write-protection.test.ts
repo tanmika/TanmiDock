@@ -3,6 +3,10 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import {
+  createManagedGeneralProjectDirectory,
+  hasMaterializationMarkerForSource,
+  inspectGeneralProjectDirectory,
+  inspectPlatformProjectDirectory,
   isMaterializedStoreDirectory,
   prepareWritableDirectory,
   removeMaterializationMarker,
@@ -267,6 +271,154 @@ describe('Store action write protection', () => {
     await fs.rm(generalPath, { recursive: true, force: true });
 
     await expect(isMaterializedStoreDirectory(linkPath, generalPath)).resolves.toBe(false);
+  });
+
+  it('creates an isolated General project copy and records its Store source', async () => {
+    const generalPath = path.join(storePath, 'libGeneral', 'generalCommit', '_shared');
+    const projectPath = path.join(projectRoot, 'libGeneral');
+    const linkedSource = path.join(storePath, 'linked-source');
+    await fs.mkdir(generalPath, { recursive: true });
+    await fs.mkdir(linkedSource, { recursive: true });
+    await fs.writeFile(path.join(generalPath, 'seed.txt'), 'seed', 'utf-8');
+    await fs.writeFile(path.join(linkedSource, 'linked.txt'), 'linked', 'utf-8');
+    await fs.symlink(linkedSource, path.join(generalPath, 'linked-dir'), 'dir');
+
+    await expect(
+      createManagedGeneralProjectDirectory(projectPath, generalPath)
+    ).resolves.toBe('created');
+
+    expect((await fs.lstat(projectPath)).isSymbolicLink()).toBe(false);
+    expect((await fs.lstat(path.join(projectPath, 'linked-dir'))).isSymbolicLink()).toBe(false);
+    await expect(isMaterializedStoreDirectory(projectPath, generalPath)).resolves.toBe(true);
+    await fs.writeFile(path.join(projectPath, 'linked-dir', 'generated.txt'), 'project', 'utf-8');
+    await expect(fs.access(path.join(linkedSource, 'generated.txt'))).rejects.toThrow();
+  });
+
+  it('retains an existing managed General copy from the same Store source', async () => {
+    const generalPath = path.join(storePath, 'libGeneral', 'generalCommit', '_shared');
+    const projectPath = path.join(projectRoot, 'libGeneral');
+    await fs.mkdir(generalPath, { recursive: true });
+    await fs.writeFile(path.join(generalPath, 'seed.txt'), 'seed', 'utf-8');
+    await createManagedGeneralProjectDirectory(projectPath, generalPath);
+    await fs.writeFile(path.join(projectPath, 'generated.txt'), 'keep', 'utf-8');
+
+    await expect(
+      createManagedGeneralProjectDirectory(projectPath, generalPath)
+    ).resolves.toBe('retained');
+
+    await expect(fs.readFile(path.join(projectPath, 'generated.txt'), 'utf-8')).resolves.toBe(
+      'keep'
+    );
+  });
+
+  it('migrates a legacy General Store link to a managed project copy', async () => {
+    const generalPath = path.join(storePath, 'libGeneral', 'generalCommit', '_shared');
+    const projectPath = path.join(projectRoot, 'libGeneral');
+    await fs.mkdir(generalPath, { recursive: true });
+    await fs.writeFile(path.join(generalPath, 'seed.txt'), 'seed', 'utf-8');
+    await fs.symlink(generalPath, projectPath, 'dir');
+
+    await expect(inspectGeneralProjectDirectory(projectPath, generalPath)).resolves.toMatchObject({
+      state: 'legacy-store-link',
+    });
+    await createManagedGeneralProjectDirectory(projectPath, generalPath);
+
+    await expect(inspectGeneralProjectDirectory(projectPath, generalPath)).resolves.toEqual({
+      state: 'managed-copy',
+    });
+  });
+
+  it('preserves an unmanaged physical directory when General linking stops', async () => {
+    const generalPath = path.join(storePath, 'libGeneral', 'generalCommit', '_shared');
+    const projectPath = path.join(projectRoot, 'libGeneral');
+    await fs.mkdir(generalPath, { recursive: true });
+    await fs.mkdir(projectPath, { recursive: true });
+    await fs.writeFile(path.join(projectPath, 'manual.txt'), 'keep', 'utf-8');
+
+    await expect(
+      createManagedGeneralProjectDirectory(projectPath, generalPath)
+    ).rejects.toThrow('未受管内容');
+    await expect(fs.readFile(path.join(projectPath, 'manual.txt'), 'utf-8')).resolves.toBe(
+      'keep'
+    );
+  });
+
+  it('recognizes a platform link container whose shared entries still match Store', async () => {
+    const commitPath = path.join(storePath, 'libPlatform', 'platformCommit');
+    const platformPath = path.join(commitPath, 'macOS');
+    const sharedPath = path.join(commitPath, '_shared');
+    const projectPath = path.join(projectRoot, 'libPlatform');
+    await fs.mkdir(platformPath, { recursive: true });
+    await fs.mkdir(path.join(sharedPath, 'headers'), { recursive: true });
+    await fs.writeFile(path.join(sharedPath, 'config.cmake'), 'config', 'utf-8');
+    await fs.writeFile(path.join(sharedPath, 'headers', 'api.h'), 'header', 'utf-8');
+    await fs.mkdir(projectPath, { recursive: true });
+    await fs.symlink(platformPath, path.join(projectPath, 'macOS'), 'dir');
+    await fs.copyFile(
+      path.join(sharedPath, 'config.cmake'),
+      path.join(projectPath, 'config.cmake')
+    );
+    await fs.symlink(
+      path.join(sharedPath, 'headers'),
+      path.join(projectPath, 'headers'),
+      'dir'
+    );
+
+    await expect(
+      inspectPlatformProjectDirectory(projectPath, commitPath, ['macOS'])
+    ).resolves.toEqual({ state: 'managed-platform-container' });
+  });
+
+  it('preserves a platform container that contains locally changed shared content', async () => {
+    const commitPath = path.join(storePath, 'libPlatform', 'platformCommit');
+    const platformPath = path.join(commitPath, 'macOS');
+    const sharedPath = path.join(commitPath, '_shared');
+    const projectPath = path.join(projectRoot, 'libPlatform');
+    await fs.mkdir(platformPath, { recursive: true });
+    await fs.mkdir(sharedPath, { recursive: true });
+    await fs.writeFile(path.join(sharedPath, 'config.cmake'), 'store', 'utf-8');
+    await fs.mkdir(projectPath, { recursive: true });
+    await fs.symlink(platformPath, path.join(projectPath, 'macOS'), 'dir');
+    await fs.writeFile(path.join(projectPath, 'config.cmake'), 'project', 'utf-8');
+
+    await expect(
+      inspectPlatformProjectDirectory(projectPath, commitPath, ['macOS'])
+    ).resolves.toEqual({
+      state: 'physical-directory',
+      reason: '共享项内容不匹配: config.cmake',
+    });
+    await expect(fs.readFile(path.join(projectPath, 'config.cmake'), 'utf-8')).resolves.toBe(
+      'project'
+    );
+  });
+
+  it('preserves a platform container with an extra local file', async () => {
+    const commitPath = path.join(storePath, 'libPlatform', 'platformCommit');
+    const platformPath = path.join(commitPath, 'macOS');
+    const projectPath = path.join(projectRoot, 'libPlatform');
+    await fs.mkdir(platformPath, { recursive: true });
+    await fs.mkdir(projectPath, { recursive: true });
+    await fs.symlink(platformPath, path.join(projectPath, 'macOS'), 'dir');
+    await fs.writeFile(path.join(projectPath, 'generated.txt'), 'keep', 'utf-8');
+
+    await expect(
+      inspectPlatformProjectDirectory(projectPath, commitPath, ['macOS'])
+    ).resolves.toEqual({
+      state: 'physical-directory',
+      reason: '共享项无法对应 Store: generated.txt',
+    });
+  });
+
+  it('recognizes a managed marker for reset after the Store source disappears', async () => {
+    const generalPath = path.join(storePath, 'libGeneral', 'generalCommit', '_shared');
+    const projectPath = path.join(projectRoot, 'libGeneral');
+    await fs.mkdir(generalPath, { recursive: true });
+    await fs.writeFile(path.join(generalPath, 'seed.txt'), 'seed', 'utf-8');
+    await createManagedGeneralProjectDirectory(projectPath, generalPath);
+    await fs.rm(generalPath, { recursive: true, force: true });
+
+    await expect(hasMaterializationMarkerForSource(projectPath, generalPath)).resolves.toBe(true);
+    await expect(isMaterializedStoreDirectory(projectPath, generalPath)).resolves.toBe(false);
   });
 
   it('rejects direct action targets inside Store', async () => {

@@ -4,6 +4,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import {
   createTestEnv,
   createMockStoreDataV2,
+  createMockGeneralStoreData,
   createMockProjectData,
   loadRegistry,
   saveRegistry,
@@ -11,6 +12,7 @@ import {
   runCommand,
   verifyDirectoryDeleted,
 } from './setup.js';
+import { createManagedGeneralProjectDirectory } from '../../src/core/store-write-protection.js';
 
 describe('tc025 reset command', () => {
   const cleanups: Array<() => Promise<void>> = [];
@@ -144,6 +146,57 @@ describe('tc025 reset command', () => {
     await verifyDirectoryDeleted(path.join(env.storeDir, libName, commit));
     await expect(fs.lstat(path.join(env.projectDir, '3rdparty', libName))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(fs.readFile(path.join(project2Dir, '3rdparty', libName, 'manual.txt'), 'utf-8')).resolves.toBe('keep');
+  });
+
+  it('should remove a managed General project copy while preserving unmanaged directories', async () => {
+    const env = await createTestEnv();
+    cleanups.push(env.cleanup);
+
+    const libName = 'libGeneralReset';
+    const commit = 'generalreset1234567890123456789012345678';
+    await createMockGeneralStoreData(env, libName, commit, { registerInRegistry: true });
+    const sharedPath = path.join(env.storeDir, libName, commit, '_shared');
+    const managedPath = path.join(env.projectDir, '3rdparty', libName);
+    await createManagedGeneralProjectDirectory(managedPath, sharedPath);
+
+    const unmanagedProject = path.join(env.tempDir, 'unmanaged-project');
+    const unmanagedPath = path.join(unmanagedProject, '3rdparty', libName);
+    await fs.mkdir(unmanagedPath, { recursive: true });
+    await fs.writeFile(path.join(unmanagedPath, 'manual.txt'), 'keep', 'utf-8');
+
+    const registry = await loadRegistry(env);
+    const managedHash = hashPath(env.projectDir);
+    const unmanagedHash = hashPath(unmanagedProject);
+    const dependency = {
+      libName,
+      commit,
+      platform: 'general',
+      linkedPath: path.join('3rdparty', libName),
+    };
+    registry.projects[managedHash] = {
+      path: env.projectDir,
+      configPath: '3rdparty/codepac-dep.json',
+      lastLinked: new Date().toISOString(),
+      platforms: ['macOS'],
+      dependencies: [dependency],
+    };
+    registry.projects[unmanagedHash] = {
+      path: unmanagedProject,
+      configPath: '3rdparty/codepac-dep.json',
+      lastLinked: new Date().toISOString(),
+      platforms: ['macOS'],
+      dependencies: [dependency],
+    };
+    registry.stores[`${libName}:${commit}:general`].usedBy = [managedHash, unmanagedHash];
+    await saveRegistry(env, registry);
+
+    await runCommand('reset', { libName, commit, yes: true }, env, env.tempDir);
+
+    await expect(fs.lstat(managedPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.readFile(path.join(unmanagedPath, 'manual.txt'), 'utf-8')).resolves.toBe(
+      'keep'
+    );
+    await verifyDirectoryDeleted(path.join(env.storeDir, libName, commit));
   });
 
   it('should reset project-scoped dependency discovered from second-level action targetdir', async () => {

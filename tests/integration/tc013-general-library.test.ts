@@ -15,10 +15,13 @@ import {
   createMockGeneralStoreData,
   loadRegistry,
   saveRegistry,
-  verifySymlink,
   type TestEnv,
 } from './setup.js';
-import { isSymlink, linkGeneral, restoreFromLink } from '../../src/core/linker.js';
+import { isSymlink, linkGeneral } from '../../src/core/linker.js';
+import {
+  isMaterializedStoreDirectory,
+  removeMaterializationMarker,
+} from '../../src/core/store-write-protection.js';
 import { isGeneralLib } from '../../src/core/store.js';
 import { GENERAL_PLATFORM } from '../../src/core/platform.js';
 import type { Registry } from '../../src/types/index.js';
@@ -83,7 +86,7 @@ describe('TC-013: General 类型库测试', () => {
   });
 
   describe('S-2.3.6: LINK_NEW General 库', () => {
-    it('should link General library as whole directory symlink', async () => {
+    it('should create an isolated managed project copy for a General library', async () => {
       env = await createTestEnv();
 
       const libName = 'libGeneralLink';
@@ -101,19 +104,17 @@ describe('TC-013: General 类型库测试', () => {
       // 链接 General 库
       await linkGeneral(localPath, sharedPath);
 
-      // 验证：localPath 是符号链接
-      const isLink = await isSymlink(localPath);
-      expect(isLink).toBe(true);
-
-      // 验证：指向 _shared
-      await verifySymlink(localPath, sharedPath);
+      expect(await isSymlink(localPath)).toBe(false);
+      await expect(isMaterializedStoreDirectory(localPath, sharedPath)).resolves.toBe(true);
 
       // 验证：可以访问共享文件
       const configContent = await fs.readFile(path.join(localPath, 'config.h'), 'utf-8');
       expect(configContent).toContain(libName);
+      await fs.writeFile(path.join(localPath, 'generated.txt'), 'project-only', 'utf-8');
+      await expect(fs.access(path.join(sharedPath, 'generated.txt'))).rejects.toThrow();
     });
 
-    it('should replace existing directory with symlink', async () => {
+    it('should preserve an unmanaged physical directory and stop', async () => {
       env = await createTestEnv();
 
       const libName = 'libGeneralReplace';
@@ -129,21 +130,15 @@ describe('TC-013: General 类型库测试', () => {
       await fs.mkdir(localPath, { recursive: true });
       await fs.writeFile(path.join(localPath, 'old-file.txt'), 'old content');
 
-      // 链接 General 库（应该替换）
-      await linkGeneral(localPath, sharedPath);
-
-      // 验证：localPath 是符号链接
-      const isLink = await isSymlink(localPath);
-      expect(isLink).toBe(true);
-
-      // 验证：旧文件不存在（被替换）
-      const entries = await fs.readdir(localPath);
-      expect(entries).not.toContain('old-file.txt');
+      await expect(linkGeneral(localPath, sharedPath)).rejects.toThrow('未受管内容');
+      await expect(fs.readFile(path.join(localPath, 'old-file.txt'), 'utf-8')).resolves.toBe(
+        'old content'
+      );
     });
   });
 
   describe('S-3.1.3: unlink General 库还原', () => {
-    it('should restore General library from symlink', async () => {
+    it('should release a managed General copy while preserving project content', async () => {
       env = await createTestEnv();
 
       const libName = 'libGeneralUnlink';
@@ -160,13 +155,12 @@ describe('TC-013: General 类型库测试', () => {
 
       // 链接 General 库
       await linkGeneral(localPath, sharedPath);
-      expect(await isSymlink(localPath)).toBe(true);
+      await expect(isMaterializedStoreDirectory(localPath, sharedPath)).resolves.toBe(true);
 
-      // 还原
-      await restoreFromLink(localPath);
+      await removeMaterializationMarker(localPath);
 
-      // 验证：不再是符号链接
       expect(await isSymlink(localPath)).toBe(false);
+      await expect(isMaterializedStoreDirectory(localPath, sharedPath)).resolves.toBe(false);
 
       // 验证：内容已复制
       const stat = await fs.stat(localPath);

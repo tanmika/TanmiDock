@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
-import { copyDir } from '../utils/fs-utils.js';
+import { copyDir, getDirectoryContentIdentity } from '../utils/fs-utils.js';
 import { debug, error, info } from '../utils/logger.js';
 import type { Transaction } from './transaction.js';
 
@@ -10,6 +10,33 @@ interface MaterializationMarker {
   version: 1;
   kind: 'store-shared-root';
   sourcePath: string;
+}
+
+export type GeneralProjectDirectoryState =
+  | 'missing'
+  | 'managed-copy'
+  | 'legacy-store-link'
+  | 'foreign-link'
+  | 'physical-directory'
+  | 'other-node';
+
+export interface GeneralProjectDirectoryInspection {
+  state: GeneralProjectDirectoryState;
+  actualSourcePath?: string;
+}
+
+export type PlatformProjectDirectoryState =
+  | 'missing'
+  | 'managed-platform-container'
+  | 'store-platform-link'
+  | 'foreign-link'
+  | 'physical-directory'
+  | 'other-node';
+
+export interface PlatformProjectDirectoryInspection {
+  state: PlatformProjectDirectoryState;
+  actualSourcePath?: string;
+  reason?: string;
 }
 
 export interface PrepareWritableDirectoriesOptions {
@@ -91,6 +118,188 @@ async function resolveSymbolicLinkTarget(linkPath: string): Promise<string> {
   }
 }
 
+function pathsEqual(left: string, right: string): boolean {
+  const resolvedLeft = path.resolve(left);
+  const resolvedRight = path.resolve(right);
+  if (process.platform === 'win32') {
+    return resolvedLeft.toLowerCase() === resolvedRight.toLowerCase();
+  }
+  return resolvedLeft === resolvedRight;
+}
+
+async function pathsReferToSameLocation(left: string, right: string): Promise<boolean> {
+  try {
+    const [realLeft, realRight] = await Promise.all([fs.realpath(left), fs.realpath(right)]);
+    return pathsEqual(realLeft, realRight);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    return pathsEqual(left, right);
+  }
+}
+
+async function filesEqual(left: string, right: string): Promise<boolean> {
+  const [leftContent, rightContent] = await Promise.all([
+    fs.readFile(left),
+    fs.readFile(right),
+  ]);
+  return leftContent.equals(rightContent);
+}
+
+async function sharedEntriesEqual(projectEntry: string, storeEntry: string): Promise<boolean> {
+  const [projectStat, storeStat] = await Promise.all([
+    fs.lstat(projectEntry),
+    fs.lstat(storeEntry),
+  ]);
+  if (projectStat.isSymbolicLink() && storeStat.isSymbolicLink()) {
+    const [projectTarget, storeTarget] = await Promise.all([
+      fs.readlink(projectEntry),
+      fs.readlink(storeEntry),
+    ]);
+    return projectTarget === storeTarget;
+  }
+  if (projectStat.isSymbolicLink()) {
+    const actualSource = await resolveSymbolicLinkTarget(projectEntry);
+    return pathsReferToSameLocation(actualSource, storeEntry);
+  }
+  if (projectStat.isFile() && storeStat.isFile()) {
+    return filesEqual(projectEntry, storeEntry);
+  }
+  if (
+    projectStat.isDirectory() &&
+    !projectStat.isSymbolicLink() &&
+    storeStat.isDirectory() &&
+    !storeStat.isSymbolicLink()
+  ) {
+    const [projectIdentity, storeIdentity] = await Promise.all([
+      getDirectoryContentIdentity(projectEntry),
+      getDirectoryContentIdentity(storeEntry),
+    ]);
+    return (
+      projectIdentity.contentHash === storeIdentity.contentHash &&
+      projectIdentity.nodeCount === storeIdentity.nodeCount &&
+      projectIdentity.fileCount === storeIdentity.fileCount
+    );
+  }
+  return false;
+}
+
+/**
+ * 识别 TanmiDock 生成的平台链接容器。平台子目录必须准确指向当前 Store，根目录中的
+ * 其它条目必须能与 `_shared` 中的同名内容对应；额外文件或已变化的项目副本会停止转换。
+ */
+export async function inspectPlatformProjectDirectory(
+  directoryPath: string,
+  storeCommitPath: string,
+  expectedPlatforms: string[]
+): Promise<PlatformProjectDirectoryInspection> {
+  let stat;
+  try {
+    stat = await fs.lstat(directoryPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
+    throw err;
+  }
+
+  const expectedPlatformSet = new Set(expectedPlatforms);
+  if (stat.isSymbolicLink()) {
+    const actualSourcePath = await resolveSymbolicLinkTarget(directoryPath);
+    let linksToExpectedPlatform = false;
+    for (const platform of expectedPlatforms) {
+      if (await pathsReferToSameLocation(
+        actualSourcePath,
+        path.join(storeCommitPath, platform)
+      )) {
+        linksToExpectedPlatform = true;
+        break;
+      }
+    }
+    return {
+      state: linksToExpectedPlatform ? 'store-platform-link' : 'foreign-link',
+      actualSourcePath,
+    };
+  }
+  if (!stat.isDirectory()) return { state: 'other-node' };
+
+  const entries = await fs.readdir(directoryPath, { withFileTypes: true });
+  const linkedPlatforms = new Set<string>();
+  const sharedPath = path.join(storeCommitPath, '_shared');
+  for (const entry of entries) {
+    const projectEntry = path.join(directoryPath, entry.name);
+    if (expectedPlatformSet.has(entry.name)) {
+      if (!entry.isSymbolicLink()) {
+        return {
+          state: 'physical-directory',
+          reason: `平台项不是符号链接: ${entry.name}`,
+        };
+      }
+      const target = await resolveSymbolicLinkTarget(projectEntry);
+      if (!(await pathsReferToSameLocation(
+        target,
+        path.join(storeCommitPath, entry.name)
+      ))) {
+        return {
+          state: 'physical-directory',
+          reason: `平台链接目标不匹配: ${entry.name}`,
+        };
+      }
+      linkedPlatforms.add(entry.name);
+      continue;
+    }
+
+    const storeEntry = path.join(sharedPath, entry.name);
+    try {
+      if (!(await sharedEntriesEqual(projectEntry, storeEntry))) {
+        return {
+          state: 'physical-directory',
+          reason: `共享项内容不匹配: ${entry.name}`,
+        };
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return {
+          state: 'physical-directory',
+          reason: `共享项无法对应 Store: ${entry.name}`,
+        };
+      }
+      throw err;
+    }
+  }
+
+  const missingPlatforms = expectedPlatforms.filter((platform) => !linkedPlatforms.has(platform));
+  if (missingPlatforms.length > 0) {
+    return {
+      state: 'physical-directory',
+      reason: `缺少平台链接: ${missingPlatforms.join(',')}`,
+    };
+  }
+  return { state: 'managed-platform-container' };
+}
+
+async function readMaterializationMarker(
+  directoryPath: string
+): Promise<MaterializationMarker | null> {
+  try {
+    const markerContent = await fs.readFile(
+      path.join(directoryPath, MATERIALIZATION_MARKER),
+      'utf-8'
+    );
+    const marker = JSON.parse(markerContent) as Partial<MaterializationMarker>;
+    if (
+      marker.version !== 1 ||
+      marker.kind !== 'store-shared-root' ||
+      typeof marker.sourcePath !== 'string' ||
+      !path.isAbsolute(marker.sourcePath)
+    ) {
+      return null;
+    }
+    return marker as MaterializationMarker;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    if (err instanceof SyntaxError) return null;
+    throw err;
+  }
+}
+
 function isSharedMaterializationSource(storePath: string, targetPath: string): boolean {
   const resolvedStorePath = path.resolve(storePath);
   const resolvedTargetPath = path.resolve(targetPath);
@@ -120,12 +329,8 @@ export async function isMaterializedStoreDirectory(
   expectedSourcePath: string
 ): Promise<boolean> {
   try {
-    const markerContent = await fs.readFile(
-      path.join(directoryPath, MATERIALIZATION_MARKER),
-      'utf-8'
-    );
-    const marker = JSON.parse(markerContent) as MaterializationMarker;
-    if (marker.version !== 1 || marker.kind !== 'store-shared-root') return false;
+    const marker = await readMaterializationMarker(directoryPath);
+    if (!marker) return false;
     // 项目副本只有在登记来源和当前期望来源都仍然存在时才是有效链接状态。
     const [recordedSource, expectedSource] = await Promise.all([
       fs.realpath(marker.sourcePath),
@@ -137,6 +342,132 @@ export async function isMaterializedStoreDirectory(
     );
   } catch {
     return false;
+  }
+}
+
+/**
+ * 判断目录标记是否属于指定 Store 来源。该检查不要求 Store 内容仍然存在，供 reset
+ * 在删除缓存前识别受管项目副本；链接有效性仍由 isMaterializedStoreDirectory 判断。
+ */
+export async function hasMaterializationMarkerForSource(
+  directoryPath: string,
+  expectedSourcePath: string
+): Promise<boolean> {
+  const marker = await readMaterializationMarker(directoryPath);
+  return marker ? pathsEqual(marker.sourcePath, expectedSourcePath) : false;
+}
+
+/** 统一分类 General 项目目录，所有链接、状态和清理流程共享同一目录语义。 */
+export async function inspectGeneralProjectDirectory(
+  directoryPath: string,
+  expectedSourcePath: string
+): Promise<GeneralProjectDirectoryInspection> {
+  let stat;
+  try {
+    stat = await fs.lstat(directoryPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
+    throw err;
+  }
+
+  if (stat.isSymbolicLink()) {
+    const actualSourcePath = await resolveSymbolicLinkTarget(directoryPath);
+    return {
+      state: (await pathsReferToSameLocation(actualSourcePath, expectedSourcePath))
+        ? 'legacy-store-link'
+        : 'foreign-link',
+      actualSourcePath,
+    };
+  }
+
+  if (stat.isDirectory()) {
+    return {
+      state: (await isMaterializedStoreDirectory(directoryPath, expectedSourcePath))
+        ? 'managed-copy'
+        : 'physical-directory',
+    };
+  }
+
+  return { state: 'other-node' };
+}
+
+/**
+ * 创建 General 项目受管物理副本。调用方负责先用项目事务备份可替换路径；本函数
+ * 对普通物理目录和普通文件始终停止处理，并在独立调用失败时恢复原符号链接。
+ */
+export async function createManagedGeneralProjectDirectory(
+  directoryPath: string,
+  sourcePath: string
+): Promise<'created' | 'retained'> {
+  const target = path.resolve(directoryPath);
+  const source = path.resolve(sourcePath);
+  const inspection = await inspectGeneralProjectDirectory(target, source);
+  debug(
+    `[store-write-guard] General 项目目录创建开始: target=${target}, source=${source}, ` +
+      `inputState=${inspection.state}, actualSource=${inspection.actualSourcePath ?? 'none'}`
+  );
+
+  if (inspection.state === 'managed-copy') {
+    debug(
+      `[store-write-guard] General 项目目录保持不变: target=${target}, source=${source}, ` +
+        'inputState=managed-copy, output=retained'
+    );
+    return 'retained';
+  }
+  if (inspection.state === 'physical-directory' || inspection.state === 'other-node') {
+    const message =
+      `项目依赖路径包含未受管内容，已保留并停止 General 链接: ${target}`;
+    error(
+      `[store-write-guard] General 项目目录拒绝替换: target=${target}, source=${source}, ` +
+        `inputState=${inspection.state}, action=keep-and-stop`
+    );
+    throw new Error(message);
+  }
+
+  const originalLinkTarget =
+    inspection.state === 'legacy-store-link' || inspection.state === 'foreign-link'
+      ? await fs.readlink(target)
+      : null;
+  if (originalLinkTarget !== null) await fs.unlink(target);
+
+  try {
+    const sourceStat = await fs.lstat(source);
+    if (!sourceStat.isDirectory() || sourceStat.isSymbolicLink()) {
+      throw new Error(`General Store 来源不是实体目录: ${source}`);
+    }
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    // General 项目副本展开内部链接，确保项目写入不会通过子链接回到 Store。
+    await copyDir(source, target, { preserveSymlinks: false });
+    const marker: MaterializationMarker = {
+      version: 1,
+      kind: 'store-shared-root',
+      sourcePath: source,
+    };
+    await fs.writeFile(
+      path.join(target, MATERIALIZATION_MARKER),
+      JSON.stringify(marker, null, 2),
+      'utf-8'
+    );
+    debug(
+      `[store-write-guard] General 项目目录创建完成: target=${target}, source=${source}, ` +
+        `inputState=${inspection.state}, marker=${MATERIALIZATION_MARKER}, output=managed-copy`
+    );
+    return 'created';
+  } catch (err) {
+    await fs.rm(target, { recursive: true, force: true }).catch(() => {});
+    if (originalLinkTarget !== null) {
+      await fs.symlink(
+        originalLinkTarget,
+        target,
+        process.platform === 'win32' ? 'junction' : 'dir'
+      );
+    }
+    error(
+      `[store-write-guard] General 项目目录创建失败: target=${target}, source=${source}, ` +
+        `inputState=${inspection.state}, restored=${originalLinkTarget !== null}, ` +
+        `message=${(err as Error).message}`
+    );
+    throw err;
   }
 }
 

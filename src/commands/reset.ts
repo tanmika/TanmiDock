@@ -8,8 +8,9 @@ import { ensureInitialized } from '../core/guard.js';
 import { getRegistry } from '../core/registry.js';
 import { getStorePath } from '../core/config.js';
 import { findCodepacConfig, parseCodepacDep, extractDependencies, extractActions, buildActionExecutionPlan, extractNestedDependencies, resolveProjectRootPath } from '../core/parser.js';
-import { getBaseKeyForCodepac, shrinkHome } from '../core/platform.js';
+import { GENERAL_PLATFORM, getBaseKeyForCodepac, shrinkHome } from '../core/platform.js';
 import { isSymlink } from '../core/linker.js';
+import { hasMaterializationMarkerForSource } from '../core/store-write-protection.js';
 import { SpaceService } from '../core/space/service.js';
 import { withGlobalLock } from '../utils/global-lock.js';
 import { findSubmoduleConfigs } from '../utils/git.js';
@@ -118,7 +119,7 @@ export async function resetLibrary(
   const recovered = await executor.recoverPending();
   debug(`[reset] 清理日志恢复完成: recovered=${recovered}`);
 
-  await cleanupProjectLinks(affectedProjects);
+  await cleanupProjectLinks(affectedProjects, storePath);
   removeProjectDependencyMetadata(registry, targets, affectedProjects);
   const plan = await spaceService.buildCleanupPlan({
     reason: 'reset',
@@ -348,7 +349,7 @@ async function confirmReset(projectMatches: ProjectMatch[], autoYes: boolean): P
   return confirmed;
 }
 
-async function cleanupProjectLinks(projectMatches: ProjectMatch[]): Promise<void> {
+async function cleanupProjectLinks(projectMatches: ProjectMatch[], storePath: string): Promise<void> {
   const visitedPaths = new Set<string>();
 
   for (const match of projectMatches) {
@@ -361,6 +362,15 @@ async function cleanupProjectLinks(projectMatches: ProjectMatch[]): Promise<void
         if (await isSymlink(localPath)) {
           await fs.unlink(localPath);
           info(`清理项目链接: ${shrinkHome(localPath)}`);
+        } else if (
+          dep.platform === GENERAL_PLATFORM &&
+          (await hasMaterializationMarkerForSource(
+            localPath,
+            path.join(storePath, dep.libName, dep.commit, '_shared')
+          ))
+        ) {
+          await fs.rm(localPath, { recursive: true, force: true });
+          info(`清理 General 项目副本: ${shrinkHome(localPath)}`);
         }
       } catch (err) {
         warn(`清理项目链接失败: ${shrinkHome(localPath)} - ${(err as Error).message}`);

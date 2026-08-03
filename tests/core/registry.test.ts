@@ -863,10 +863,21 @@ describe('registry', () => {
         createdAt: '2026-01-01',
         lastAccess: '2026-01-01',
       };
+      const persistedLibrary = {
+        libName: 'glew',
+        commit: 'commit1',
+        branch: 'main',
+        url: '',
+        platforms: ['macOS'],
+        size: 10,
+        referencedBy: [],
+        createdAt: '2026-01-01',
+        lastAccess: '2026-01-01',
+      };
       fsMock.readFile.mockResolvedValue(JSON.stringify({
         version: '1.0.0',
         projects: {},
-        libraries: {},
+        libraries: { 'glew:commit1': persistedLibrary },
         stores: { 'glew:commit1:macOS': persistedEntry },
         manualUnavailablePlatforms: {},
       }));
@@ -877,6 +888,7 @@ describe('registry', () => {
 
       expect(registry.getStore('glew:commit1:macOS')?.lastAccess).toBe('2026-08-03');
       expect(registry.getPersistedLibraryStores('glew', 'commit1')).toEqual([persistedEntry]);
+      expect(registry.getPersistedLibrary('glew', 'commit1')).toEqual(persistedLibrary);
       expect(registry.snapshotPersistedState().stores['glew:commit1:macOS'])
         .toEqual(persistedEntry);
     });
@@ -971,6 +983,90 @@ describe('registry', () => {
       ]);
       expect(persisted.stores['glew:commit1:macOS']).toBeUndefined();
       expect(persisted.stores['glew:commit1:general']).toMatchObject({ usedBy: [projectHash] });
+    });
+
+    it('原子保存 General 到具体平台并按项目实际平台分配引用', async () => {
+      const crypto = await import('crypto');
+      const projectHash = crypto.createHash('md5').update('/project-a').digest('hex').slice(0, 12);
+      const oldGeneralEntry = {
+        libName: 'glew',
+        commit: 'commit1',
+        platform: 'general',
+        branch: 'main',
+        url: '',
+        size: 30,
+        fileCount: 3,
+        nodeCount: 3,
+        contentHash: 'a'.repeat(64),
+        integrityVersion: 2 as const,
+        usedBy: [projectHash],
+        createdAt: '2026-01-01',
+        lastAccess: '2026-01-01',
+      };
+      const diskRegistry = {
+        version: '1.0.0',
+        projects: {
+          [projectHash]: {
+            path: '/project-a',
+            configPath: '/project-a/codepac-dep.json',
+            lastLinked: '2026-01-01',
+            platforms: ['macOS'],
+            dependencies: [{
+              libName: 'glew', commit: 'commit1', platform: 'general', linkedPath: '3rdparty/glew',
+            }],
+          },
+        },
+        libraries: {
+          'glew:commit1': {
+            libName: 'glew', commit: 'commit1', branch: 'main', url: '',
+            platforms: ['general'], size: 30, isGeneral: true,
+            referencedBy: [projectHash], createdAt: '2026-01-01', lastAccess: '2026-01-01',
+          },
+        },
+        stores: { 'glew:commit1:general': oldGeneralEntry },
+        manualUnavailablePlatforms: {},
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(diskRegistry));
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      registry.updateProject(projectHash, {
+        dependencies: [{
+          libName: 'glew', commit: 'commit1', platform: 'macOS', linkedPath: '3rdparty/glew',
+        }],
+      });
+      const entry = (platform: string, size: number) => ({
+        ...oldGeneralEntry,
+        platform,
+        size,
+        contentHash: platform === 'macOS' ? 'b'.repeat(64) : 'c'.repeat(64),
+        usedBy: [],
+      });
+
+      const library = await registry.convertStoreLayoutToPlatformsAtomically(
+        [entry('macOS', 20), entry('iOS', 25), entry('_shared', 5)],
+        oldGeneralEntry,
+        [projectHash]
+      );
+
+      expect(library).toMatchObject({
+        platforms: expect.arrayContaining(['macOS', 'iOS']),
+        isGeneral: false,
+        size: 50,
+      });
+      expect(library.platforms).toHaveLength(2);
+      expect(registry.getStore('glew:commit1:general')).toBeUndefined();
+      expect(registry.getStore('glew:commit1:macOS')?.usedBy).toEqual([projectHash]);
+      expect(registry.getStore('glew:commit1:iOS')?.usedBy).toEqual([]);
+      expect(registry.getStore('glew:commit1:_shared')?.usedBy).toEqual([]);
+      const persistedCall = fsMock.writeFile.mock.calls.at(-1);
+      const persisted = JSON.parse(String(persistedCall?.[0]));
+      expect(persisted.projects[projectHash].dependencies).toEqual([
+        expect.objectContaining({ libName: 'glew', platform: 'macOS' }),
+      ]);
+      expect(persisted.stores['glew:commit1:general']).toBeUndefined();
+      expect(persisted.stores['glew:commit1:macOS'].usedBy).toEqual([projectHash]);
+      expect(persisted.stores['glew:commit1:iOS'].usedBy).toEqual([]);
     });
 
     it('拒绝缺少旧引用项目的 Store 布局转换', async () => {

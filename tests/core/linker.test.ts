@@ -48,6 +48,10 @@ vi.mock('../../src/utils/fs-utils.js', () => ({
   ),
 }));
 
+vi.mock('../../src/core/store-write-protection.js', () => ({
+  createManagedGeneralProjectDirectory: vi.fn(),
+}));
+
 describe('linker', () => {
   let fsMock: {
     lstat: ReturnType<typeof vi.fn>;
@@ -628,86 +632,36 @@ describe('linker', () => {
   });
 
   describe('linkGeneral', () => {
-    it('should create symlink for entire directory', async () => {
+    it('should create a managed project copy for the entire General directory', async () => {
       const { linkGeneral } = await import('../../src/core/linker.js');
-
-      fsMock.rm.mockResolvedValue(undefined);
-      fsMock.symlink.mockResolvedValue(undefined);
+      const writeProtection = await import('../../src/core/store-write-protection.js');
 
       await linkGeneral('/project/3rdparty/eigen', '/store/eigen/abc123/_shared');
 
-      expect(fsMock.rm).toHaveBeenCalledWith('/project/3rdparty/eigen', {
-        recursive: true,
-        force: true,
-      });
-      expect(fsMock.symlink).toHaveBeenCalledWith(
-        '/store/eigen/abc123/_shared',
+      expect(writeProtection.createManagedGeneralProjectDirectory).toHaveBeenCalledWith(
         '/project/3rdparty/eigen',
-        'dir'
+        '/store/eigen/abc123/_shared'
       );
     });
 
-    it('should replace existing directory with symlink', async () => {
+    it('should propagate a managed-copy creation failure', async () => {
       const { linkGeneral } = await import('../../src/core/linker.js');
-
-      fsMock.rm.mockResolvedValue(undefined);
-      fsMock.symlink.mockResolvedValue(undefined);
-
-      // 模拟已存在目录
-      await linkGeneral('/project/3rdparty/eigen', '/store/eigen/abc123/_shared');
-
-      // 应该先删除旧目录
-      expect(fsMock.rm).toHaveBeenCalledWith('/project/3rdparty/eigen', {
-        recursive: true,
-        force: true,
-      });
-
-      // 然后创建符号链接
-      expect(fsMock.symlink).toHaveBeenCalledWith(
-        '/store/eigen/abc123/_shared',
-        '/project/3rdparty/eigen',
-        'dir'
+      const writeProtection = await import('../../src/core/store-write-protection.js');
+      vi.mocked(writeProtection.createManagedGeneralProjectDirectory).mockRejectedValueOnce(
+        new Error('未受管目录')
       );
+
+      await expect(
+        linkGeneral('/project/3rdparty/eigen', '/store/eigen/abc123/_shared')
+      ).rejects.toThrow('未受管目录');
     });
 
-    it('should use junction on Windows', async () => {
-      // 重新设置 mock 以使用 Windows
-      vi.resetModules();
-
-      // 临时修改 isWindows 返回值
-      vi.doMock('../../src/core/platform.js', () => ({
-        isWindows: vi.fn(() => true),
-        isPlatformDir: vi.fn((name: string) => ['macOS', 'iOS'].includes(name)),
-        normalizePlatformValue: vi.fn((name: string) => name),
-        KNOWN_PLATFORM_VALUES: [
-          'macOS',
-          'macOS-asan',
-          'Win',
-          'iOS',
-          'iOS-asan',
-          'android',
-          'android-asan',
-          'android-hwasan',
-          'ubuntu',
-          'wasm',
-          'ohos',
-        ],
-      }));
-
-      const fs = await import('fs/promises');
-      const fsMockWin = fs.default as typeof fsMock;
-      fsMockWin.rm.mockResolvedValue(undefined);
-      fsMockWin.symlink.mockResolvedValue(undefined);
-
+    it('should not create a Store symlink directly', async () => {
       const { linkGeneral } = await import('../../src/core/linker.js');
 
       await linkGeneral('/project/3rdparty/eigen', '/store/eigen/abc123/_shared');
 
-      expect(fsMockWin.symlink).toHaveBeenCalledWith(
-        '/store/eigen/abc123/_shared',
-        '/project/3rdparty/eigen',
-        'junction'
-      );
+      expect(fsMock.symlink).not.toHaveBeenCalled();
     });
   });
 

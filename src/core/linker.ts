@@ -9,6 +9,7 @@ import { isWindows, KNOWN_PLATFORM_VALUES, isPlatformDir, normalizePlatformValue
 import { copyDir, isPathMissingError } from '../utils/fs-utils.js';
 import * as logger from '../utils/logger.js';
 import * as config from './config.js';
+import { createManagedGeneralProjectDirectory } from './store-write-protection.js';
 
 const PROJECT_MUTABLE_SHARED_DIRECTORIES = new Set(['.cache']);
 
@@ -601,14 +602,9 @@ export async function cleanupEmptyLocalDirectory(localPath: string): Promise<boo
   }
 }
 
-/**
- * 为 General 类型库创建整目录符号链接
- * 将 localPath 整个变为符号链接，指向 Store 的 _shared
- */
+/** 为 General 类型库创建项目受管物理副本，隔离项目写入与 Store 内容。 */
 export async function linkGeneral(localPath: string, storeSharedPath: string): Promise<void> {
-  await fs.rm(localPath, { recursive: true, force: true });
-  const type = isWindows() ? 'junction' : 'dir';
-  await fs.symlink(storeSharedPath, localPath, type);
+  await createManagedGeneralProjectDirectory(localPath, storeSharedPath);
 }
 
 /**

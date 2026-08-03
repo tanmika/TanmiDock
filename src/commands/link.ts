@@ -3,6 +3,8 @@
  */
 import path from 'path';
 import fs from 'fs/promises';
+import crypto from 'crypto';
+import { createReadStream } from 'node:fs';
 import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
 import * as config from '../core/config.js';
@@ -48,7 +50,7 @@ import {
   findUnknownIntegrityStores,
 } from '../core/store-integrity.js';
 import { formatSize, checkDiskSpace } from '../utils/disk.js';
-import { getDirSize, isPathMissingError } from '../utils/fs-utils.js';
+import { getDirectoryContentIdentity, getDirSize, isPathMissingError } from '../utils/fs-utils.js';
 import { ProgressTracker, DownloadMonitor, MultiBarManager } from '../utils/progress.js';
 import { success, warn, error, info, hint, blank, separator, debug } from '../utils/logger.js';
 import { verifyLocalCommit, findSubmoduleConfigs } from '../utils/git.js';
@@ -78,6 +80,8 @@ import pLimit from 'p-limit';
 import { EXIT_CODES } from '../utils/exit-codes.js';
 import {
   assertPathOutsideStore,
+  inspectGeneralProjectDirectory,
+  inspectPlatformProjectDirectory,
   isMaterializedStoreDirectory,
   prepareWritableDirectory,
 } from '../core/store-write-protection.js';
@@ -182,6 +186,7 @@ interface LinkScopeParams {
   scope?: string;
   skipActions?: string[];
   generalLayoutConversions: GeneralLayoutConversionQueue;
+  platformLayoutConversions: PlatformLayoutConversionQueue;
 }
 
 interface LinkScopeResult {
@@ -456,20 +461,55 @@ interface PendingGeneralLayoutConversion {
   dependency: ParsedDependency;
   downloadResult: codepac.DownloadResult;
   stages: string[];
+  requestIdentity: string;
+  contentIdentity: string;
 }
 
 class GeneralLayoutConversionQueue {
   private readonly requests = new Map<string, PendingGeneralLayoutConversion>();
   private readonly retainedTempDirs = new Set<string>();
 
-  register(
+  async register(
     dependency: ParsedDependency,
     downloadResult: codepac.DownloadResult,
-    stage: string
-  ): boolean {
+    stage: string,
+    vars?: Record<string, string>
+  ): Promise<boolean> {
     const key = JSON.stringify([dependency.libName, dependency.commit]);
+    const requestIdentity = layoutDependencyRequestIdentity(dependency, vars);
+    const sourceSharedPath = path.join(downloadResult.libDir, SHARED_PLATFORM);
+    let identitySource = downloadResult.libDir;
+    try {
+      const stat = await fs.lstat(sourceSharedPath);
+      if (stat.isDirectory() && !stat.isSymbolicLink()) identitySource = sourceSharedPath;
+    } catch (err) {
+      if (!isPathMissingError(err)) throw err;
+    }
+    const content = await getDirectoryContentIdentity(identitySource);
+    const contentIdentity = JSON.stringify([
+      content.integrityVersion,
+      content.nodeCount,
+      content.fileCount,
+      content.contentHash,
+    ]);
     const existing = this.requests.get(key);
     if (existing) {
+      if (
+        existing.requestIdentity !== requestIdentity ||
+        existing.contentIdentity !== contentIdentity
+      ) {
+        error(
+          `[link-layout] General 转换请求冲突: lib=${dependency.libName}, ` +
+          `commit=${dependency.commit}, firstStages=${existing.stages.join(',')}, ` +
+          `currentStage=${stage}, firstRequest=${existing.requestIdentity}, ` +
+          `currentRequest=${requestIdentity}, firstContent=${existing.contentIdentity}, ` +
+          `currentContent=${contentIdentity}, action=keep-store-and-stop`
+        );
+        throw new Error(
+          `同一库版本的 General 下载内容或下载配置不一致，拒绝转换: ` +
+          `${dependency.libName}@${dependency.commit}`
+        );
+      }
       if (!existing.stages.includes(stage)) existing.stages.push(stage);
       debug(
         `[link-layout] General 转换请求合并: lib=${dependency.libName}, ` +
@@ -483,6 +523,8 @@ class GeneralLayoutConversionQueue {
       dependency: structuredClone(dependency),
       downloadResult,
       stages: [stage],
+      requestIdentity,
+      contentIdentity,
     });
     this.retainedTempDirs.add(downloadResult.tempDir);
     debug(
@@ -515,6 +557,313 @@ class GeneralLayoutConversionQueue {
   }
 }
 
+interface PendingPlatformLayoutConversion {
+  dependency: ParsedDependency;
+  downloadResult: codepac.DownloadResult;
+  /** 当前保留下载来源中实际存在的平台。 */
+  platforms: string[];
+  /** 各处理阶段提出的平台需求，用于诊断；最终需求以项目配置解析结果为准。 */
+  requestedPlatforms: string[];
+  stages: string[];
+  vars: Record<string, string>;
+  useGitLightweightDownload: boolean;
+  requestIdentity: string;
+}
+
+async function layoutDownloadEntryIdentity(targetPath: string): Promise<string> {
+  const stat = await fs.lstat(targetPath);
+  if (stat.isSymbolicLink()) {
+    return stableJson({ kind: 'symlink', target: await fs.readlink(targetPath) });
+  }
+  if (stat.isDirectory()) {
+    return stableJson({ kind: 'directory', ...(await getDirectoryContentIdentity(targetPath)) });
+  }
+  if (!stat.isFile()) throw new Error(`下载内容包含不支持的节点类型: ${targetPath}`);
+
+  const contentHash = await new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = createReadStream(targetPath);
+    let bytesRead = 0;
+    stream.on('data', (chunk: Buffer | string) => {
+      bytesRead += Buffer.byteLength(chunk);
+      hash.update(chunk);
+    });
+    stream.on('error', reject);
+    stream.on('end', () => {
+      if (bytesRead !== stat.size) {
+        reject(
+          new Error(
+            `下载内容核对期间文件长度发生变化: path=${targetPath}, ` +
+            `expected=${stat.size}, actual=${bytesRead}`
+          )
+        );
+        return;
+      }
+      resolve(hash.digest('hex'));
+    });
+  });
+  return stableJson({ kind: 'file', size: stat.size, contentHash });
+}
+
+async function assertPlatformDownloadOverlapMatches(
+  previous: codepac.DownloadResult,
+  current: codepac.DownloadResult,
+  requireAllPreviousPlatforms: boolean
+): Promise<void> {
+  const previousShared = [...new Set(previous.sharedFiles)].sort();
+  const currentShared = [...new Set(current.sharedFiles)].sort();
+  if (stableJson(previousShared) !== stableJson(currentShared)) {
+    throw new Error(
+      `平台下载的共享内容集合发生变化: ` +
+      `previous=${previousShared.join(',') || 'none'}, current=${currentShared.join(',') || 'none'}`
+    );
+  }
+
+  const previousPlatforms = [...new Set(previous.platformDirs)].sort();
+  const currentPlatformSet = new Set(current.platformDirs);
+  if (requireAllPreviousPlatforms) {
+    const missing = previousPlatforms.filter((platform) => !currentPlatformSet.has(platform));
+    if (missing.length > 0) {
+      throw new Error(`平台补充下载缺少首次下载平台: ${missing.join(',')}`);
+    }
+  }
+  const overlappingPlatforms = previousPlatforms.filter((platform) => currentPlatformSet.has(platform));
+  const overlappingEntries = [...new Set([
+    ...overlappingPlatforms,
+    ...previousShared,
+  ])].sort();
+  for (const entry of overlappingEntries) {
+    const [previousIdentity, expandedIdentity] = await Promise.all([
+      layoutDownloadEntryIdentity(path.join(previous.libDir, entry)),
+      layoutDownloadEntryIdentity(path.join(current.libDir, entry)),
+    ]);
+    if (previousIdentity !== expandedIdentity) {
+      throw new Error(`平台下载的重叠内容发生变化: entry=${entry}`);
+    }
+  }
+}
+
+/**
+ * General 转具体平台必须等待全部引用项目都完成解析和预检，因此下载阶段只登记来源，
+ * 并保留临时目录到项目事务的统一转换阶段。
+ */
+class PlatformLayoutConversionQueue {
+  private readonly requests = new Map<string, PendingPlatformLayoutConversion>();
+  private readonly retainedTempDirs = new Set<string>();
+
+  async register(
+    dependency: ParsedDependency,
+    downloadResult: codepac.DownloadResult,
+    platforms: string[],
+    stage: string,
+    vars: Record<string, string> | undefined,
+    useGitLightweightDownload: boolean
+  ): Promise<boolean> {
+    const key = JSON.stringify([dependency.libName, dependency.commit]);
+    const normalizedPlatforms = [...new Set(downloadResult.platformDirs)].sort();
+    const normalizedRequestedPlatforms = [...new Set(platforms)].sort();
+    const requestIdentity = layoutDependencyRequestIdentity(dependency, vars);
+    const existing = this.requests.get(key);
+    if (existing) {
+      if (existing.requestIdentity !== requestIdentity) {
+        error(
+          `[link-platform-layout] 转换请求冲突: lib=${dependency.libName}, ` +
+          `commit=${dependency.commit}, firstStages=${existing.stages.join(',')}, ` +
+          `currentStage=${stage}, firstRequest=${existing.requestIdentity}, ` +
+          `currentRequest=${requestIdentity}, action=keep-general-and-stop`
+        );
+        throw new Error(
+          `同一库版本的平台下载配置不一致，拒绝转换: ` +
+          `${dependency.libName}@${dependency.commit}`
+        );
+      }
+      try {
+        await assertPlatformDownloadOverlapMatches(
+          existing.downloadResult,
+          downloadResult,
+          false
+        );
+      } catch (err) {
+        error(
+          `[link-platform-layout] 转换请求内容冲突: lib=${dependency.libName}, ` +
+          `commit=${dependency.commit}, firstStages=${existing.stages.join(',')}, ` +
+          `currentStage=${stage}, firstPlatforms=${existing.platforms.join(',')}, ` +
+          `currentPlatforms=${normalizedPlatforms.join(',')}, message=${(err as Error).message}, ` +
+          'action=keep-general-and-stop'
+        );
+        throw new Error(
+          `同一库版本的平台下载内容不一致，拒绝转换: ` +
+          `${dependency.libName}@${dependency.commit}`,
+          { cause: err }
+        );
+      }
+      existing.requestedPlatforms = [...new Set([
+        ...existing.requestedPlatforms,
+        ...normalizedRequestedPlatforms,
+      ])].sort();
+      if (!existing.stages.includes(stage)) existing.stages.push(stage);
+      debug(
+        `[link-platform-layout] 转换请求合并: lib=${dependency.libName}, ` +
+        `commit=${dependency.commit}, stage=${stage}, retainedPlatforms=${existing.platforms.join(',')}, ` +
+        `incomingPlatforms=${normalizedPlatforms.join(',')}, ` +
+        `requestedPlatforms=${existing.requestedPlatforms.join(',')}, ` +
+        `retainedTemp=${existing.downloadResult.tempDir}, discardedTemp=${downloadResult.tempDir}`
+      );
+      return false;
+    }
+
+    this.requests.set(key, {
+      dependency: structuredClone(dependency),
+      downloadResult,
+      platforms: normalizedPlatforms,
+      requestedPlatforms: normalizedRequestedPlatforms,
+      stages: [stage],
+      vars: structuredClone(vars ?? {}),
+      useGitLightweightDownload,
+      requestIdentity,
+    });
+    this.retainedTempDirs.add(downloadResult.tempDir);
+    debug(
+      `[link-platform-layout] 转换请求登记: lib=${dependency.libName}, ` +
+      `commit=${dependency.commit}, stage=${stage}, platforms=${normalizedPlatforms.join(',')}, ` +
+      `source=${downloadResult.libDir}, temp=${downloadResult.tempDir}, state=pending`
+    );
+    return true;
+  }
+
+  async replaceDownloadResult(
+    request: PendingPlatformLayoutConversion,
+    downloadResult: codepac.DownloadResult,
+    platforms: string[],
+    stage: string
+  ): Promise<void> {
+    const previous = request.downloadResult;
+    try {
+      await assertPlatformDownloadOverlapMatches(
+        previous,
+        downloadResult,
+        true
+      );
+    } catch (err) {
+      error(
+        `[link-platform-layout] 补充下载内容冲突: lib=${request.dependency.libName}, ` +
+        `commit=${request.dependency.commit}, previous=${previous.libDir}, ` +
+        `current=${downloadResult.libDir}, message=${(err as Error).message}, ` +
+        'action=keep-general-and-stop'
+      );
+      await cleanupDownloadTempDir(downloadResult.tempDir, {
+        libName: request.dependency.libName,
+        commit: request.dependency.commit,
+        stage: 'platform-layout-conversion-expanded-download-conflict',
+      });
+      throw new Error(
+        `同一库版本的补充下载内容不一致，拒绝转换: ` +
+        `${request.dependency.libName}@${request.dependency.commit}`,
+        { cause: err }
+      );
+    }
+    request.downloadResult = downloadResult;
+    request.platforms = [...new Set([...platforms, ...downloadResult.platformDirs])].sort();
+    if (!request.stages.includes(stage)) request.stages.push(stage);
+    this.retainedTempDirs.delete(previous.tempDir);
+    this.retainedTempDirs.add(downloadResult.tempDir);
+    await cleanupDownloadTempDir(previous.tempDir, {
+      libName: request.dependency.libName,
+      commit: request.dependency.commit,
+      stage: 'platform-layout-conversion-expanded-download-replaced',
+    });
+    debug(
+      `[link-platform-layout] 转换下载来源更新: lib=${request.dependency.libName}, ` +
+      `commit=${request.dependency.commit}, platforms=${request.platforms.join(',')}, ` +
+      `previous=${previous.tempDir}, current=${downloadResult.tempDir}, state=pending`
+    );
+  }
+
+  retainsTempDir(tempDir: string): boolean {
+    return this.retainedTempDirs.has(tempDir);
+  }
+
+  has(dependency: Pick<ParsedDependency, 'libName' | 'commit'>): boolean {
+    return this.requests.has(JSON.stringify([dependency.libName, dependency.commit]));
+  }
+
+  list(): PendingPlatformLayoutConversion[] {
+    return [...this.requests.values()];
+  }
+
+  async cleanup(): Promise<void> {
+    for (const request of this.requests.values()) {
+      const tempDir = request.downloadResult.tempDir;
+      if (!this.retainedTempDirs.delete(tempDir)) continue;
+      await cleanupDownloadTempDir(tempDir, {
+        libName: request.dependency.libName,
+        commit: request.dependency.commit,
+        stage: 'platform-layout-conversion-pending',
+      });
+    }
+  }
+}
+
+function hasSingleGeneralStoreLayout(
+  registry: ReturnType<typeof getRegistry>,
+  dependency: Pick<ParsedDependency, 'libName' | 'commit'>
+): boolean {
+  const entries = registry.getPersistedLibraryStores(dependency.libName, dependency.commit);
+  return entries.length === 1 && entries[0].platform === GENERAL_PLATFORM;
+}
+
+async function queuePlatformLayoutConversionIfNeeded(
+  queue: PlatformLayoutConversionQueue,
+  registry: ReturnType<typeof getRegistry>,
+  dependency: ParsedDependency,
+  downloadResult: codepac.DownloadResult,
+  platforms: string[],
+  stage: string,
+  vars: Record<string, string> | undefined,
+  useGitLightweightDownload: boolean
+): Promise<boolean> {
+  if (!hasSingleGeneralStoreLayout(registry, dependency)) return false;
+  if (platforms.length === 0) return false;
+  await queue.register(
+    dependency,
+    downloadResult,
+    platforms,
+    stage,
+    vars,
+    useGitLightweightDownload
+  );
+  warn(
+    `${dependency.libName} 远端内容已变为具体平台，` +
+    `将在依赖处理完成后统一修复全部项目链接 [${platforms.join(', ')}]`
+  );
+  return true;
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** 将 CodePac 配置分组使用的平台键转换为 Store 和项目链接使用的平台名称。 */
+function codepacPlatformsToLinkPlatforms(codepacPlatforms: string[]): string[] {
+  return [...new Set(codepacPlatforms.flatMap((platform) =>
+    getRequestedPlatformTargets(platform, undefined)
+  ))].sort();
+}
+
+/** 布局转换按依赖内容配置判定同源；下载执行方式不改变 sparse 与变量解析出的内容。 */
+function layoutDependencyRequestIdentity(
+  dependency: Pick<ParsedDependency, 'sparse'>,
+  vars?: Record<string, string>
+): string {
+  return stableJson({ sparse: dependency.sparse ?? null, vars: vars ?? {} });
+}
+
 interface MigratedProjectLayout {
   project: ProjectInfo;
   owners: Array<NonNullable<ImplicitStoreReference['owner']> | undefined>;
@@ -525,6 +874,37 @@ interface AppliedGeneralLayoutConversions {
   dependencies: DependencyRef[];
   implicitStoreReferences: ImplicitStoreReference[];
   registryFilePrepared: boolean;
+}
+
+interface AppliedPlatformLayoutConversions {
+  dependencies: DependencyRef[];
+  implicitStoreReferences: ImplicitStoreReference[];
+  registryFilePrepared: boolean;
+}
+
+interface ResolvedProjectLayoutDependency {
+  dependency: ParsedDependency;
+  linkedPath: string;
+  scope?: string;
+  platforms: string[];
+  vars: Record<string, string>;
+  requestIdentity: string;
+  source: string;
+}
+
+interface MigratedPlatformProjectLayout {
+  project: ProjectInfo;
+  linkTargets: Map<string, string[]>;
+  owners: Array<NonNullable<ImplicitStoreReference['owner']>>;
+  requiredPlatforms: string[];
+}
+
+interface PreparedGeneralProjectTarget {
+  target: string;
+  projectHash: string;
+  linkedPath: string;
+  action: 'retain-managed-copy' | 'create-managed-copy';
+  inputState: string;
 }
 
 function referenceOwnerKey(
@@ -781,19 +1161,66 @@ async function applyPendingGeneralLayoutConversions(
       dependency.commit,
       SHARED_PLATFORM
     );
+    const storeCommitPath = path.dirname(sharedPath);
+    const oldConcretePlatforms = oldEntries
+      .map((entry) => entry.platform)
+      .filter((platform) => platform !== GENERAL_PLATFORM && platform !== SHARED_PLATFORM);
+    const preparedTargets: PreparedGeneralProjectTarget[] = [];
     debug(
-      `[link-layout] 全项目链接修复开始: lib=${dependency.libName}, ` +
+      `[link-layout] 全项目目录预检开始: lib=${dependency.libName}, ` +
       `commit=${dependency.commit}, stages=${stages.join(',')}, ` +
       `projects=${[...migratedProjects.keys()].join(',') || 'none'}, ` +
       `links=${linkTargets.size}, source=${downloadResult.libDir}, target=${sharedPath}, ` +
-      'state=relinking'
+      'state=preflighting'
     );
     for (const [target, context] of linkTargets) {
+      const generalInspection = await inspectGeneralProjectDirectory(target, sharedPath);
+      let inputState: string = generalInspection.state;
+      let action: PreparedGeneralProjectTarget['action'];
+      if (generalInspection.state === 'managed-copy') {
+        action = 'retain-managed-copy';
+      } else if (generalInspection.state === 'physical-directory') {
+        const platformInspection = await inspectPlatformProjectDirectory(
+          target,
+          storeCommitPath,
+          oldConcretePlatforms
+        );
+        inputState = platformInspection.state;
+        if (platformInspection.state !== 'managed-platform-container') {
+          error(
+            `[link-layout] 项目目录预检失败: project=${context.projectHash}, ` +
+            `linkedPath=${context.linkedPath}, local=${target}, generalState=${generalInspection.state}, ` +
+            `platformState=${platformInspection.state}, reason=${platformInspection.reason ?? 'unmanaged-content'}, ` +
+            'action=keep-project-and-stop'
+          );
+          throw new Error(`项目依赖路径包含未受管内容，已保留并停止 Store 布局转换: ${target}`);
+        }
+        action = 'create-managed-copy';
+      } else if (generalInspection.state === 'other-node') {
+        error(
+          `[link-layout] 项目目录预检失败: project=${context.projectHash}, ` +
+          `linkedPath=${context.linkedPath}, local=${target}, state=${generalInspection.state}, ` +
+          'reason=ordinary-file, action=keep-project-and-stop'
+        );
+        throw new Error(`项目依赖路径包含未受管内容，已保留并停止 Store 布局转换: ${target}`);
+      } else {
+        action = 'create-managed-copy';
+      }
+      preparedTargets.push({ target, ...context, action, inputState });
       debug(
-        `[link-layout] 项目链接修复: project=${context.projectHash}, ` +
-        `linkedPath=${context.linkedPath}, local=${target}, target=${sharedPath}, state=replacing`
+        `[link-layout] 项目目录预检完成: project=${context.projectHash}, ` +
+        `linkedPath=${context.linkedPath}, local=${target}, source=${sharedPath}, ` +
+        `inputState=${inputState}, action=${action}`
       );
-      await linkGeneralDirectory(tx, target, sharedPath);
+    }
+    for (const target of preparedTargets) {
+      if (target.action === 'retain-managed-copy') continue;
+      await tx.preparePathReplacement(target.target, sharedPath);
+      debug(
+        `[link-layout] 项目目录备份完成: project=${target.projectHash}, ` +
+        `linkedPath=${target.linkedPath}, local=${target.target}, inputState=${target.inputState}, ` +
+        `transaction=${tx.id}, state=backed-up`
+      );
     }
     for (const [projectHash, migration] of migratedProjects) {
       registry.updateProject(projectHash, migration.project);
@@ -819,6 +1246,16 @@ async function applyPendingGeneralLayoutConversions(
         [...migratedProjects.keys()]
       );
     completedConversions.push(conversion);
+
+    for (const target of preparedTargets) {
+      if (target.action === 'retain-managed-copy') continue;
+      await linker.linkGeneral(target.target, conversion.sharedPath);
+      debug(
+        `[link-layout] 项目副本创建完成: project=${target.projectHash}, ` +
+        `linkedPath=${target.linkedPath}, local=${target.target}, source=${conversion.sharedPath}, ` +
+        `inputState=${target.inputState}, output=managed-copy`
+      );
+    }
 
     const importedNestedKeys = nestedStoreKeys(registry, conversion.nestedLibraries);
     for (const [projectHash, migration] of migratedProjects) {
@@ -863,6 +1300,599 @@ async function applyPendingGeneralLayoutConversions(
   return {
     dependencies: nextCurrentDependencies,
     implicitStoreReferences: nextCurrentImplicitReferences,
+    registryFilePrepared: true,
+  };
+}
+
+function assertProjectRelativePath(projectRoot: string, target: string, label: string): string {
+  const root = path.resolve(projectRoot);
+  const resolved = path.resolve(target);
+  const relative = path.relative(root, resolved);
+  if (
+    relative === '' ||
+    relative === '..' ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    throw new Error(`${label} 超出项目目录: project=${root}, target=${resolved}`);
+  }
+  return resolved;
+}
+
+async function resolveSelectedConfigFiles(
+  mainConfigPath: string,
+  selectedNames: string[]
+): Promise<string[]> {
+  if (selectedNames.length === 0) return [mainConfigPath];
+  const discovery = await findAllCodepacConfigs(path.dirname(mainConfigPath));
+  if (!discovery) throw new Error(`项目配置目录无法读取: ${path.dirname(mainConfigPath)}`);
+  const selected = selectedNames.map((name) => {
+    const configInfo = discovery.optionalConfigs.find((item) => item.name === name);
+    if (!configInfo) {
+      throw new Error(`项目登记选择的可选配置不存在: config=${mainConfigPath}, selected=${name}`);
+    }
+    return configInfo.path;
+  });
+  return [mainConfigPath, ...selected];
+}
+
+async function collectScopeLayoutDependencies(
+  project: ProjectInfo,
+  configPath: string,
+  selectedOptionalConfigs: string[],
+  scope: string | undefined
+): Promise<ResolvedProjectLayoutDependency[]> {
+  const codepacPlatforms = [...new Set(project.platforms.map(getBaseKeyForCodepac))];
+  const configPaths = await resolveSelectedConfigFiles(configPath, selectedOptionalConfigs);
+  const parsedConfigs = await Promise.all(configPaths.map(async (selectedConfigPath) => ({
+    path: selectedConfigPath,
+    config: await parseCodepacDep(selectedConfigPath),
+  })));
+  const vars = Object.assign({}, ...parsedConfigs.map((item) => item.config.vars ?? {}));
+  const scopeRoot = path.dirname(configPath);
+  const results: ResolvedProjectLayoutDependency[] = [];
+  const seen = new Set<string>();
+
+  const appendDependency = (
+    dependency: ParsedDependency,
+    targetDir: string,
+    requestedPlatforms: string[],
+    effectiveVars: Record<string, string>,
+    source: string
+  ): void => {
+    const localPath = assertProjectRelativePath(
+      project.path,
+      path.join(targetDir, dependency.libName),
+      '项目依赖路径'
+    );
+    const linkedPath = path.relative(project.path, localPath);
+    const platforms = [...new Set(requestedPlatforms.flatMap((platform) =>
+      getRequestedPlatformTargets(platform, dependency.sparse, effectiveVars)
+    ))].sort();
+    const key = stableJson([
+      dependency.libName,
+      dependency.commit,
+      linkedPath,
+      scope ?? null,
+      platforms,
+      dependency.sparse ?? null,
+      effectiveVars,
+    ]);
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push({
+      dependency,
+      linkedPath,
+      scope,
+      platforms,
+      vars: structuredClone(effectiveVars),
+      requestIdentity: layoutDependencyRequestIdentity(dependency, effectiveVars),
+      source,
+    });
+  };
+
+  const visitKeys = new Set<string>();
+  const collectActions = async (
+    actions: ActionConfig[],
+    parentConfigPath: string,
+    parentTargetDir: string,
+    inheritedPlatforms: string[],
+    inheritedVars: Record<string, string>
+  ): Promise<void> => {
+    for (const action of actions) {
+      const plan = buildActionExecutionPlan(action, {
+        parentConfigPath,
+        parentTargetDir,
+        inheritedCodepacPlatforms: inheritedPlatforms,
+      });
+      const visitKey = buildActionVisitKey(plan.nestedConfigPath, plan.nestedTargetDir);
+      if (visitKeys.has(visitKey)) continue;
+      visitKeys.add(visitKey);
+      const nested = await extractNestedDependencies(plan.nestedConfigPath, plan.libraries, {
+        platforms: plan.effectiveCodepacPlatforms,
+        configPath: plan.nestedConfigPath,
+      });
+      const mergedVars = { ...inheritedVars, ...(nested.vars ?? {}) };
+      const effectiveLinkPlatforms = codepacPlatformsToLinkPlatforms(
+        plan.effectiveCodepacPlatforms
+      );
+      for (const dependency of nested.dependencies) {
+        appendDependency(
+          dependency,
+          plan.nestedTargetDir,
+          effectiveLinkPlatforms,
+          mergedVars,
+          `action:${plan.actionName ?? 'unnamed'}:${plan.nestedConfigPath}`
+        );
+      }
+      if (!plan.parsed.disableAction) {
+        await collectActions(
+          nested.nestedActions,
+          plan.nestedConfigPath,
+          plan.nestedTargetDir,
+          plan.effectiveCodepacPlatforms,
+          mergedVars
+        );
+      }
+    }
+  };
+
+  let directDependencies: ParsedDependency[] = [];
+  for (const item of parsedConfigs) {
+    directDependencies = mergeDepLists(directDependencies, extractDependencies(item.config, {
+      platforms: codepacPlatforms,
+      configPath: item.path,
+    }));
+    await collectActions(
+      extractActions(item.config, { platforms: codepacPlatforms, configPath: item.path }),
+      item.path,
+      path.dirname(item.path),
+      codepacPlatforms,
+      vars
+    );
+  }
+  for (const dependency of directDependencies) {
+    appendDependency(
+      dependency,
+      scopeRoot,
+      project.platforms,
+      vars,
+      `configs:${configPaths.join(',')}`
+    );
+  }
+  return results;
+}
+
+async function resolveProjectLayoutDependencies(
+  project: ProjectInfo
+): Promise<ResolvedProjectLayoutDependency[]> {
+  const mainConfigPath = assertProjectRelativePath(
+    project.path,
+    path.resolve(project.path, project.configPath),
+    '项目配置路径'
+  );
+  const results = await collectScopeLayoutDependencies(
+    project,
+    mainConfigPath,
+    project.optionalConfigs ?? [],
+    undefined
+  );
+  for (const submodule of project.submodules ?? []) {
+    const submoduleRoot = assertProjectRelativePath(
+      project.path,
+      path.resolve(project.path, submodule),
+      '项目子模块路径'
+    );
+    const resolved = await resolveProjectRootPath(submoduleRoot);
+    if (!resolved.configPath) {
+      throw new Error(`项目登记选择的子模块配置不存在: project=${project.path}, submodule=${submodule}`);
+    }
+    results.push(...await collectScopeLayoutDependencies(
+      project,
+      resolved.configPath,
+      project.submoduleOptionalConfigs?.[submodule] ?? [],
+      submodule
+    ));
+  }
+  return results;
+}
+
+function candidateMatchesOwner(
+  candidate: ResolvedProjectLayoutDependency,
+  owner: NonNullable<ImplicitStoreReference['owner']>
+): boolean {
+  return candidate.dependency.libName === owner.libName &&
+    candidate.dependency.commit === owner.commit &&
+    candidate.linkedPath === owner.linkedPath &&
+    candidate.scope === owner.scope;
+}
+
+async function migrateProjectLayoutToPlatforms(
+  project: ProjectInfo,
+  request: PendingPlatformLayoutConversion,
+  generalStoreKey: string,
+  registry: ReturnType<typeof getRegistry>
+): Promise<MigratedPlatformProjectLayout> {
+  const candidates = await resolveProjectLayoutDependencies(project);
+  const matchingDependencies = project.dependencies.filter(
+    (dependency) =>
+      dependency.libName === request.dependency.libName &&
+      dependency.commit === request.dependency.commit &&
+      dependency.platform === GENERAL_PLATFORM
+  );
+  const owners = new Map<string, NonNullable<ImplicitStoreReference['owner']>>();
+  const requiredPlatforms = new Set<string>();
+  const linkTargets = new Map<string, string[]>();
+  const replacementDependencies: DependencyRef[] = [];
+  const hadMatchingImplicitReference = (project.implicitStoreReferences ?? []).some(
+    (reference) => reference.storeKeys.includes(generalStoreKey)
+  );
+
+  const resolveOwner = (
+    owner: NonNullable<ImplicitStoreReference['owner']>,
+    requireMatchingDownloadIdentity: boolean
+  ) => {
+    const matches = candidates.filter((candidate) => candidateMatchesOwner(candidate, owner));
+    if (matches.length === 0) {
+      throw new Error(
+        `项目配置无法确认依赖平台: project=${project.path}, ` +
+        `owner=${owner.libName}@${owner.commit}:${owner.linkedPath}`
+      );
+    }
+    for (const candidate of matches) {
+      if (!requireMatchingDownloadIdentity) continue;
+      if (candidate.requestIdentity !== request.requestIdentity) {
+        throw new Error(
+          `项目依赖下载配置与转换来源不一致: project=${project.path}, ` +
+          `lib=${request.dependency.libName}, commit=${request.dependency.commit}, ` +
+          `source=${candidate.source}`
+        );
+      }
+    }
+    const platforms = [...new Set(matches.flatMap((candidate) => candidate.platforms))].sort();
+    if (platforms.length === 0) {
+      throw new Error(`项目依赖没有可确认的平台: project=${project.path}, linkedPath=${owner.linkedPath}`);
+    }
+    for (const platform of platforms) requiredPlatforms.add(platform);
+    owners.set(referenceOwnerKey(owner), owner);
+    return platforms;
+  };
+
+  for (const dependency of matchingDependencies) {
+    const owner = {
+      libName: dependency.libName,
+      commit: dependency.commit,
+      linkedPath: dependency.linkedPath,
+      scope: dependency.scope,
+    };
+    const platforms = resolveOwner(owner, true);
+    linkTargets.set(dependency.linkedPath, platforms);
+    replacementDependencies.push(...platforms.map((platform) => ({ ...dependency, platform })));
+  }
+
+  const implicitStoreReferences = (project.implicitStoreReferences ?? []).map((reference) => {
+    if (!reference.storeKeys.includes(generalStoreKey)) return structuredClone(reference);
+    if (!reference.owner) {
+      throw new Error(
+        `项目 General 隐式引用缺少来源: project=${project.path}, ` +
+        `lib=${request.dependency.libName}, commit=${request.dependency.commit}`
+      );
+    }
+    const platforms = resolveOwner(
+      reference.owner,
+      reference.owner.libName === request.dependency.libName &&
+        reference.owner.commit === request.dependency.commit
+    );
+    const replacementKeys = platforms.map((platform) => registry.getStoreKey(
+      request.dependency.libName,
+      request.dependency.commit,
+      platform
+    ));
+    return {
+      owner: structuredClone(reference.owner),
+      storeKeys: [...new Set(reference.storeKeys.flatMap((key) =>
+        key === generalStoreKey ? replacementKeys : [key]
+      ))],
+    };
+  });
+
+  if (matchingDependencies.length === 0 && !hadMatchingImplicitReference) {
+    throw new Error(
+      `项目登记没有可迁移的 General 引用: project=${project.path}, ` +
+      `lib=${request.dependency.libName}, commit=${request.dependency.commit}`
+    );
+  }
+
+  return {
+    project: {
+      ...project,
+      dependencies: deduplicateDependencyRefs([
+        ...project.dependencies.filter((dependency) =>
+          dependency.libName !== request.dependency.libName ||
+          dependency.commit !== request.dependency.commit ||
+          dependency.platform !== GENERAL_PLATFORM
+        ),
+        ...replacementDependencies,
+      ]),
+      implicitStoreReferences:
+        implicitStoreReferences.length > 0 ? implicitStoreReferences : undefined,
+    },
+    linkTargets,
+    owners: [...owners.values()],
+    requiredPlatforms: [...requiredPlatforms].sort(),
+  };
+}
+
+async function applyPendingPlatformLayoutConversions(
+  queue: PlatformLayoutConversionQueue,
+  registry: ReturnType<typeof getRegistry>,
+  tx: Transaction,
+  currentProjectHash: string,
+  currentProject: ProjectInfo,
+  storePath: string,
+  completedConversions: StoreLayoutConversionResult[]
+): Promise<AppliedPlatformLayoutConversions> {
+  const requests = queue.list();
+  if (requests.length === 0) {
+    return {
+      dependencies: currentProject.dependencies,
+      implicitStoreReferences: currentProject.implicitStoreReferences ?? [],
+      registryFilePrepared: false,
+    };
+  }
+
+  await tx.prepareFileSnapshot(getRegistryPath(), 'registry-save');
+  let nextCurrentProject = structuredClone(currentProject);
+  for (const request of requests) {
+    const generalStoreKey = registry.getStoreKey(
+      request.dependency.libName,
+      request.dependency.commit,
+      GENERAL_PLATFORM
+    );
+    const generalEntry = registry.getStore(generalStoreKey);
+    if (!generalEntry || !hasSingleGeneralStoreLayout(registry, request.dependency)) {
+      throw new Error(
+        `Store 不再是单一 General 布局，拒绝平台转换: ` +
+        `${request.dependency.libName}@${request.dependency.commit}`
+      );
+    }
+    const referencedHashes = new Set(generalEntry.usedBy);
+    for (const project of registry.listProjects()) {
+      if (
+        project.dependencies.some((dependency) =>
+          dependency.libName === request.dependency.libName &&
+          dependency.commit === request.dependency.commit &&
+          dependency.platform === GENERAL_PLATFORM
+        ) ||
+        project.implicitStoreReferences?.some((reference) =>
+          reference.storeKeys.includes(generalStoreKey)
+        )
+      ) referencedHashes.add(registry.hashPath(project.path));
+    }
+
+    const migrations = new Map<string, MigratedPlatformProjectLayout>();
+    for (const projectHash of [...referencedHashes].sort()) {
+      const project = registry.getProject(projectHash);
+      if (!project) {
+        throw new Error(`Store General 引用了不存在的项目登记: project=${projectHash}`);
+      }
+      const migration = await migrateProjectLayoutToPlatforms(
+        project,
+        request,
+        generalStoreKey,
+        registry
+      );
+      migrations.set(projectHash, migration);
+      debug(
+        `[link-platform-layout] 项目平台解析完成: project=${projectHash}, ` +
+        `lib=${request.dependency.libName}, commit=${request.dependency.commit}, ` +
+        `platforms=${migration.requiredPlatforms.join(',')}, links=${migration.linkTargets.size}`
+      );
+    }
+    const currentMigration = await migrateProjectLayoutToPlatforms(
+      nextCurrentProject,
+      request,
+      generalStoreKey,
+      registry
+    );
+    nextCurrentProject = currentMigration.project;
+
+    const requiredPlatforms = [...new Set([
+      ...[...migrations.values()].flatMap((migration) => migration.requiredPlatforms),
+      ...currentMigration.requiredPlatforms,
+    ])].sort();
+    let missingPlatforms = requiredPlatforms.filter(
+      (platform) => !request.platforms.includes(platform)
+    );
+    if (missingPlatforms.length > 0) {
+      info(
+        `${request.dependency.libName} 还需历史项目平台 ` +
+        `[${missingPlatforms.join(', ')}]，正在补充转换下载...`
+      );
+      debug(
+        `[link-platform-layout] 历史项目平台补充下载开始: lib=${request.dependency.libName}, ` +
+        `commit=${request.dependency.commit}, requested=${requiredPlatforms.join(',')}, ` +
+        `current=${request.platforms.join(',')}, missing=${missingPlatforms.join(',')}, ` +
+        `sparse=${JSON.stringify(request.dependency.sparse ?? null)}, ` +
+        `vars=${JSON.stringify(request.vars)}, ` +
+        `gitLightweightDownload=${request.useGitLightweightDownload}`
+      );
+      const expandedDownload = await codepac.downloadToTemp({
+        url: request.dependency.url,
+        commit: request.dependency.commit,
+        branch: request.dependency.branch,
+        libName: request.dependency.libName,
+        platforms: requiredPlatforms,
+        sparse: request.dependency.sparse,
+        vars: request.vars,
+        useGitLightweightDownload: request.useGitLightweightDownload,
+      });
+      const expandedPlatforms = [...new Set(expandedDownload.platformDirs)].sort();
+      missingPlatforms = requiredPlatforms.filter(
+        (platform) => !expandedPlatforms.includes(platform)
+      );
+      if (missingPlatforms.length > 0) {
+        await cleanupDownloadTempDir(expandedDownload.tempDir, {
+          libName: request.dependency.libName,
+          commit: request.dependency.commit,
+          stage: 'platform-layout-conversion-expanded-download-incomplete',
+        });
+        error(
+          `[link-platform-layout] 历史项目平台补充下载不完整: lib=${request.dependency.libName}, ` +
+          `commit=${request.dependency.commit}, requested=${requiredPlatforms.join(',')}, ` +
+          `returned=${expandedPlatforms.join(',') || 'none'}, missing=${missingPlatforms.join(',')}, ` +
+          'action=keep-general-and-stop'
+        );
+        throw new Error(
+          `平台布局转换下载结果不足: lib=${request.dependency.libName}, ` +
+          `commit=${request.dependency.commit}, missing=${missingPlatforms.join(',')}`
+        );
+      }
+      await queue.replaceDownloadResult(
+        request,
+        expandedDownload,
+        expandedPlatforms,
+        'historical-project-platform-download'
+      );
+      debug(
+        `[link-platform-layout] 历史项目平台补充下载完成: lib=${request.dependency.libName}, ` +
+        `commit=${request.dependency.commit}, requested=${requiredPlatforms.join(',')}, ` +
+        `returned=${expandedPlatforms.join(',')}, output=complete-platform-source`
+      );
+    }
+
+    const oldSharedPath = path.join(
+      storePath,
+      request.dependency.libName,
+      request.dependency.commit,
+      SHARED_PLATFORM
+    );
+    const storeCommitPath = path.dirname(oldSharedPath);
+    await tx.allowProjectRoots([
+      ...[...migrations.values()].map((migration) => migration.project.path),
+      nextCurrentProject.path,
+    ]);
+    const projectTargets = new Map<string, { projectHash: string; platforms: string[] }>();
+    for (const [projectHash, migration] of migrations) {
+      for (const [linkedPath, platforms] of migration.linkTargets) {
+        projectTargets.set(resolveProjectDependencyPath(migration.project.path, linkedPath), {
+          projectHash,
+          platforms,
+        });
+      }
+    }
+    for (const [linkedPath, platforms] of currentMigration.linkTargets) {
+      projectTargets.set(resolveProjectDependencyPath(nextCurrentProject.path, linkedPath), {
+        projectHash: currentProjectHash,
+        platforms,
+      });
+    }
+
+    debug(
+      `[link-platform-layout] 全项目目录预检开始: lib=${request.dependency.libName}, ` +
+      `commit=${request.dependency.commit}, stages=${request.stages.join(',')}, ` +
+      `projects=${[...migrations.keys()].join(',') || 'none'}, links=${projectTargets.size}, ` +
+      `source=${request.downloadResult.libDir}, platforms=${requiredPlatforms.join(',')}`
+    );
+    for (const [target, context] of projectTargets) {
+      const inspection = await inspectGeneralProjectDirectory(target, oldSharedPath);
+      if (
+        inspection.state !== 'managed-copy' &&
+        inspection.state !== 'legacy-store-link' &&
+        inspection.state !== 'missing'
+      ) {
+        error(
+          `[link-platform-layout] 项目目录预检失败: project=${context.projectHash}, ` +
+          `local=${target}, state=${inspection.state}, ` +
+          `actualSource=${inspection.actualSourcePath ?? 'none'}, action=keep-general-and-stop`
+        );
+        throw new Error(`项目依赖路径包含未受管内容，已保留并停止平台布局转换: ${target}`);
+      }
+      await tx.preparePathReplacement(target, oldSharedPath);
+      debug(
+        `[link-platform-layout] 项目目录备份完成: project=${context.projectHash}, ` +
+        `local=${target}, inputState=${inspection.state}, transaction=${tx.id}`
+      );
+    }
+
+    for (const [projectHash, migration] of migrations) {
+      registry.updateProject(projectHash, migration.project);
+    }
+    debug(
+      `[link-platform-layout] 调用 Store 转换: lib=${request.dependency.libName}, ` +
+      `commit=${request.dependency.commit}, platforms=${requiredPlatforms.join(',')}, ` +
+      `migratedProjects=${[...migrations.keys()].join(',') || 'none'}`
+    );
+    const conversion = await new StoreImportService(registry, storePath)
+      .convertGeneralLayoutToPlatforms({
+        libDir: request.downloadResult.libDir,
+        platforms: requiredPlatforms,
+        libName: request.dependency.libName,
+        commit: request.dependency.commit,
+        branch: request.dependency.branch,
+        url: request.dependency.url,
+        sourceKind: 'download',
+        allowLegacyIntegrityUpgrade: true,
+      }, [...migrations.keys()]);
+    completedConversions.push(conversion);
+
+    for (const [target, context] of projectTargets) {
+      await linker.linkLib(target, storeCommitPath, context.platforms);
+      debug(
+        `[link-platform-layout] 项目平台链接创建完成: project=${context.projectHash}, ` +
+        `local=${target}, platforms=${context.platforms.join(',')}, output=managed-platform-container`
+      );
+    }
+
+    const importedNestedKeys = nestedStoreKeys(registry, conversion.nestedLibraries);
+    for (const [projectHash, migration] of migrations) {
+      const project = registry.getProject(projectHash)!;
+      const references = importedNestedKeys.length > 0
+        ? addImplicitKeysForOwners(
+            project.implicitStoreReferences ?? [],
+            migration.owners,
+            importedNestedKeys
+          )
+        : project.implicitStoreReferences ?? [];
+      const updatedProject = {
+        ...project,
+        implicitStoreReferences: references.length > 0 ? references : undefined,
+      };
+      registry.updateProject(projectHash, updatedProject);
+      const storeKeys = new Set([
+        ...updatedProject.dependencies.map((dependency) => registry.getStoreKey(
+          dependency.libName,
+          dependency.commit,
+          dependency.platform
+        )),
+        ...references.flatMap((reference) => reference.storeKeys),
+      ]);
+      const referenceUpdate = registry.replaceProjectReferences(projectHash, storeKeys);
+      debug(
+        `[link-platform-layout] 项目登记提交完成: project=${projectHash}, ` +
+        `lib=${request.dependency.libName}, commit=${request.dependency.commit}, ` +
+        `added=${referenceUpdate.added.join(',') || 'none'}, ` +
+        `removed=${referenceUpdate.removed.join(',') || 'none'}, ` +
+        `retained=${referenceUpdate.retained.join(',') || 'none'}`
+      );
+    }
+    if (importedNestedKeys.length > 0) {
+      nextCurrentProject.implicitStoreReferences = addImplicitKeysForOwners(
+        nextCurrentProject.implicitStoreReferences ?? [],
+        currentMigration.owners,
+        importedNestedKeys
+      );
+    }
+    debug(
+      `[link-platform-layout] 全项目平台转换完成: lib=${request.dependency.libName}, ` +
+      `commit=${request.dependency.commit}, projects=${migrations.size}, ` +
+      `links=${projectTargets.size}, platforms=${requiredPlatforms.join(',')}, output=platform-layout`
+    );
+  }
+
+  return {
+    dependencies: nextCurrentProject.dependencies,
+    implicitStoreReferences: nextCurrentProject.implicitStoreReferences ?? [],
     registryFilePrepared: true,
   };
 }
@@ -1682,10 +2712,41 @@ async function linkPlatformDirectory(
 async function linkGeneralDirectory(
   tx: Transaction,
   localPath: string,
-  storeSharedPath: string
+  storeSharedPath: string,
+  options: { replaceAbsorbedDirectory?: boolean } = {}
 ): Promise<void> {
+  const inspection = await inspectGeneralProjectDirectory(localPath, storeSharedPath);
+  debug(
+    `[link-general] 项目目录准备: transaction=${tx.id}, local=${localPath}, ` +
+      `source=${storeSharedPath}, state=${inspection.state}, ` +
+      `actualSource=${inspection.actualSourcePath ?? 'none'}`
+  );
+  if (inspection.state === 'managed-copy') {
+    debug(
+      `[link-general] 项目目录保持不变: transaction=${tx.id}, local=${localPath}, ` +
+        `source=${storeSharedPath}, output=managed-copy`
+    );
+    return;
+  }
+  if (
+    (inspection.state === 'physical-directory' || inspection.state === 'other-node') &&
+    !options.replaceAbsorbedDirectory
+  ) {
+    error(
+      `[link-general] 项目目录冲突: transaction=${tx.id}, local=${localPath}, ` +
+        `source=${storeSharedPath}, state=${inspection.state}, action=keep-and-stop`
+    );
+    throw new Error(`项目依赖路径包含未受管内容，已保留并停止 General 链接: ${localPath}`);
+  }
+  if (inspection.state === 'other-node') {
+    throw new Error(`本地吸收结果不是目录，拒绝创建 General 项目副本: ${localPath}`);
+  }
   await tx.preparePathReplacement(localPath, storeSharedPath);
   await linker.linkGeneral(localPath, storeSharedPath);
+  debug(
+    `[link-general] 项目目录创建完成: transaction=${tx.id}, local=${localPath}, ` +
+      `source=${storeSharedPath}, previousState=${inspection.state}, output=managed-copy`
+  );
 }
 
 /**
@@ -1703,6 +2764,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
     optionalConfigs,
     scope,
     generalLayoutConversions,
+    platformLayoutConversions,
   } = params;
 
   let finalLinkPlatforms = [...params.finalLinkPlatforms];
@@ -2021,6 +3083,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 useGitLightweightDownload: gitLightweightDownload,
                 repairRequiredPlatforms,
                 generalLayoutConversions,
+                platformLayoutConversions,
               }
             );
             await registerNestedLibraryReferences(
@@ -2028,6 +3091,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               implicitStoreReferences,
               implicitOwner
             );
+            if (supplementResult.pendingPlatformConversion) {
+              generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
+              break;
+            }
 
             if (supplementResult.downloaded.length > 0) {
               linkedSupplementedPlatforms = supplementResult.downloaded;
@@ -2104,6 +3171,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 useGitLightweightDownload: gitLightweightDownload,
                 repairRequiredPlatforms,
                 generalLayoutConversions,
+                platformLayoutConversions,
               }
             );
             await registerNestedLibraryReferences(
@@ -2111,6 +3179,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               implicitStoreReferences,
               implicitOwner
             );
+            if (relinkSupplementResult.pendingPlatformConversion) {
+              generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
+              break;
+            }
 
             const {
               actualExisting: relinkExisting,
@@ -2206,6 +3278,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 useGitLightweightDownload: gitLightweightDownload,
                 repairRequiredPlatforms,
                 generalLayoutConversions,
+                platformLayoutConversions,
               }
             );
             await registerNestedLibraryReferences(
@@ -2213,6 +3286,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               implicitStoreReferences,
               implicitOwner
             );
+            if (replaceSupplementResult.pendingPlatformConversion) {
+              generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
+              break;
+            }
 
             const {
               actualExisting: replaceExisting,
@@ -2369,6 +3446,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 useGitLightweightDownload: gitLightweightDownload,
                 repairRequiredPlatforms,
                 generalLayoutConversions,
+                platformLayoutConversions,
               }
             );
             await registerNestedLibraryReferences(
@@ -2376,6 +3454,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               implicitStoreReferences,
               implicitOwner
             );
+            if (absorbSupplementResult.pendingPlatformConversion) {
+              generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
+              break;
+            }
 
             if (absorbSupplementResult.downloaded.length > 0) {
               absorbLinkPlatforms = [...absorbLinkPlatforms, ...absorbSupplementResult.downloaded];
@@ -2399,25 +3481,29 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
             const sharedPath = path.join(storeCommitPath, '_shared');
             try {
               await fs.access(sharedPath);
-              const sharedEntries = await fs.readdir(sharedPath);
-              if (sharedEntries.length === 0) {
-                warn(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - _shared 目录为空，请重新下载源文件后再 link`);
-                break;
-              }
-              const { GENERAL_PLATFORM } = await import('../core/platform.js');
-              assertStoreRegistryState(
-                registry,
-                dependency.libName,
-                dependency.commit,
-                [GENERAL_PLATFORM],
-                true
-              );
-              await linkGeneralDirectory(tx, localPath, sharedPath);
-              generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
-              hint(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - General 库，整目录链接`);
-            } catch {
+            } catch (err) {
+              if (!isPathMissingError(err)) throw err;
               warn(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - 本地目录不含任何内容，跳过`);
+              break;
             }
+            const sharedEntries = await fs.readdir(sharedPath);
+            if (sharedEntries.length === 0) {
+              warn(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - _shared 目录为空，请重新下载源文件后再 link`);
+              break;
+            }
+            const { GENERAL_PLATFORM } = await import('../core/platform.js');
+            assertStoreRegistryState(
+              registry,
+              dependency.libName,
+              dependency.commit,
+              [GENERAL_PLATFORM],
+              true
+            );
+            await linkGeneralDirectory(tx, localPath, sharedPath, {
+              replaceAbsorbedDirectory: true,
+            });
+            generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
+            hint(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - General 库，项目副本已创建`);
           }
           break;
         }
@@ -2512,6 +3598,18 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
               clearSatisfiedAutoUnavailablePlatforms(registry, dependency, assessment.satisfiedRequested);
               const filteredDownloaded = assessment.downloadedRequested;
               if (filteredDownloaded.length > 0) {
+                if (await queuePlatformLayoutConversionIfNeeded(
+                  platformLayoutConversions,
+                  registry,
+                  dependency,
+                  downloadResult,
+                  filteredDownloaded,
+                  'link-new-download',
+                  configVars,
+                  gitLightweightDownload
+                )) {
+                  generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
+                } else {
                 const linkNewAbsorbResult = await new StoreImportService(
                   registry,
                   storePath
@@ -2544,13 +3642,16 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 if (repaired.length > 0) {
                   warn(`${dependency.libName} ${repaired.join(', ')} 本地缓存不完整，已重新下载`);
                 }
+                }
               }
             } finally {
-              await cleanupDownloadTempDir(downloadResult.tempDir, {
-                libName: dependency.libName,
-                commit: dependency.commit,
-                stage: 'link-new-import',
-              });
+              if (!platformLayoutConversions.retainsTempDir(downloadResult.tempDir)) {
+                await cleanupDownloadTempDir(downloadResult.tempDir, {
+                  libName: dependency.libName,
+                  commit: dependency.commit,
+                  stage: 'link-new-import',
+                });
+              }
             }
           }
 
@@ -2830,10 +3931,11 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                     configVars
                   );
                   if (compatibility.mode === 'convert-platform-layout') {
-                    generalLayoutConversions.register(
+                    await generalLayoutConversions.register(
                       dependency,
                       downloadResult,
-                      'parallel-download'
+                      'parallel-download',
+                      configVars
                     );
                     assertStoreRegistryState(
                       registry,
@@ -2906,6 +4008,26 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 }
 
                 if (filteredDownloaded.length > 0) {
+                  if (await queuePlatformLayoutConversionIfNeeded(
+                    platformLayoutConversions,
+                    registry,
+                    dependency,
+                    downloadResult,
+                    filteredDownloaded,
+                    'parallel-download',
+                    configVars,
+                    gitLightweightDownload
+                  )) {
+                    generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
+                    linkedMissingDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
+                    return {
+                      success: true,
+                      name: dependency.libName,
+                      downloadedPlatforms: [GENERAL_PLATFORM],
+                      skippedPlatforms: [],
+                      isGeneral: true,
+                    };
+                  }
                   const downloadAbsorbResult = await new StoreImportService(
                     registry,
                     storePath
@@ -2978,7 +4100,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
                 );
                 return { success: true, name: dependency.libName, downloadedPlatforms: linkPlatforms, skippedPlatforms: notLinkedPlatforms };
               } finally {
-                if (!generalLayoutConversions.retainsTempDir(downloadResult.tempDir)) {
+                if (
+                  !generalLayoutConversions.retainsTempDir(downloadResult.tempDir) &&
+                  !platformLayoutConversions.retainsTempDir(downloadResult.tempDir)
+                ) {
                   await cleanupDownloadTempDir(downloadResult.tempDir, {
                     libName: dependency.libName,
                     commit: dependency.commit,
@@ -3093,6 +4218,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
           gitLightweightDownload, skipActions: new Set(params.skipActions ?? []),
           scope, generalDependencyKeys, implicitStoreReferences, downloadedLibs, nestedLinkedDeps,
           generalLayoutConversions,
+          platformLayoutConversions,
         });
       }
     }
@@ -3125,13 +4251,33 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
         item.dependency.libName,
         item.dependency.commit
       );
+      const identityKey = dependencyIdentityKey(item.dependency, item.localPath);
+      if (
+        generalDependencyKeys.has(identityKey) &&
+        platformLayoutConversions.has(item.dependency)
+      ) {
+        linkedDeps.push({
+          libName: item.dependency.libName,
+          commit: item.dependency.commit,
+          platform: GENERAL_PLATFORM,
+          linkedPath: path.relative(projectRoot, item.localPath),
+          scope,
+        });
+        debug(
+          `[link-registry] 当前依赖等待平台布局转换: lib=${item.dependency.libName}, ` +
+          `commit=${item.dependency.commit}, local=${item.localPath}, scope=${scope ?? 'main'}, ` +
+          'source=pending-platform-layout-conversion, action=defer-link-verification, ' +
+          `next=convert-general-to-platform`
+        );
+        continue;
+      }
       await recordLinkedDependency(
         linkedDeps,
         item.dependency,
         item.localPath,
         storeCommitPath,
         projectRoot,
-        generalDependencyKeys.has(dependencyIdentityKey(item.dependency, item.localPath)),
+        generalDependencyKeys.has(identityKey),
         scope
       );
     }
@@ -3364,6 +4510,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
   let projectRegistrySnapshot: ReturnType<typeof registry.snapshotState> | undefined;
   let projectRegistryStage = 'linking';
   const generalLayoutConversions = new GeneralLayoutConversionQueue();
+  const platformLayoutConversions = new PlatformLayoutConversionQueue();
   const completedLayoutConversions: StoreLayoutConversionResult[] = [];
   let registryFilePrepared = false;
 
@@ -3387,6 +4534,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       optionalConfigs: selectedOptionalConfigs,
       skipActions: options.skipAction ?? [],
       generalLayoutConversions,
+      platformLayoutConversions,
     });
 
     const finalLinkPlatforms = mainResult.finalLinkPlatforms;
@@ -3416,6 +4564,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
           scope: sub.relativePath,
           skipActions: options.skipAction ?? [],
           generalLayoutConversions,
+          platformLayoutConversions,
         });
       }
       return;
@@ -3445,6 +4594,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
         scope: sub.relativePath,
         skipActions: options.skipAction ?? [],
         generalLayoutConversions,
+        platformLayoutConversions,
       });
       subResults.push(subResult);
     }
@@ -3498,6 +4648,33 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
     // 更新项目信息
     const relConfigPath = getRelativeConfigPath(finalPath, mainConfigPath);
 
+    projectRegistryStage = 'converting-platform-layouts';
+    const platformConversionResult = await applyPendingPlatformLayoutConversions(
+      platformLayoutConversions,
+      registry,
+      tx,
+      projectHash,
+      {
+        path: finalPath,
+        configPath: relConfigPath,
+        lastLinked: new Date().toISOString(),
+        platforms: finalLinkPlatforms,
+        dependencies: allLinkedDeps,
+        optionalConfigs: selectedOptionalConfigs.length > 0
+          ? selectedOptionalConfigs.map((configInfo) => configInfo.name) : undefined,
+        submodules: selectedSubmodules.length > 0
+          ? selectedSubmodules.map((submodule) => submodule.relativePath) : undefined,
+        submoduleOptionalConfigs: buildSubmoduleOptionalConfigState(selectedSubmodules),
+        implicitStoreReferences:
+          implicitStoreReferences.length > 0 ? implicitStoreReferences : undefined,
+      },
+      storePath,
+      completedLayoutConversions
+    );
+    allLinkedDeps = platformConversionResult.dependencies;
+    implicitStoreReferences = platformConversionResult.implicitStoreReferences;
+    registryFilePrepared = registryFilePrepared || platformConversionResult.registryFilePrepared;
+
     registry.addProject({
       path: finalPath,
       configPath: relConfigPath,
@@ -3541,11 +4718,22 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
     projectRegistryStage = 'committing-project-transaction';
     await tx.commit();
     transactionCommitted = true;
-    projectRegistryStage = 'finalizing-general-layouts';
     for (const conversion of completedLayoutConversions) {
+      projectRegistryStage = `finalizing-${conversion.direction}`;
+      debug(
+        `[link-layout] 转换提交清理开始: projectTransaction=${tx.id}, ` +
+        `conversionTransaction=${conversion.transactionId}, direction=${conversion.direction}, ` +
+        `lib=${conversion.libName}, commit=${conversion.commit}, state=finalizing`
+      );
       await conversion.finalize();
+      debug(
+        `[link-layout] 转换提交清理完成: projectTransaction=${tx.id}, ` +
+        `conversionTransaction=${conversion.transactionId}, direction=${conversion.direction}, ` +
+        `lib=${conversion.libName}, commit=${conversion.commit}, output=completed`
+      );
     }
     await generalLayoutConversions.cleanup();
+    await platformLayoutConversions.cleanup();
 
     // === 阶段 6: 统计报告 ===
     const allSavedBytes = mainResult.savedBytes + subResults.reduce((sum, r) => sum + r.savedBytes, 0);
@@ -3650,6 +4838,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       );
       hint('依赖链接和项目登记已经完成，本次不会回滚；后续运行会继续清理事务产物');
       await generalLayoutConversions.cleanup();
+      await platformLayoutConversions.cleanup();
       process.exit(1);
     }
     // 链接过程出错，回滚事务
@@ -3704,6 +4893,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       }
     }
     await generalLayoutConversions.cleanup();
+    await platformLayoutConversions.cleanup();
     process.exit(1);
   }
 }
@@ -4091,17 +5281,25 @@ export async function classifyLinkStatus(
 ): Promise<'linked' | 'relink' | 'replace' | 'link_new'> {
   if (isGeneral) {
     const expectedTarget = path.join(storeCommitPath, '_shared');
-    const status = await linker.getPathStatus(localPath, expectedTarget);
-    switch (status) {
-      case 'linked': return 'linked';
-      case 'wrong_link':
-      case 'broken_link': return 'relink';
-      case 'directory':
-        return (await isMaterializedStoreDirectory(localPath, expectedTarget))
-          ? 'linked'
-          : 'replace';
-      case 'missing':
-      default: return 'link_new';
+    const inspection = await inspectGeneralProjectDirectory(localPath, expectedTarget);
+    debug(
+      `[link-general] 项目目录分类: local=${localPath}, source=${expectedTarget}, ` +
+        `state=${inspection.state}, actualSource=${inspection.actualSourcePath ?? 'none'}`
+    );
+    switch (inspection.state) {
+      case 'managed-copy': return 'linked';
+      case 'legacy-store-link':
+      case 'foreign-link': return 'relink';
+      case 'missing': return 'link_new';
+      case 'physical-directory':
+      case 'other-node':
+        error(
+          `[link-general] 项目目录分类冲突: local=${localPath}, source=${expectedTarget}, ` +
+            `state=${inspection.state}, action=keep-and-stop`
+        );
+        throw new Error(
+          `项目依赖路径包含未受管内容，已保留并停止 General 链接: ${localPath}`
+        );
     }
   }
 
@@ -4345,12 +5543,14 @@ interface SupplementOptions {
   /** 因缺少可信完整性记录而触发的自动修复平台 */
   repairRequiredPlatforms?: string[];
   generalLayoutConversions: GeneralLayoutConversionQueue;
+  platformLayoutConversions: PlatformLayoutConversionQueue;
 }
 
 interface SupplementResult {
   downloaded: string[];
   unavailable: string[];
   nestedLibraries: NestedAbsorbInfo[];
+  pendingPlatformConversion?: boolean;
 }
 
 async function supplementMissingPlatforms(
@@ -4471,10 +5671,11 @@ async function supplementMissingPlatforms(
             `${dependency.libName}@${dependency.commit}`
           );
         }
-        options.generalLayoutConversions.register(
+        await options.generalLayoutConversions.register(
           dependency,
           downloadResult,
-          'supplement-download'
+          'supplement-download',
+          options.vars
         );
         clearSatisfiedAutoUnavailablePlatforms(registry, dependency, requestedPlatforms);
         warn(
@@ -4504,6 +5705,20 @@ async function supplementMissingPlatforms(
       // 7. 吸收下载的内容到 Store（不做链接，由调用者负责）
       if (downloaded.length > 0) {
         const storePath = await store.getStorePath();
+
+        if (await queuePlatformLayoutConversionIfNeeded(
+          options.platformLayoutConversions,
+          registry,
+          dependency,
+          downloadResult,
+          downloaded,
+          'supplement-download',
+          options.vars,
+          options.useGitLightweightDownload ?? true
+        )) {
+          result.pendingPlatformConversion = true;
+          return result;
+        }
 
         const supplementAbsorbResult = await new StoreImportService(
           registry,
@@ -4537,7 +5752,10 @@ async function supplementMissingPlatforms(
         }
       }
     } finally {
-      if (!options.generalLayoutConversions.retainsTempDir(downloadResult.tempDir)) {
+      if (
+        !options.generalLayoutConversions.retainsTempDir(downloadResult.tempDir) &&
+        !options.platformLayoutConversions.retainsTempDir(downloadResult.tempDir)
+      ) {
         await cleanupDownloadTempDir(downloadResult.tempDir, {
           libName: dependency.libName,
           commit: dependency.commit,
@@ -4654,6 +5872,7 @@ interface ProcessActionOptions {
   downloadedLibs: string[];
   nestedLinkedDeps: NestedLinkedDep[];
   generalLayoutConversions: GeneralLayoutConversionQueue;
+  platformLayoutConversions: PlatformLayoutConversionQueue;
 }
 
 /**
@@ -4748,6 +5967,14 @@ async function processAction(
 
   // 5. 合并变量
   const mergedVars = { ...context.vars, ...vars };
+  const effectiveLinkPlatforms = codepacPlatformsToLinkPlatforms(
+    plan.effectiveCodepacPlatforms
+  );
+  debug(
+    `${indent}CodePac action 平台转换: name=${plan.actionName ?? '(未命名)'}, ` +
+    `codepacPlatforms=${formatActionPlatforms(plan.effectiveCodepacPlatforms)}, ` +
+    `linkPlatforms=${formatActionPlatforms(effectiveLinkPlatforms)}`
+  );
 
   // 6. 写入前分别保护配置目录和目标目录。
   const configPreparation = await prepareWritableDirectory(path.dirname(plan.nestedConfigPath), {
@@ -4767,7 +5994,12 @@ async function processAction(
   await linkNestedDependencies(dependencies, {
     targetDir: plan.nestedTargetDir,
     nestedConfigPath: plan.nestedConfigPath,
-    context: { ...context, codepacPlatforms: plan.effectiveCodepacPlatforms, vars: mergedVars },
+    context: {
+      ...context,
+      platforms: effectiveLinkPlatforms,
+      codepacPlatforms: plan.effectiveCodepacPlatforms,
+      vars: mergedVars,
+    },
     options,
     indent,
   });
@@ -4786,7 +6018,7 @@ async function processAction(
     const nestedContext: NestedContext = {
       depth: context.depth + 1,
       processedConfigs: context.processedConfigs,
-      platforms: context.platforms,
+      platforms: effectiveLinkPlatforms,
       codepacPlatforms: plan.effectiveCodepacPlatforms,
       vars: mergedVars,
     };
@@ -4976,6 +6208,7 @@ async function linkNestedDependencies(
     // 检查本地状态
     let localExists = false;
     let localIsSymlink = false;
+    let replaceAbsorbedGeneralDirectory = false;
     try {
       const stat = await fs.lstat(localPath);
       localExists = true;
@@ -5117,6 +6350,7 @@ async function linkNestedDependencies(
       if (resolveResult.action === 'absorbed' && !dryRun) {
         if (resolveResult.isGeneral) {
           isGeneral = true;
+          replaceAbsorbedGeneralDirectory = true;
         } else if (resolveResult.absorbResult) {
           const absorbedPlatforms = resolveResult.absorbResult.platforms;
           const absorbedPlatformSet = new Set(absorbedPlatforms);
@@ -5170,35 +6404,48 @@ async function linkNestedDependencies(
               clearSatisfiedAutoUnavailablePlatforms(registry, dep, assessment.satisfiedRequested);
 
               if (assessment.downloadedRequested.length > 0) {
-                // 有平台内容 → 吸收平台目录，重新分类为平台库
-                const nestedAbsorbResult = await new StoreImportService(
+                if (await queuePlatformLayoutConversionIfNeeded(
+                  options.platformLayoutConversions,
                   registry,
-                  storePath
-                ).importLibrary({
-                  libDir: platformDownload.libDir,
-                  platforms: assessment.downloadedRequested,
-                  libName: dep.libName,
-                  commit: dep.commit,
-                  branch: dep.branch,
-                  url: dep.url,
-                  sourceKind: 'download',
-                  allowLegacyIntegrityUpgrade,
-                });
-                assertStoreRegistryState(
-                  registry,
-                  dep.libName,
-                  dep.commit,
+                  dep,
+                  platformDownload,
                   assessment.downloadedRequested,
-                  false
-                );
-                await registerNestedLibraryReferences(
-                  nestedAbsorbResult.nestedLibraries,
-                  implicitStoreReferences,
-                  implicitOwner
-                );
-                existingPlatforms.push(...assessment.downloadedRequested);
-                isGeneral = false;
-                info(`${indent}  ${dep.libName} - 补充平台内容 [${assessment.downloadedRequested.join(', ')}]`);
+                  'nested-general-platform-download',
+                  vars,
+                  options.gitLightweightDownload
+                )) {
+                  generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
+                } else {
+                  // Store 尚无旧 General 布局时按普通平台导入处理。
+                  const nestedAbsorbResult = await new StoreImportService(
+                    registry,
+                    storePath
+                  ).importLibrary({
+                    libDir: platformDownload.libDir,
+                    platforms: assessment.downloadedRequested,
+                    libName: dep.libName,
+                    commit: dep.commit,
+                    branch: dep.branch,
+                    url: dep.url,
+                    sourceKind: 'download',
+                    allowLegacyIntegrityUpgrade,
+                  });
+                  assertStoreRegistryState(
+                    registry,
+                    dep.libName,
+                    dep.commit,
+                    assessment.downloadedRequested,
+                    false
+                  );
+                  await registerNestedLibraryReferences(
+                    nestedAbsorbResult.nestedLibraries,
+                    implicitStoreReferences,
+                    implicitOwner
+                  );
+                  existingPlatforms.push(...assessment.downloadedRequested);
+                  isGeneral = false;
+                  info(`${indent}  ${dep.libName} - 补充平台内容 [${assessment.downloadedRequested.join(', ')}]`);
+                }
               }
               if (platformDownload.cleanedPlatforms.length > 0) {
                 hint(`${indent}  已过滤: ${platformDownload.cleanedPlatforms.join(', ')}`);
@@ -5208,7 +6455,10 @@ async function linkNestedDependencies(
               // 下载失败，保持 General 分类
               warn(`${indent}  ${dep.libName} - 平台内容下载失败，保持 General 分类`);
             } finally {
-              if (platformDownload) {
+              if (
+                platformDownload &&
+                !options.platformLayoutConversions.retainsTempDir(platformDownload.tempDir)
+              ) {
                 await cleanupDownloadTempDir(platformDownload.tempDir, {
                   libName: dep.libName,
                   commit: dep.commit,
@@ -5234,6 +6484,10 @@ async function linkNestedDependencies(
         }
         localExists = false;
       }
+      if (replaceAbsorbedGeneralDirectory) {
+        // 本目录刚由当前命令验证并吸收到 Store，交由受管副本创建流程原子替换。
+        localExists = false;
+      }
     }
 
     // 链接状态检查（与顶层 classifyDependencies 共享 classifyLinkStatus 逻辑）
@@ -5256,6 +6510,7 @@ async function linkNestedDependencies(
               useGitLightweightDownload: options.gitLightweightDownload,
               repairRequiredPlatforms,
               generalLayoutConversions: options.generalLayoutConversions,
+              platformLayoutConversions: options.platformLayoutConversions,
             }
           );
 
@@ -5268,8 +6523,14 @@ async function linkNestedDependencies(
             );
           }
 
+          if (supplementResult.pendingPlatformConversion) {
+            linkedPlatforms = [GENERAL_PLATFORM];
+            isGeneral = true;
+            generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
+          }
+
           // 如果补充了新平台，需要重新链接
-          if (supplementResult.downloaded.length > 0) {
+          if (!supplementResult.pendingPlatformConversion && supplementResult.downloaded.length > 0) {
             supplementedPlatforms = supplementResult.downloaded;
             success(`${indent}  ${dep.libName} - 补充平台 [${supplementResult.downloaded.join(', ')}]`);
 
@@ -5349,7 +6610,9 @@ async function linkNestedDependencies(
           [GENERAL_PLATFORM],
           true
         );
-        await linkGeneralDirectory(tx, localPath, sharedPath);
+        await linkGeneralDirectory(tx, localPath, sharedPath, {
+          replaceAbsorbedDirectory: replaceAbsorbedGeneralDirectory,
+        });
         generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
         await recordLinkedDependency(
           nestedLinkedDeps,
@@ -5373,6 +6636,7 @@ async function linkNestedDependencies(
             useGitLightweightDownload: options.gitLightweightDownload,
             repairRequiredPlatforms,
             generalLayoutConversions: options.generalLayoutConversions,
+            platformLayoutConversions: options.platformLayoutConversions,
           }
         );
 
@@ -5383,6 +6647,22 @@ async function linkNestedDependencies(
             implicitStoreReferences,
             implicitOwner
           );
+        }
+
+        if (supplementResult.pendingPlatformConversion) {
+          const sharedPath = path.join(storeCommitPath, SHARED_PLATFORM);
+          await linkGeneralDirectory(tx, localPath, sharedPath);
+          generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
+          await recordLinkedDependency(
+            nestedLinkedDeps,
+            dep,
+            localPath,
+            storeCommitPath,
+            projectRoot,
+            true
+          );
+          success(`${indent}  ${dep.libName} - 保持 General，等待统一平台转换`);
+          continue;
         }
 
         // 合并所有可链接的平台（已有 + 新下载）
@@ -5491,10 +6771,11 @@ async function linkNestedDependencies(
             vars
           );
           if (compatibility.mode === 'convert-platform-layout') {
-            options.generalLayoutConversions.register(
+            await options.generalLayoutConversions.register(
               dep,
               downloadResult,
-              'nested-download'
+              'nested-download',
+              vars
             );
             assertStoreRegistryState(
               registry,
@@ -5563,6 +6844,29 @@ async function linkNestedDependencies(
           }
         } else if (assessment.downloadedRequested.length > 0) {
           // 平台库处理
+          if (await queuePlatformLayoutConversionIfNeeded(
+            options.platformLayoutConversions,
+            registry,
+            dep,
+            downloadResult,
+            assessment.downloadedRequested,
+            'nested-download',
+            vars,
+            options.gitLightweightDownload
+          )) {
+            const sharedPath = path.join(storeCommitPath, SHARED_PLATFORM);
+            await linkGeneralDirectory(tx, localPath, sharedPath);
+            generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
+            await recordLinkedDependency(
+              nestedLinkedDeps,
+              dep,
+              localPath,
+              storeCommitPath,
+              projectRoot,
+              true
+            );
+            continue;
+          }
           const nestedAbsorbResult = await new StoreImportService(
             registry,
             storePath
@@ -5645,7 +6949,11 @@ async function linkNestedDependencies(
         }
       } finally {
         const tempDir = downloadResult?.tempDir ?? downloadTempDir;
-        if (tempDir && !options.generalLayoutConversions.retainsTempDir(tempDir)) {
+        if (
+          tempDir &&
+          !options.generalLayoutConversions.retainsTempDir(tempDir) &&
+          !options.platformLayoutConversions.retainsTempDir(tempDir)
+        ) {
           await cleanupDownloadTempDir(tempDir, {
             libName: dep.libName,
             commit: dep.commit,

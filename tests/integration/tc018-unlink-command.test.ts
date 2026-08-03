@@ -93,7 +93,7 @@ describe('TC-018: unlink 命令测试', () => {
   });
 
   describe('S-3.1.1: General 库链接还原', () => {
-    it('should restore General library from symlink to directory', async () => {
+    it('should release a managed General project copy', async () => {
       env = await createTestEnv();
 
       const libName = 'libGeneralUnlink';
@@ -133,8 +133,10 @@ describe('TC-018: unlink 命令测试', () => {
       // 执行 link 命令
       await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
 
-      // 验证是符号链接
-      expect(await isSymlink(localPath)).toBe(true);
+      expect(await isSymlink(localPath)).toBe(false);
+      await expect(
+        fs.access(path.join(localPath, '.tanmi-dock-materialized.json'))
+      ).resolves.toBeUndefined();
 
       // 执行 unlink 命令
       await runCommand('unlink', { remove: false }, env, env.projectDir);
@@ -143,6 +145,9 @@ describe('TC-018: unlink 命令测试', () => {
       const stat = await fs.lstat(localPath);
       expect(stat.isSymbolicLink()).toBe(false);
       expect(stat.isDirectory()).toBe(true);
+      await expect(
+        fs.access(path.join(localPath, '.tanmi-dock-materialized.json'))
+      ).rejects.toThrow();
 
       // General 项目目录直接对应 Store 的 _shared 内容，还原后保持相同可见结构。
       expect(await fs.readFile(path.join(localPath, 'config.cmake'), 'utf-8')).toBe('# CMake config');

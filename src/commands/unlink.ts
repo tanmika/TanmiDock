@@ -152,6 +152,7 @@ export async function unlinkProject(projectPath: string, options: UnlinkOptions)
     try {
       if (await removeMaterializationMarker(dep.localPath)) {
         info(`${dep.libName} (${dep.commit.slice(0, 7)}) - 项目副本已解除管理`);
+        restored++;
       }
     } catch (err) {
       warn(`${dep.libName} 项目副本标记移除失败: ${(err as Error).message}`);

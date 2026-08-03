@@ -587,9 +587,13 @@ describe('TC-017: link 命令测试', () => {
 
       const storeSharedPath = path.join(env.storeDir, libName, commit, '_shared');
 
-      // General 库应该整目录是符号链接
-      expect(await isSymlink(localPath)).toBe(true);
-      await verifySymlink(localPath, storeSharedPath);
+      // General 库使用项目受管副本，项目写入不会修改 Store。
+      expect(await isSymlink(localPath)).toBe(false);
+      await expect(
+        fs.readFile(path.join(localPath, '.tanmi-dock-materialized.json'), 'utf-8')
+      ).resolves.toContain(storeSharedPath);
+      await expect(fs.readFile(path.join(localPath, 'config.cmake'), 'utf-8'))
+        .resolves.toBe('# CMake config');
 
       // Store 中应该有 _shared 目录
       await verifyDirectoryExists(storeSharedPath);
@@ -604,7 +608,7 @@ describe('TC-017: link 命令测试', () => {
       // 先在 Store 创建 General 库
       await createMockGeneralStoreData(env, libName, commit);
 
-      // 创建测试项目，带有本地 _shared 目录（会被识别为 ABSORB 然后发现 Store 已有）
+      // 创建测试项目，本地路径缺失时直接从 Store 创建项目受管副本。
       await createTestProject(env, [
         {
           libName,
@@ -613,19 +617,17 @@ describe('TC-017: link 命令测试', () => {
         },
       ]);
 
-      // 手动创建本地 _shared 目录（模拟已有但未链接的 General 库）
       const localPath = path.join(env.projectDir, '3rdparty', libName);
-      const localSharedPath = path.join(localPath, '_shared');
-      await fs.mkdir(localSharedPath, { recursive: true });
-      await fs.writeFile(path.join(localSharedPath, 'local.txt'), 'local content', 'utf-8');
 
       // 执行 link 命令
       await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
 
-      // General 库应该整目录是符号链接
+      // General 库应该创建项目受管副本
       const storeSharedPath = path.join(env.storeDir, libName, commit, '_shared');
-      expect(await isSymlink(localPath)).toBe(true);
-      await verifySymlink(localPath, storeSharedPath);
+      expect(await isSymlink(localPath)).toBe(false);
+      await expect(
+        fs.readFile(path.join(localPath, '.tanmi-dock-materialized.json'), 'utf-8')
+      ).resolves.toContain(storeSharedPath);
     });
 
     it('should backfill general library metadata and references from Store link', async () => {
@@ -2672,9 +2674,11 @@ describe('TC-017: link 命令测试', () => {
           'utf-8'
         )
       ).resolves.toBe('fresh nested general content');
-      expect((await fs.lstat(localLibDir)).isSymbolicLink()).toBe(true);
-      expect(await fs.realpath(localLibDir)).toBe(
-        await fs.realpath(path.join(env.storeDir, nestedLib.libName, nestedLib.commit, '_shared'))
+      expect((await fs.lstat(localLibDir)).isSymbolicLink()).toBe(false);
+      await expect(
+        fs.readFile(path.join(localLibDir, '.tanmi-dock-materialized.json'), 'utf-8')
+      ).resolves.toContain(
+        path.join(env.storeDir, nestedLib.libName, nestedLib.commit, '_shared')
       );
       await expect(
         fs.access(path.join(env.storeDir, nestedLib.libName, nestedLib.commit, 'macOS'))
@@ -2846,8 +2850,11 @@ describe('TC-017: link 命令测试', () => {
       await expect(
         fs.access(path.join(env.storeDir, nestedLib.libName, nestedLib.commit, '_shared', 'fresh-general.h'))
       ).resolves.toBeUndefined();
-      await verifySymlink(
-        path.join(nestedConfigDir, nestedLib.libName),
+      const localNestedPath = path.join(nestedConfigDir, nestedLib.libName);
+      expect((await fs.lstat(localNestedPath)).isSymbolicLink()).toBe(false);
+      await expect(
+        fs.readFile(path.join(localNestedPath, '.tanmi-dock-materialized.json'), 'utf-8')
+      ).resolves.toContain(
         path.join(env.storeDir, nestedLib.libName, nestedLib.commit, '_shared')
       );
     });

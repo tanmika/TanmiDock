@@ -526,10 +526,13 @@ describe('TC-022: Store 完整性校验', () => {
       await expect(
         fs.readFile(path.join(env.storeDir, libName, commit, '_shared', 'general-only.h'), 'utf-8')
       ).resolves.toBe('downloaded general content');
-      expect((await fs.lstat(localPath)).isSymbolicLink()).toBe(true);
-      expect(await fs.realpath(localPath)).toBe(
-        await fs.realpath(path.join(env.storeDir, libName, commit, '_shared'))
+      expect((await fs.lstat(localPath)).isSymbolicLink()).toBe(false);
+      await expect(fs.readFile(path.join(localPath, 'general-only.h'), 'utf-8')).resolves.toBe(
+        'downloaded general content'
       );
+      await expect(
+        fs.readFile(path.join(localPath, '.tanmi-dock-materialized.json'), 'utf-8')
+      ).resolves.toContain('"kind": "store-shared-root"');
       expect(await getStoreEntry(env, libName, commit, 'macOS')).toBeUndefined();
       expect(await getStoreEntry(env, libName, commit, '_shared')).toBeUndefined();
       expect(await getStoreEntry(env, libName, commit, 'general')).toMatchObject({
@@ -593,8 +596,13 @@ describe('TC-022: Store 完整性校验', () => {
       const sharedPath = path.join(env.storeDir, libName, commit, '_shared');
       for (const projectPath of [env.projectDir, otherProject]) {
         const localPath = path.join(projectPath, '3rdparty', libName);
-        expect((await fs.lstat(localPath)).isSymbolicLink()).toBe(true);
-        expect(await fs.realpath(localPath)).toBe(await fs.realpath(sharedPath));
+        expect((await fs.lstat(localPath)).isSymbolicLink()).toBe(false);
+        await expect(fs.readFile(path.join(localPath, 'general-only.h'), 'utf-8')).resolves.toBe(
+          'downloaded general content'
+        );
+        await expect(
+          fs.readFile(path.join(localPath, '.tanmi-dock-materialized.json'), 'utf-8')
+        ).resolves.toContain(sharedPath);
       }
       const registryAfter = await loadRegistry(env);
       const projectHashes = [hashPath(env.projectDir), hashPath(otherProject)];
@@ -776,6 +784,153 @@ describe('TC-022: Store 完整性校验', () => {
       expect(layoutFiles).toEqual([]);
     });
 
+    it('同一次 link 的第二个布局转换失败时恢复前一个转换和全部项目目录', async () => {
+      env = await createTestEnv();
+      const dependencies = [
+        {
+          libName: 'legacy-general-first-lib',
+          commit: 'e461c7f020044008f13624f60a96e1d2b7a1d386',
+        },
+        {
+          libName: 'legacy-general-second-lib',
+          commit: 'e561c7f020044008f13624f60a96e1d2b7a1d386',
+        },
+      ];
+      for (const dependency of dependencies) {
+        await createMockStoreDataV2(env, {
+          ...dependency,
+          platforms: ['macOS'],
+          includeIntegrity: false,
+          platformFiles: {
+            'legacy-only.a': `${dependency.libName} legacy platform content`,
+          },
+        });
+        const localPath = path.join(env.projectDir, '3rdparty', dependency.libName);
+        await fs.mkdir(path.join(localPath, '.git'), { recursive: true });
+        await fs.writeFile(
+          path.join(localPath, '.git', 'commit_hash'),
+          dependency.commit,
+          'utf-8'
+        );
+        await fs.writeFile(
+          path.join(localPath, 'expanded.h'),
+          `${dependency.libName} original project content`,
+          'utf-8'
+        );
+      }
+      await createProjectConfig(env, dependencies);
+      const registryBefore = await loadRegistry(env);
+      const storeEntriesBefore = new Map<string, string[]>();
+      const projectEntriesBefore = new Map<string, string[]>();
+      for (const dependency of dependencies) {
+        storeEntriesBefore.set(
+          dependency.libName,
+          (await fs.readdir(
+            path.join(env.storeDir, dependency.libName, dependency.commit)
+          )).sort()
+        );
+        projectEntriesBefore.set(
+          dependency.libName,
+          (await fs.readdir(
+            path.join(env.projectDir, '3rdparty', dependency.libName)
+          )).sort()
+        );
+      }
+      vi.spyOn(codepac, 'downloadToTemp').mockImplementation(async (options) => {
+        const tempDir = await fs.mkdtemp(path.join(env!.tempDir, 'download-'));
+        const libDir = path.join(tempDir, options.libName);
+        await fs.mkdir(libDir, { recursive: true });
+        await fs.writeFile(
+          path.join(libDir, 'general-only.h'),
+          `${options.libName} downloaded general content`,
+          'utf-8'
+        );
+        return {
+          tempDir,
+          libDir,
+          allPlatformDirs: [],
+          platformDirs: [],
+          sharedFiles: ['general-only.h'],
+          cleanedPlatforms: [],
+        };
+      });
+      const updatePhase = StoreLayoutConversionJournal.prototype.updatePhase;
+      let savedConversions = 0;
+      vi.spyOn(StoreLayoutConversionJournal.prototype, 'updatePhase').mockImplementation(
+        async function (phase) {
+          if (phase === 'registry-saved' && ++savedConversions === 2) {
+            throw new Error('simulated second layout conversion failure');
+          }
+          return updatePhase.call(this, phase);
+        }
+      );
+
+      await expect(runCommand(
+        'link',
+        { platform: ['macOS'], download: true, yes: true },
+        env,
+        env.projectDir
+      )).rejects.toThrow(/process\.exit/);
+
+      expect(savedConversions).toBe(2);
+      expect(await loadRegistry(env)).toEqual(registryBefore);
+      for (const dependency of dependencies) {
+        expect(
+          (await fs.readdir(
+            path.join(env.storeDir, dependency.libName, dependency.commit)
+          )).sort()
+        ).toEqual(storeEntriesBefore.get(dependency.libName));
+        await expect(
+          fs.readFile(
+            path.join(
+              env.storeDir,
+              dependency.libName,
+              dependency.commit,
+              'macOS',
+              'legacy-only.a'
+            ),
+            'utf-8'
+          )
+        ).resolves.toBe(`${dependency.libName} legacy platform content`);
+        await expect(
+          fs.readFile(
+            path.join(
+              env.storeDir,
+              dependency.libName,
+              dependency.commit,
+              '_shared',
+              'common.h'
+            ),
+            'utf-8'
+          )
+        ).resolves.toBe(`// Common header for ${dependency.libName}`);
+        await expect(
+          fs.access(
+            path.join(
+              env.storeDir,
+              dependency.libName,
+              dependency.commit,
+              '_shared',
+              'general-only.h'
+            )
+          )
+        ).rejects.toThrow();
+        const localPath = path.join(env.projectDir, '3rdparty', dependency.libName);
+        expect((await fs.lstat(localPath)).isSymbolicLink()).toBe(false);
+        expect((await fs.readdir(localPath)).sort()).toEqual(
+          projectEntriesBefore.get(dependency.libName)
+        );
+        await expect(fs.readFile(path.join(localPath, 'expanded.h'), 'utf-8'))
+          .resolves.toBe(`${dependency.libName} original project content`);
+      }
+      const transactionFiles = await fs.readdir(path.join(env.homeDir, 'transactions')).catch(() => []);
+      const layoutFiles = await fs
+        .readdir(path.join(env.homeDir, 'store-layout-conversions'))
+        .catch(() => []);
+      expect(transactionFiles).toEqual([]);
+      expect(layoutFiles).toEqual([]);
+    });
+
     it('补充缺失平台时下载为 General 也执行统一布局转换', async () => {
       env = await createTestEnv();
       const libName = 'supplement-general-layout-lib';
@@ -806,8 +961,13 @@ describe('TC-022: Store 完整性校验', () => {
       expect(downloadSpy).toHaveBeenCalledTimes(1);
       const localPath = path.join(env.projectDir, '3rdparty', libName);
       const sharedPath = path.join(env.storeDir, libName, commit, '_shared');
-      expect((await fs.lstat(localPath)).isSymbolicLink()).toBe(true);
-      expect(await fs.realpath(localPath)).toBe(await fs.realpath(sharedPath));
+      expect((await fs.lstat(localPath)).isSymbolicLink()).toBe(false);
+      await expect(fs.readFile(path.join(localPath, 'general-only.h'), 'utf-8')).resolves.toBe(
+        'downloaded general content'
+      );
+      await expect(
+        fs.readFile(path.join(localPath, '.tanmi-dock-materialized.json'), 'utf-8')
+      ).resolves.toContain(sharedPath);
       const registryAfter = await loadRegistry(env);
       expect(registryAfter.projects[hashPath(env.projectDir)].dependencies).toEqual([
         expect.objectContaining({ libName, commit, platform: 'general' }),
@@ -908,7 +1068,10 @@ describe('TC-022: Store 完整性校验', () => {
       expect(downloadSpy).toHaveBeenCalled();
       expect(warnSpy).toHaveBeenCalledWith('libGeneralOld general 本地缓存不完整，已重新下载');
       const linkPath = path.join(env.projectDir, '3rdparty', 'libGeneralOld');
-      expect((await fs.lstat(linkPath)).isSymbolicLink()).toBe(true);
+      expect((await fs.lstat(linkPath)).isSymbolicLink()).toBe(false);
+      await expect(
+        fs.readFile(path.join(linkPath, '.tanmi-dock-materialized.json'), 'utf-8')
+      ).resolves.toContain('"kind": "store-shared-root"');
       await expect(
         fs.access(path.join(env.storeDir, 'libGeneralOld', commit, '_shared', 'stale-only.txt'))
       ).rejects.toThrow();
@@ -917,6 +1080,475 @@ describe('TC-022: Store 完整性校验', () => {
       expect(entryAfter).toBeDefined();
       expect(entryAfter!.fileCount).toBe(2);
       expect(entryAfter!.contentHash).toBeTypeOf('string');
+    });
+
+    it('General 下载变为具体平台时转换 Store 并修复全部登记项目', async () => {
+      env = await createTestEnv();
+      const libName = 'general-to-platform-lib';
+      const commit = 'g261c7f020044008f13624f60a96e1d2b7a1d386';
+      const otherProject = path.join(env.tempDir, 'other-project');
+      await fs.mkdir(otherProject, { recursive: true });
+      await createMockGeneralStoreData(env, libName, commit, {
+        registerInRegistry: true,
+        includeIntegrity: false,
+      });
+      await createProjectConfig(env, [{ libName, commit }]);
+      await createProjectConfig(env, [{ libName, commit }], otherProject);
+
+      await runCommand('link', { platform: ['macOS'], download: false, yes: true }, env, env.projectDir);
+      await runCommand('link', { platform: ['macOS'], download: false, yes: true }, env, otherProject);
+      const downloadSpy = await mockDownloadToTemp(
+        env,
+        libName,
+        ['macOS'],
+        { macOS: { 'lib.a': 'platform content' } },
+        { 'common.cmake': 'platform shared content' }
+      );
+
+      await runCommand('link', { platform: ['macOS'], download: true, yes: true }, env, env.projectDir);
+
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+      await expect(
+        fs.readFile(path.join(env.storeDir, libName, commit, 'macOS', 'lib.a'), 'utf-8')
+      ).resolves.toBe('platform content');
+      await expect(
+        fs.readFile(path.join(env.storeDir, libName, commit, '_shared', 'common.cmake'), 'utf-8')
+      ).resolves.toBe('platform shared content');
+      expect(await getStoreEntry(env, libName, commit, 'general')).toBeUndefined();
+      expect(await getStoreEntry(env, libName, commit, 'macOS')).toMatchObject({
+        platform: 'macOS',
+        integrityVersion: 2,
+      });
+      for (const projectPath of [env.projectDir, otherProject]) {
+        const localPath = path.join(projectPath, '3rdparty', libName);
+        expect((await fs.lstat(localPath)).isDirectory()).toBe(true);
+        expect((await fs.lstat(path.join(localPath, 'macOS'))).isSymbolicLink()).toBe(true);
+      }
+      const registryAfter = await loadRegistry(env);
+      for (const projectPath of [env.projectDir, otherProject]) {
+        expect(registryAfter.projects[hashPath(projectPath)].dependencies).toEqual([
+          expect.objectContaining({ libName, commit, platform: 'macOS' }),
+        ]);
+      }
+    });
+
+    it('General 转平台时其他项目配置无法确认则保持原布局', async () => {
+      env = await createTestEnv();
+      const libName = 'general-to-platform-config-guard-lib';
+      const commit = 'g361c7f020044008f13624f60a96e1d2b7a1d386';
+      const otherProject = path.join(env.tempDir, 'other-project');
+      await fs.mkdir(otherProject, { recursive: true });
+      await createMockGeneralStoreData(env, libName, commit, {
+        registerInRegistry: true,
+        includeIntegrity: false,
+      });
+      await createProjectConfig(env, [{ libName, commit }]);
+      await createProjectConfig(env, [{ libName, commit }], otherProject);
+      await runCommand('link', { platform: ['macOS'], download: false, yes: true }, env, env.projectDir);
+      await runCommand('link', { platform: ['macOS'], download: false, yes: true }, env, otherProject);
+      await createProjectConfig(env, [], otherProject);
+      const registryBefore = await loadRegistry(env);
+      await mockDownloadToTemp(env, libName, ['macOS']);
+
+      await expect(runCommand(
+        'link',
+        { platform: ['macOS'], download: true, yes: true },
+        env,
+        env.projectDir
+      )).rejects.toThrow(/process\.exit/);
+
+      expect(await loadRegistry(env)).toEqual(registryBefore);
+      await expect(fs.access(path.join(env.storeDir, libName, commit, 'macOS'))).rejects.toThrow();
+      await expect(
+        fs.readFile(path.join(env.storeDir, libName, commit, '_shared', 'config.h'), 'utf-8')
+      ).resolves.toContain(libName);
+      for (const projectPath of [env.projectDir, otherProject]) {
+        await expect(
+          fs.readFile(
+            path.join(projectPath, '3rdparty', libName, '.tanmi-dock-materialized.json'),
+            'utf-8'
+          )
+        ).resolves.toContain('store-shared-root');
+      }
+    });
+
+    it('General 转平台时同步迁移仅通过隐式引用使用该库的项目', async () => {
+      env = await createTestEnv();
+      const libName = 'general-to-platform-implicit-lib';
+      const commit = 'g461c7f020044008f13624f60a96e1d2b7a1d386';
+      const parentLib = 'implicit-owner-lib';
+      const parentCommit = 'p461c7f020044008f13624f60a96e1d2b7a1d386';
+      const otherProject = path.join(env.tempDir, 'implicit-project');
+      await fs.mkdir(otherProject, { recursive: true });
+      await createMockGeneralStoreData(env, libName, commit, {
+        registerInRegistry: true,
+        includeIntegrity: false,
+      });
+      await createMockStoreDataV2(env, {
+        libName: parentLib,
+        commit: parentCommit,
+        platforms: ['macOS'],
+        includeIntegrity: true,
+      });
+      await createProjectConfig(env, [{ libName, commit }]);
+      await createProjectConfig(
+        env,
+        [{ libName: parentLib, commit: parentCommit }],
+        otherProject
+      );
+      await runCommand('link', { platform: ['macOS'], download: false, yes: true }, env, env.projectDir);
+      await runCommand('link', { platform: ['macOS'], download: false, yes: true }, env, otherProject);
+
+      const registryWithImplicitReference = await loadRegistry(env);
+      const currentHash = hashPath(env.projectDir);
+      const otherHash = hashPath(otherProject);
+      const generalKey = `${libName}:${commit}:general`;
+      registryWithImplicitReference.projects[otherHash].implicitStoreReferences = [{
+        owner: {
+          libName: parentLib,
+          commit: parentCommit,
+          linkedPath: `3rdparty/${parentLib}`,
+        },
+        storeKeys: [generalKey],
+      }];
+      registryWithImplicitReference.stores[generalKey].usedBy = [currentHash, otherHash].sort();
+      registryWithImplicitReference.libraries[`${libName}:${commit}`].referencedBy =
+        [currentHash, otherHash].sort();
+      await saveRegistry(env, registryWithImplicitReference);
+      await mockDownloadToTemp(env, libName, ['macOS']);
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], download: true, yes: true },
+        env,
+        env.projectDir
+      );
+
+      const registryAfter = await loadRegistry(env);
+      const platformKey = `${libName}:${commit}:macOS`;
+      expect(registryAfter.projects[otherHash].dependencies).toEqual([
+        expect.objectContaining({ libName: parentLib, commit: parentCommit, platform: 'macOS' }),
+      ]);
+      expect(registryAfter.projects[otherHash].implicitStoreReferences).toEqual([{
+        owner: {
+          libName: parentLib,
+          commit: parentCommit,
+          linkedPath: `3rdparty/${parentLib}`,
+        },
+        storeKeys: [platformKey],
+      }]);
+      expect(registryAfter.stores[platformKey].usedBy.sort()).toEqual([currentHash, otherHash].sort());
+      expect(registryAfter.stores[generalKey]).toBeUndefined();
+    });
+
+    it('全新项目首次 link 转为平台布局后登记当前项目引用', async () => {
+      env = await createTestEnv();
+      const libName = 'general-to-platform-first-link-lib';
+      const commit = 'g481c7f020044008f13624f60a96e1d2b7a1d386';
+      await createMockGeneralStoreData(env, libName, commit, {
+        registerInRegistry: true,
+        includeIntegrity: false,
+      });
+      await createProjectConfig(env, [{ libName, commit }]);
+      await mockDownloadToTemp(env, libName, ['macOS']);
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], download: true, yes: true },
+        env,
+        env.projectDir
+      );
+
+      const registryAfter = await loadRegistry(env);
+      const projectHash = hashPath(env.projectDir);
+      expect(registryAfter.projects[projectHash].dependencies).toEqual([
+        expect.objectContaining({ libName, commit, platform: 'macOS' }),
+      ]);
+      expect(registryAfter.stores[`${libName}:${commit}:macOS`].usedBy).toEqual([projectHash]);
+      expect(registryAfter.stores[`${libName}:${commit}:general`]).toBeUndefined();
+    });
+
+    it('General 转平台按已选择的可选配置恢复同名依赖下载身份', async () => {
+      env = await createTestEnv();
+      const libName = 'general-to-platform-optional-lib';
+      const commit = 'g561c7f020044008f13624f60a96e1d2b7a1d386';
+      await createMockGeneralStoreData(env, libName, commit, {
+        registerInRegistry: true,
+        includeIntegrity: false,
+      });
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      const dependency = (identity: string) => ({
+        url: `https://github.com/test/${libName}.git`,
+        commit,
+        branch: 'main',
+        dir: libName,
+        sparse: { common: [identity] },
+      });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({ version: '1.0.0', vars: {}, repos: { common: [dependency('main-layout')] } }, null, 2),
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep-inner.json'),
+        JSON.stringify({ version: '1.0.0', vars: {}, repos: { common: [dependency('selected-layout')] } }, null, 2),
+        'utf-8'
+      );
+      await runCommand(
+        'link',
+        { platform: ['macOS'], config: ['inner'], download: false, yes: true },
+        env,
+        env.projectDir
+      );
+      await mockDownloadToTemp(env, libName, ['macOS']);
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], config: ['inner'], download: true, yes: true },
+        env,
+        env.projectDir
+      );
+
+      const registryAfter = await loadRegistry(env);
+      expect(registryAfter.projects[hashPath(env.projectDir)].optionalConfigs).toEqual(['inner']);
+      expect(registryAfter.projects[hashPath(env.projectDir)].dependencies).toEqual([
+        expect.objectContaining({ libName, commit, platform: 'macOS' }),
+      ]);
+      expect(registryAfter.stores[`${libName}:${commit}:general`]).toBeUndefined();
+      expect(registryAfter.stores[`${libName}:${commit}:macOS`]).toBeDefined();
+    });
+
+    it('General 转平台按各项目登记的平台集合重建不同链接', async () => {
+      env = await createTestEnv();
+      const libName = 'general-to-platform-project-platforms-lib';
+      const commit = 'g661c7f020044008f13624f60a96e1d2b7a1d386';
+      const iosProject = path.join(env.tempDir, 'ios-project');
+      await fs.mkdir(iosProject, { recursive: true });
+      await createMockGeneralStoreData(env, libName, commit, {
+        registerInRegistry: true,
+        includeIntegrity: false,
+      });
+      await createProjectConfig(env, [{ libName, commit }]);
+      await createProjectConfig(env, [{ libName, commit }], iosProject);
+      await runCommand('link', { platform: ['macOS'], download: false, yes: true }, env, env.projectDir);
+      await runCommand('link', { platform: ['iOS'], download: false, yes: true }, env, iosProject);
+      const downloadSpy = vi.spyOn(codepac, 'downloadToTemp');
+      downloadSpy.mockImplementation(async (options) => {
+        const requestedPlatforms = [...options.platforms];
+        const tempDir = await fs.mkdtemp(path.join(env!.tempDir, 'download-'));
+        const libDir = path.join(tempDir, libName);
+        await fs.mkdir(libDir, { recursive: true });
+        for (const platform of requestedPlatforms) {
+          const platformDir = path.join(libDir, platform);
+          await fs.mkdir(platformDir, { recursive: true });
+          await fs.writeFile(
+            path.join(platformDir, 'lib.a'),
+            `downloaded ${libName} ${platform}`,
+            'utf-8'
+          );
+        }
+        return {
+          tempDir,
+          libDir,
+          allPlatformDirs: requestedPlatforms,
+          platformDirs: requestedPlatforms,
+          sharedFiles: [],
+          cleanedPlatforms: [],
+        };
+      });
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], download: true, yes: true },
+        env,
+        env.projectDir
+      );
+
+      expect(downloadSpy).toHaveBeenCalledTimes(2);
+      expect(downloadSpy.mock.calls[0][0]).toMatchObject({
+        platforms: ['macOS'],
+        useGitLightweightDownload: true,
+      });
+      expect(downloadSpy.mock.calls[1][0]).toMatchObject({
+        platforms: ['iOS', 'macOS'],
+        useGitLightweightDownload: true,
+      });
+
+      const registryAfter = await loadRegistry(env);
+      const currentHash = hashPath(env.projectDir);
+      const iosHash = hashPath(iosProject);
+      expect(registryAfter.projects[currentHash].dependencies).toEqual([
+        expect.objectContaining({ libName, commit, platform: 'macOS' }),
+      ]);
+      expect(registryAfter.projects[iosHash].dependencies).toEqual([
+        expect.objectContaining({ libName, commit, platform: 'iOS' }),
+      ]);
+      expect(registryAfter.stores[`${libName}:${commit}:macOS`].usedBy).toEqual([currentHash]);
+      expect(registryAfter.stores[`${libName}:${commit}:iOS`].usedBy).toEqual([iosHash]);
+      expect((await fs.lstat(path.join(env.projectDir, '3rdparty', libName, 'macOS'))).isSymbolicLink())
+        .toBe(true);
+      expect((await fs.lstat(path.join(iosProject, '3rdparty', libName, 'iOS'))).isSymbolicLink())
+        .toBe(true);
+    });
+
+    it('同一次 link 的不同作用域返回不同平台来源时统一补全转换来源', async () => {
+      env = await createTestEnv();
+      const libName = 'general-to-platform-scope-platforms-lib';
+      const commit = 'g681c7f020044008f13624f60a96e1d2b7a1d386';
+      await createMockGeneralStoreData(env, libName, commit, {
+        registerInRegistry: true,
+        includeIntegrity: false,
+      });
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const nestedConfigDir = path.join(thirdPartyDir, 'nested-config');
+      await fs.mkdir(nestedConfigDir, { recursive: true });
+      const dependency = {
+        url: `https://github.com/test/${libName}.git`,
+        commit,
+        branch: 'main',
+        dir: libName,
+      };
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: { common: [dependency] },
+          actions: {
+            common: [{
+              name: 'installIOSScope',
+              command: `codepac install ${libName} --configdir nested-config ` +
+                '--targetdir nested-target --platform ios',
+            }],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(nestedConfigDir, 'codepac-dep.json'),
+        JSON.stringify({ version: '1.0.0', vars: {}, repos: { common: [dependency] } }, null, 2),
+        'utf-8'
+      );
+      await runCommand(
+        'link',
+        { platform: ['macOS'], download: false, yes: true },
+        env,
+        env.projectDir
+      );
+
+      const downloadSpy = vi.spyOn(codepac, 'downloadToTemp');
+      downloadSpy.mockImplementation(async (options) => {
+        const requestedPlatforms = [...options.platforms];
+        const tempDir = await fs.mkdtemp(path.join(env!.tempDir, 'download-'));
+        const libDir = path.join(tempDir, libName);
+        await fs.mkdir(libDir, { recursive: true });
+        for (const platform of requestedPlatforms) {
+          const platformDir = path.join(libDir, platform);
+          await fs.mkdir(platformDir, { recursive: true });
+          await fs.writeFile(path.join(platformDir, 'lib.a'), `${platform} content`, 'utf-8');
+        }
+        return {
+          tempDir,
+          libDir,
+          allPlatformDirs: requestedPlatforms,
+          platformDirs: requestedPlatforms,
+          sharedFiles: [],
+          cleanedPlatforms: [],
+        };
+      });
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], download: true, yes: true },
+        env,
+        env.projectDir
+      );
+
+      expect(downloadSpy).toHaveBeenCalledTimes(3);
+      expect(downloadSpy.mock.calls.map((call) => call[0].platforms)).toEqual([
+        ['macOS'],
+        ['iOS'],
+        ['iOS', 'macOS'],
+      ]);
+      const mainPath = path.join(thirdPartyDir, libName);
+      const nestedPath = path.join(thirdPartyDir, 'nested-target', libName);
+      expect((await fs.lstat(path.join(mainPath, 'macOS'))).isSymbolicLink()).toBe(true);
+      expect((await fs.lstat(path.join(nestedPath, 'iOS'))).isSymbolicLink()).toBe(true);
+      await expect(fs.access(path.join(mainPath, 'iOS'))).rejects.toThrow();
+      await expect(fs.access(path.join(nestedPath, 'macOS'))).rejects.toThrow();
+      const project = (await loadRegistry(env)).projects[hashPath(env.projectDir)];
+      expect(project.dependencies).toEqual(expect.arrayContaining([
+        expect.objectContaining({ libName, commit, linkedPath: `3rdparty/${libName}`, platform: 'macOS' }),
+        expect.objectContaining({
+          libName,
+          commit,
+          linkedPath: `3rdparty/nested-target/${libName}`,
+          platform: 'iOS',
+        }),
+      ]));
+      expect(project.dependencies).toHaveLength(2);
+    });
+
+    it('General 转平台补充历史平台时重叠下载内容变化则保持原布局', async () => {
+      env = await createTestEnv();
+      const libName = 'general-to-platform-overlap-conflict-lib';
+      const commit = 'g761c7f020044008f13624f60a96e1d2b7a1d386';
+      const iosProject = path.join(env.tempDir, 'ios-project');
+      await fs.mkdir(iosProject, { recursive: true });
+      await createMockGeneralStoreData(env, libName, commit, {
+        registerInRegistry: true,
+        includeIntegrity: false,
+      });
+      await createProjectConfig(env, [{ libName, commit }]);
+      await createProjectConfig(env, [{ libName, commit }], iosProject);
+      await runCommand('link', { platform: ['macOS'], download: false, yes: true }, env, env.projectDir);
+      await runCommand('link', { platform: ['iOS'], download: false, yes: true }, env, iosProject);
+      const registryBefore = await loadRegistry(env);
+      let downloadIndex = 0;
+      const downloadSpy = vi.spyOn(codepac, 'downloadToTemp');
+      downloadSpy.mockImplementation(async (options) => {
+        downloadIndex++;
+        const requestedPlatforms = [...options.platforms];
+        const tempDir = await fs.mkdtemp(path.join(env!.tempDir, 'download-'));
+        const libDir = path.join(tempDir, libName);
+        await fs.mkdir(libDir, { recursive: true });
+        for (const platform of requestedPlatforms) {
+          const platformDir = path.join(libDir, platform);
+          await fs.mkdir(platformDir, { recursive: true });
+          await fs.writeFile(
+            path.join(platformDir, 'lib.a'),
+            `${platform} download ${downloadIndex}`,
+            'utf-8'
+          );
+        }
+        return {
+          tempDir,
+          libDir,
+          allPlatformDirs: requestedPlatforms,
+          platformDirs: requestedPlatforms,
+          sharedFiles: [],
+          cleanedPlatforms: [],
+        };
+      });
+
+      await expect(runCommand(
+        'link',
+        { platform: ['macOS'], download: true, yes: true },
+        env,
+        env.projectDir
+      )).rejects.toThrow(/process\.exit/);
+
+      expect(downloadSpy).toHaveBeenCalledTimes(2);
+      expect(await loadRegistry(env)).toEqual(registryBefore);
+      await expect(fs.access(path.join(env.storeDir, libName, commit, 'macOS'))).rejects.toThrow();
+      for (const projectPath of [env.projectDir, iosProject]) {
+        const localPath = path.join(projectPath, '3rdparty', libName);
+        expect((await fs.lstat(localPath)).isDirectory()).toBe(true);
+        await expect(
+          fs.readFile(path.join(localPath, '.tanmi-dock-materialized.json'), 'utf-8')
+        ).resolves.toContain('store-shared-root');
+      }
     });
 
     it('平台库 _shared 缺完整性记录时应随平台重新下载', async () => {

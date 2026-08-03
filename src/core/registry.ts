@@ -870,15 +870,214 @@ class RegistryManager {
       usedBy: [...migrationProjects],
       ...(migrationProjects.length > 0 ? { unlinkedAt: undefined } : {}),
     };
-    convertedLibrary = this.reconcileRegistryLibrary(this.registry, newEntry);
-    if (!convertedLibrary) {
+    const committedLibrary = persistedAfterWrite?.libraries[
+      this.getLibraryKey(newEntry.libName, newEntry.commit)
+    ];
+    if (!committedLibrary) {
       throw new Error(`Store 布局转换后内存登记重建失败: ${newEntry.libName}/${newEntry.commit}`);
     }
+    this.registry.libraries[this.getLibraryKey(newEntry.libName, newEntry.commit)] =
+      structuredClone(committedLibrary);
+    convertedLibrary = structuredClone(committedLibrary);
     if (persistedAfterWrite) this.persistedRegistry = persistedAfterWrite;
     logger.debug(
       `[registry] Store 布局转换保存完成: lib=${newEntry.libName}, commit=${newEntry.commit}, ` +
         `removed=${oldKeys.join(',')}, general=${this.getStoreKey(newEntry.libName, newEntry.commit, GENERAL_PLATFORM)}, ` +
         `migratedProjects=${migrationProjects.join(',') || 'none'}, output=general-v2`
+    );
+    return structuredClone(convertedLibrary);
+  }
+
+  /**
+   * 将 General 登记和全部项目引用一次转换为具体平台登记。调用方必须先把内存中的
+   * 项目依赖和隐式引用改为本次新平台，随后本方法把项目快照与 Store 身份一起保存。
+   */
+  async convertStoreLayoutToPlatformsAtomically(
+    newEntries: StoreEntry[],
+    oldGeneralEntry: StoreEntry,
+    migratedProjectHashes: string[],
+    beforeRegistryWrite?: (snapshot: {
+      entries: StoreEntry[];
+      library: LibraryInfo;
+    }) => Promise<void>
+  ): Promise<LibraryInfo> {
+    this.ensureLoaded();
+    const { libName, commit } = oldGeneralEntry;
+    const generalKey = this.getStoreKey(libName, commit, GENERAL_PLATFORM);
+    const concreteEntries = newEntries.filter(
+      (entry) => entry.platform !== SHARED_PLATFORM && entry.platform !== GENERAL_PLATFORM
+    );
+    const newPlatforms = newEntries.map((entry) => entry.platform);
+    if (
+      oldGeneralEntry.platform !== GENERAL_PLATFORM ||
+      concreteEntries.length === 0 ||
+      new Set(newPlatforms).size !== newPlatforms.length ||
+      newEntries.some(
+        (entry) =>
+          entry.libName !== libName ||
+          entry.commit !== commit ||
+          entry.platform === GENERAL_PLATFORM ||
+          entry.integrityVersion !== 2 ||
+          hasUnknownIntegrityVersion(entry)
+      )
+    ) {
+      throw new Error(`Store 平台布局转换登记输入无效: ${libName}/${commit}`);
+    }
+    this.assertCommitMutationAllowed(this.registry, libName, commit);
+    const currentEntries = Object.entries(this.registry.stores).filter(
+      ([, entry]) => entry.libName === libName && entry.commit === commit
+    );
+    if (
+      currentEntries.length !== 1 ||
+      currentEntries[0][0] !== generalKey ||
+      JSON.stringify(currentEntries[0][1]) !== JSON.stringify(oldGeneralEntry)
+    ) {
+      throw new Error(`Store 平台布局转换内存中的旧 General 登记发生变化: ${generalKey}`);
+    }
+
+    const expectedProjects = this.collectStoreLayoutReferencedProjects(
+      this.persistedRegistry,
+      libName,
+      commit,
+      [generalKey]
+    );
+    const migrationProjects = [...new Set(migratedProjectHashes)].sort();
+    if (JSON.stringify(expectedProjects) !== JSON.stringify(migrationProjects)) {
+      throw new Error(
+        `Store 平台布局转换项目集合不完整: expected=${expectedProjects.join(',') || 'none'}, ` +
+          `actual=${migrationProjects.join(',') || 'none'}`
+      );
+    }
+
+    const newKeys = new Set(
+      newEntries.map((entry) => this.getStoreKey(entry.libName, entry.commit, entry.platform))
+    );
+    const concreteKeys = new Set(
+      concreteEntries.map((entry) => this.getStoreKey(entry.libName, entry.commit, entry.platform))
+    );
+    const projectSnapshots = new Map<string, ProjectInfo>();
+    const usedByByKey = new Map<string, string[]>();
+    for (const key of newKeys) usedByByKey.set(key, []);
+    for (const projectHash of migrationProjects) {
+      const project = this.registry.projects[projectHash];
+      if (!project || this.hashPath(project.path) !== projectHash) {
+        throw new Error(`Store 平台布局转换项目登记无效: ${projectHash}`);
+      }
+      const projectState = await inspectProjectPath(projectHash, project.path);
+      if (projectState !== 'available') {
+        throw new Error(
+          `Store 平台布局转换项目目录不可用: project=${projectHash}, ` +
+            `path=${project.path}, state=${projectState}`
+        );
+      }
+      const matchingDependencies = project.dependencies.filter(
+        (dependency) => dependency.libName === libName && dependency.commit === commit
+      );
+      if (matchingDependencies.some((dependency) => dependency.platform === GENERAL_PLATFORM)) {
+        throw new Error(`Store 平台布局转换项目仍保留 General 依赖: ${projectHash}`);
+      }
+      const implicitKeys = project.implicitStoreReferences?.flatMap(
+        (reference) => reference.storeKeys
+      ) ?? [];
+      if (implicitKeys.includes(generalKey)) {
+        throw new Error(`Store 平台布局转换项目仍保留 General 隐式引用: ${projectHash}`);
+      }
+      const projectConcreteKeys = new Set([
+        ...matchingDependencies.map((dependency) =>
+          this.getStoreKey(dependency.libName, dependency.commit, dependency.platform)
+        ),
+        ...implicitKeys.filter((key) => concreteKeys.has(key)),
+      ]);
+      if (projectConcreteKeys.size === 0 || [...projectConcreteKeys].some((key) => !concreteKeys.has(key))) {
+        throw new Error(`Store 平台布局转换项目缺少有效平台引用: ${projectHash}`);
+      }
+      for (const key of projectConcreteKeys) usedByByKey.get(key)!.push(projectHash);
+      projectSnapshots.set(projectHash, structuredClone(project));
+    }
+
+    const buildEntry = (entry: StoreEntry): StoreEntry => {
+      const key = this.getStoreKey(entry.libName, entry.commit, entry.platform);
+      const usedBy = entry.platform === SHARED_PLATFORM
+        ? []
+        : [...new Set(usedByByKey.get(key) ?? [])].sort();
+      return {
+        ...structuredClone(entry),
+        usedBy,
+        ...(usedBy.length > 0 ? { unlinkedAt: undefined } : {}),
+      };
+    };
+    const convertedEntries = newEntries.map(buildEntry);
+    let convertedLibrary: LibraryInfo | null = null;
+    let persistedAfterWrite: Registry | undefined;
+    const applyConversion = (target: Registry): LibraryInfo => {
+      const commitEntries = Object.entries(target.stores).filter(
+        ([, entry]) => entry.libName === libName && entry.commit === commit
+      );
+      if (
+        commitEntries.length !== 1 ||
+        commitEntries[0][0] !== generalKey ||
+        JSON.stringify(commitEntries[0][1]) !== JSON.stringify(oldGeneralEntry)
+      ) {
+        throw new Error(`Store 平台布局转换旧 General 登记发生变化: ${generalKey}`);
+      }
+      const diskProjects = this.collectStoreLayoutReferencedProjects(
+        target,
+        libName,
+        commit,
+        [generalKey]
+      );
+      if (JSON.stringify(diskProjects) !== JSON.stringify(expectedProjects)) {
+        throw new Error(
+          `Store 平台布局转换磁盘引用发生变化: expected=${expectedProjects.join(',') || 'none'}, ` +
+            `actual=${diskProjects.join(',') || 'none'}`
+        );
+      }
+      for (const projectHash of migrationProjects) {
+        target.projects[projectHash] = structuredClone(projectSnapshots.get(projectHash)!);
+      }
+      delete target.stores[generalKey];
+      for (const entry of convertedEntries) {
+        target.stores[this.getStoreKey(entry.libName, entry.commit, entry.platform)] =
+          structuredClone(entry);
+      }
+      const library = this.reconcileRegistryLibrary(target, convertedEntries[0]);
+      if (!library) throw new Error(`Store 平台布局转换无法生成库级登记: ${libName}/${commit}`);
+      return library;
+    };
+
+    const registryPath = getRegistryPath();
+    await ensureConfigDir();
+    await withFileLock(registryPath, async () => {
+      const diskRegistry = await this.readRegistryForMutation(registryPath);
+      this.assertCommitMutationAllowed(diskRegistry, libName, commit);
+      convertedLibrary = applyConversion(diskRegistry);
+      // 转换日志必须先持久化完整的新库快照，随后才能提交 Registry。
+      // 这样 Registry 写入后的任意中断都能依据 StoreEntry 与 LibraryInfo 共同恢复。
+      await beforeRegistryWrite?.({
+        entries: structuredClone(convertedEntries),
+        library: structuredClone(convertedLibrary),
+      });
+      this.assertDiskUnknownIntegrityPreserved(this.persistedRegistry, diskRegistry);
+      await writeTextFileAtomic(registryPath, JSON.stringify(diskRegistry, null, 2));
+      persistedAfterWrite = structuredClone(diskRegistry);
+    });
+
+    delete this.registry.stores[generalKey];
+    for (const entry of convertedEntries) {
+      this.registry.stores[this.getStoreKey(entry.libName, entry.commit, entry.platform)] =
+        structuredClone(entry);
+    }
+    const committedLibrary = persistedAfterWrite?.libraries[this.getLibraryKey(libName, commit)];
+    if (!committedLibrary) {
+      throw new Error(`Store 平台布局转换后内存登记重建失败: ${libName}/${commit}`);
+    }
+    this.registry.libraries[this.getLibraryKey(libName, commit)] = structuredClone(committedLibrary);
+    convertedLibrary = structuredClone(committedLibrary);
+    if (persistedAfterWrite) this.persistedRegistry = persistedAfterWrite;
+    logger.debug(
+      `[registry] Store 平台布局转换保存完成: lib=${libName}, commit=${commit}, ` +
+        `removed=${generalKey}, added=${[...newKeys].join(',')}, ` +
+        `migratedProjects=${migrationProjects.join(',') || 'none'}, output=platform-v2`
     );
     return structuredClone(convertedLibrary);
   }
@@ -1742,6 +1941,13 @@ class RegistryManager {
     return Object.values(this.persistedRegistry.stores)
       .filter((entry) => entry.libName === libName && entry.commit === commit)
       .map((entry) => structuredClone(entry));
+  }
+
+  /** 布局转换事务使用磁盘库级快照，与 getPersistedLibraryStores 保持同一状态来源。 */
+  getPersistedLibrary(libName: string, commit: string): LibraryInfo | undefined {
+    this.ensureLoaded();
+    const library = this.persistedRegistry.libraries[this.getLibraryKey(libName, commit)];
+    return library ? structuredClone(library) : undefined;
   }
 
   /**

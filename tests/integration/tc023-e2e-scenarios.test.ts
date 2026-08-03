@@ -363,13 +363,10 @@ describe('TC-023: E2E 端到端测试', () => {
       // === Setup: 创建 General 库（只有 _shared） ===
       await createMockGeneralStoreData(env, libName, commit);
 
-      // 创建本地目录（有 _shared 触发 ABSORB）
+      // 创建项目依赖目录，链接时从 Store 生成项目受管副本。
       const thirdPartyDir = path.join(env.projectDir, '3rdparty');
       await fs.mkdir(thirdPartyDir, { recursive: true });
       const localPath = path.join(thirdPartyDir, libName);
-      const localSharedPath = path.join(localPath, '_shared');
-      await fs.mkdir(localSharedPath, { recursive: true });
-      await fs.writeFile(path.join(localSharedPath, 'local.cmake'), '# local config', 'utf-8');
 
       // 创建配置
       await createProjectConfig(env, [{ libName, commit }]);
@@ -377,8 +374,11 @@ describe('TC-023: E2E 端到端测试', () => {
       // === Link ===
       await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
 
-      // 验证是符号链接（指向 Store 的 _shared）
-      expect(await isSymlink(localPath)).toBe(true);
+      // 验证是项目受管副本，并记录对应的 Store 来源。
+      expect(await isSymlink(localPath)).toBe(false);
+      await expect(
+        fs.readFile(path.join(localPath, '.tanmi-dock-materialized.json'), 'utf-8')
+      ).resolves.toContain(path.join(env.storeDir, libName, commit, '_shared'));
 
       // === Status ===
       const statusOutput = (await runStatusAndGetJson(env)) as {
