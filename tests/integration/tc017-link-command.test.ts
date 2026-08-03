@@ -2108,6 +2108,7 @@ describe('TC-017: link 命令测试', () => {
         return realRename(source, destination);
       });
       const errorSpy = vi.spyOn(logger, 'error');
+      const hintSpy = vi.spyOn(logger, 'hint');
       const successSpy = vi.spyOn(logger, 'success');
 
       await expect(
@@ -2144,8 +2145,17 @@ describe('TC-017: link 命令测试', () => {
           String(message).includes('历史事务恢复失败')
         )
       ).toBe(true);
+      expect(
+        errorSpy.mock.calls.some(([message]) => String(message).includes('回滚失败'))
+      ).toBe(true);
+      expect(
+        hintSpy.mock.calls.some(([message]) =>
+          String(message).includes('请手动检查 Store 和项目目录状态')
+        )
+      ).toBe(true);
 
       renameSpy.mockRestore();
+      hintSpy.mockRestore();
     });
 
     it('should recover every pending transaction before starting a new link', async () => {
@@ -2566,6 +2576,78 @@ describe('TC-017: link 命令测试', () => {
       const storeKey = `${nestedLib.libName}:${nestedLib.commit}:iOS`;
       expect(registry.stores[storeKey]).toBeDefined();
       expect(registry.stores[storeKey].usedBy).toContain(projectHash);
+    });
+
+    it('关闭下载时保留物理目录缺失的嵌套 v1 平台登记', async () => {
+      env = await createTestEnv();
+      const nestedLib = {
+        libName: 'libNestedMissingLegacy',
+        commit: 'b174b25b12221de748fbb96c6aca6db6584fd4',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const nestedConfigDir = path.join(thirdPartyDir, 'NestedMissingLegacyConfig');
+      await fs.mkdir(nestedConfigDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: { common: [] },
+          actions: {
+            common: [{
+              name: 'keepNestedMissingLegacy',
+              command: `codepac install ${nestedLib.libName} --configdir NestedMissingLegacyConfig --targetdir NestedMissingLegacyConfig`,
+            }],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(nestedConfigDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: {
+            common: [{
+              url: `https://github.com/test/${nestedLib.libName}.git`,
+              commit: nestedLib.commit,
+              branch: 'main',
+              dir: nestedLib.libName,
+            }],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+      await createMockStoreDataV2(env, {
+        libName: nestedLib.libName,
+        commit: nestedLib.commit,
+        platforms: ['macOS'],
+        includeIntegrity: false,
+      });
+      const storeKey = `${nestedLib.libName}:${nestedLib.commit}:macOS`;
+      const registryBefore = await loadRegistry(env);
+      const entryBefore = structuredClone(registryBefore.stores[storeKey]);
+      await fs.rm(
+        path.join(env.storeDir, nestedLib.libName, nestedLib.commit, 'macOS'),
+        { recursive: true, force: true }
+      );
+      const downloadSpy = vi.spyOn(codepac, 'downloadToTemp');
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      expect(downloadSpy).not.toHaveBeenCalled();
+      expect((await loadRegistry(env)).stores[storeKey]).toEqual(entryBefore);
+      await expect(
+        fs.lstat(path.join(nestedConfigDir, nestedLib.libName))
+      ).rejects.toThrow();
+      await expect(
+        fs.lstat(path.join(nestedConfigDir, nestedLib.libName, 'macOS'))
+      ).rejects.toThrow();
     });
 
     it('should redownload nested General library when integrity record is missing', async () => {
@@ -3229,7 +3311,7 @@ describe('TC-017: link 命令测试', () => {
       await expect(fs.access(path.join(thirdPartyDir, 'Generated', 'NestedLevelTwo', '.cache', 'codepac-dep.json'))).resolves.toBeUndefined();
     });
 
-    it('should not relink nested action dependency when target Store platform is empty', async () => {
+    it('关闭下载时不重建空平台链接并保留 v2 登记等待后续修复', async () => {
       env = await createTestEnv();
 
       const mainLib = { libName: 'libImageCodecMain', commit: 'imagecodecmain1' };
@@ -3312,7 +3394,8 @@ describe('TC-017: link 命令测试', () => {
       await runCommand('link', { platform: ['macOS'], yes: true, download: false }, env, env.projectDir);
 
       const registry = await loadRegistry(env);
-      expect(registry.stores[`${nestedLib.libName}:${nestedLib.commit}:macOS`]).toBeUndefined();
+      expect(registry.stores[`${nestedLib.libName}:${nestedLib.commit}:macOS`])
+        .toMatchObject({ integrityVersion: 2 });
       await expect(fs.lstat(path.join(nestedLocalPath, 'macOS'))).rejects.toThrow();
     });
   });

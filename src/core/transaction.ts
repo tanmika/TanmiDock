@@ -54,6 +54,22 @@ interface StoredTransactionLog {
   logPath: string;
 }
 
+interface LegacyEmptyTransactionLog {
+  sourcePath: string;
+  size: number;
+  modifiedAt: string;
+}
+
+interface ReadStoredLogsOptions {
+  quarantineLegacyEmpty?: boolean;
+}
+
+export interface TransactionRecoveryOptions {
+  onRecoveryStart?: (transaction: Transaction) => void;
+  onRecoveryComplete?: (transaction: Transaction) => void;
+  onRecoveryFailure?: (transaction: Transaction, errors: string[]) => void;
+}
+
 /**
  * 获取事务目录
  */
@@ -66,6 +82,11 @@ function getTransactionDir(): string {
  */
 function getTransactionPath(id: string): string {
   return path.join(getTransactionDir(), `${id}.json`);
+}
+
+/** 历史空日志统一保留在固定隔离区，批次目录用于避免同名文件互相覆盖。 */
+function getLegacyEmptyQuarantineRoot(): string {
+  return path.join(getConfigDir(), 'transactions-quarantine', 'legacy-empty');
 }
 
 /**
@@ -467,30 +488,43 @@ export class Transaction {
    * 在持有全局锁的写命令中恢复全部项目事务。
    * 事务按开始时间从新到旧回滚，任何一项失败都会保留日志并阻止命令继续修改数据。
    */
-  static async recoverPendingTransactions(): Promise<number> {
+  static async recoverPendingTransactions(
+    options: TransactionRecoveryOptions = {}
+  ): Promise<number> {
+    await Transaction.readStoredLogs({ quarantineLegacyEmpty: true });
+
     let recovered = 0;
     while (true) {
       const transaction = await Transaction.findPending();
       if (!transaction) return recovered;
+      options.onRecoveryStart?.(transaction);
       debug(
         `[transaction] 命令前置恢复开始: transaction=${transaction.id}, project=${transaction.getProjectPath()}, recovered=${recovered}`
       );
       const errors = await transaction.rollback();
       if (errors.length > 0) {
+        warn(
+          `[transaction] 命令前置恢复失败: transaction=${transaction.id}, project=${transaction.getProjectPath()}, state=pending, errors=${errors.join(' | ')}`
+        );
+        options.onRecoveryFailure?.(transaction, errors);
         throw new Error(
-          `项目事务 ${transaction.id.slice(0, 8)} 恢复未完成: ${errors.join(' | ')}`
+          `未完成事务 ${transaction.id.slice(0, 8)} 仍有 ${errors.length} 项未恢复: ${errors.join(' | ')}`
         );
       }
       recovered++;
+      options.onRecoveryComplete?.(transaction);
       debug(
         `[transaction] 命令前置恢复完成: transaction=${transaction.id}, project=${transaction.getProjectPath()}, recovered=${recovered}`
       );
     }
   }
 
-  private static async readStoredLogs(): Promise<StoredTransactionLog[]> {
+  private static async readStoredLogs(
+    options: ReadStoredLogsOptions = {}
+  ): Promise<StoredTransactionLog[]> {
     const txDir = getTransactionDir();
     const logs: StoredTransactionLog[] = [];
+    const legacyEmptyLogs: LegacyEmptyTransactionLog[] = [];
 
     try {
       const files = await fs.readdir(txDir);
@@ -499,12 +533,30 @@ export class Transaction {
         const logPath = path.join(txDir, file);
         try {
           const content = await fs.readFile(logPath, 'utf-8');
+          if (options.quarantineLegacyEmpty && content.length === 0) {
+            const stats = await fs.lstat(logPath);
+            if (stats.size === 0) {
+              legacyEmptyLogs.push({
+                sourcePath: logPath,
+                size: stats.size,
+                modifiedAt: stats.mtime.toISOString(),
+              });
+              continue;
+            }
+          }
           const log = validateTransactionLog(JSON.parse(content) as unknown, logPath);
           await Transaction.assertPhysicalRoots(log);
           logs.push({ log, logPath });
         } catch (err) {
+          warn(
+            `[transaction] 事务日志检查失败: source=${logPath}, state=blocked, message=${(err as Error).message}`
+          );
           throw new Error(`事务日志损坏或不可安全恢复: ${logPath}: ${(err as Error).message}`);
         }
+      }
+
+      if (legacyEmptyLogs.length > 0) {
+        await Transaction.quarantineLegacyEmptyLogs(legacyEmptyLogs);
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
@@ -512,6 +564,51 @@ export class Transaction {
     }
 
     return logs;
+  }
+
+  /**
+   * 隔离旧版直接覆盖写入留下的零字节最终日志。
+   * 调用方必须持有全局锁；该操作只移动已确认的空日志，不修改项目、Store 或 Registry。
+   */
+  private static async quarantineLegacyEmptyLogs(
+    legacyEmptyLogs: LegacyEmptyTransactionLog[]
+  ): Promise<void> {
+    const quarantineRoot = getLegacyEmptyQuarantineRoot();
+    const batchId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}-${crypto
+      .randomBytes(4)
+      .toString('hex')}`;
+    const batchDir = path.join(quarantineRoot, batchId);
+
+    try {
+      await fs.mkdir(quarantineRoot, { recursive: true });
+      await fs.mkdir(batchDir);
+    } catch (err) {
+      warn(
+        `[transaction] 旧版空事务日志隔离准备失败: source=${getTransactionDir()}, target=${batchDir}, count=${legacyEmptyLogs.length}, state=blocked, message=${(err as Error).message}`
+      );
+      throw new Error(`无法创建旧版空事务日志隔离目录 ${batchDir}: ${(err as Error).message}`);
+    }
+
+    for (const legacyLog of legacyEmptyLogs) {
+      const targetPath = path.join(batchDir, path.basename(legacyLog.sourcePath));
+      try {
+        await fs.rename(legacyLog.sourcePath, targetPath);
+      } catch (err) {
+        warn(
+          `[transaction] 旧版空事务日志隔离失败: source=${legacyLog.sourcePath}, size=${legacyLog.size}, modified=${legacyLog.modifiedAt}, reason=legacy-direct-write-truncated, target=${targetPath}, state=blocked, message=${(err as Error).message}`
+        );
+        throw new Error(
+          `旧版空事务日志隔离失败 ${legacyLog.sourcePath}: ${(err as Error).message}`
+        );
+      }
+      warn(
+        `[transaction] 旧版空事务日志已隔离: source=${legacyLog.sourcePath}, size=${legacyLog.size}, modified=${legacyLog.modifiedAt}, reason=legacy-direct-write-truncated, target=${targetPath}, state=quarantined`
+      );
+    }
+
+    warn(
+      `[transaction] 旧版空事务日志隔离完成: source=${getTransactionDir()}, target=${batchDir}, count=${legacyEmptyLogs.length}, state=completed`
+    );
   }
 
   private static async assertPhysicalRoots(log: TransactionLog): Promise<void> {

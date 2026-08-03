@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type RegistryManager from '../../src/core/registry.js';
 import { buildCleanupPlan } from '../../src/core/space/cleanup-planner.js';
 import { buildStoreSpaceSnapshot } from '../../src/core/space/inventory.js';
+import { SpaceService } from '../../src/core/space/service.js';
 import type { StoreEntry } from '../../src/types/index.js';
 
 function entry(platform: string, size: number): StoreEntry {
@@ -22,11 +23,17 @@ function entry(platform: string, size: number): StoreEntry {
 }
 
 function registry(stores: StoreEntry[]): RegistryManager {
+  const storeMap = new Map(
+    stores.map((store) => [`${store.libName}:${store.commit}:${store.platform}`, store])
+  );
   return {
     listStores: () => stores,
     listLibraries: () => [],
     getStoreKey: (libName: string, commit: string, platform: string) =>
       `${libName}:${commit}:${platform}`,
+    getLibraryStoreKeys: (libName: string, commit: string) =>
+      [...storeMap.keys()].filter((key) => key.startsWith(`${libName}:${commit}:`)),
+    getStore: (key: string) => storeMap.get(key),
     getRaw: () => ({ projects: {} }),
   } as unknown as RegistryManager;
 }
@@ -75,6 +82,68 @@ describe('cleanup planner', () => {
     expect(plan.groups[0].deleteKind).toBe('commit');
     expect(plan.groups[0].storeKeys).toHaveLength(3);
     expect(plan.expectedRelease.bytes).toBe(snapshot.commits[0].measured?.bytes);
+  });
+
+  it('protects the whole commit when any platform uses an unknown integrity version', async () => {
+    const root = await createStore();
+    const futureEntry = entry('iOS', 200);
+    futureEntry.integrityVersion = 99;
+    const snapshot = await buildStoreSpaceSnapshot(
+      registry([entry('macOS', 100), futureEntry, entry('_shared', 300)]),
+      root,
+      { mode: 'targeted', targets: [{ libName: 'libA', commit: 'commit-a' }] }
+    );
+
+    const plan = buildCleanupPlan(
+      {
+        reason: 'repair',
+        selections: [{ id: { libName: 'libA', commit: 'commit-a' }, platforms: ['macOS'] }],
+        requireUnreferenced: false,
+      },
+      snapshot
+    );
+
+    expect(plan.groups).toEqual([]);
+    expect(plan.warnings).toContainEqual(expect.stringContaining(
+      'libA/commit-a 使用未知完整性版本，整个库版本已保留；entries=iOS:v99'
+    ));
+  });
+
+  it('protects an unknown integrity version from automatic cleanup', async () => {
+    const root = await createStore();
+    const unknown = { ...entry('macOS', 100), integrityVersion: 99 };
+    const service = new SpaceService(registry([unknown]), root);
+
+    const protectedPlan = await service.buildCleanupPlan({
+      reason: 'unreferenced',
+      selections: [{ id: { libName: 'libA', commit: 'commit-a' }, platforms: 'all' }],
+      requireUnreferenced: true,
+    });
+    expect(protectedPlan.groups).toEqual([]);
+    expect(protectedPlan.warnings).toContainEqual(
+      expect.stringContaining('未知完整性版本')
+    );
+
+    const resetPlan = await service.buildCleanupPlan({
+      reason: 'reset',
+      selections: [{ id: { libName: 'libA', commit: 'commit-a' }, platforms: 'all' }],
+      requireUnreferenced: false,
+      allowUnknownContent: true,
+      allowUnknownIntegrityVersion: true,
+    });
+    expect(resetPlan.groups).toHaveLength(1);
+    expect(resetPlan.allowUnknownIntegrityVersion).toBe(true);
+
+    const manualPlan = await service.buildCleanupPlan({
+      reason: 'manual',
+      selections: [{ id: { libName: 'libA', commit: 'commit-a' }, platforms: 'all' }],
+      requireUnreferenced: false,
+      allowUnknownContent: true,
+      allowUnknownIntegrityVersion: true,
+    });
+    expect(manualPlan.groups).toEqual([]);
+    expect(manualPlan.allowUnknownIntegrityVersion).toBe(false);
+    expect(manualPlan.warnings).toContainEqual(expect.stringContaining('未知完整性版本'));
   });
 
   it('keeps shared content when only one platform is selected', async () => {

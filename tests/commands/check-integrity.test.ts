@@ -122,8 +122,8 @@ describe('check --integrity', () => {
       const registryMock = {
         load: vi.fn(),
         listStores: vi.fn().mockReturnValue([
-          { libName: 'mylib', commit: 'abc123', platform: 'macOS', size: 1024, fileCount: 10, contentHash: 'hash1' },
-          { libName: 'otherlib', commit: 'def456', platform: 'iOS', size: 512, fileCount: 5, contentHash: 'hash2' },
+          { libName: 'mylib', commit: 'abc123', platform: 'macOS', size: 1024, fileCount: 10, nodeCount: 11, contentHash: 'hash1', integrityVersion: 2 },
+          { libName: 'otherlib', commit: 'def456', platform: 'iOS', size: 512, fileCount: 5, nodeCount: 6, contentHash: 'hash2', integrityVersion: 2 },
         ]),
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
         updateStore: vi.fn(),
@@ -149,7 +149,7 @@ describe('check --integrity', () => {
       expect(corrupted[0].reason).toBe('fileCount mismatch');
     });
 
-    it('should report entries without fileCount as missing integrity record', async () => {
+    it('should leave v1 entries for link-time upgrade', async () => {
       const registryMock = {
         load: vi.fn(),
         listStores: vi.fn().mockReturnValue([
@@ -171,13 +171,7 @@ describe('check --integrity', () => {
       const { checkStoreIntegrity } = await import('../../src/commands/check.js');
       const corrupted = await checkStoreIntegrity();
 
-      expect(corrupted).toHaveLength(1);
-      expect(corrupted[0]).toMatchObject({
-        libName: 'mylib',
-        commit: 'abc123',
-        platform: 'macOS',
-        kind: 'missing_integrity_record',
-      });
+      expect(corrupted).toHaveLength(0);
       expect(storeMock.captureIntegrity).not.toHaveBeenCalled();
       expect(registryMock.updateStore).not.toHaveBeenCalled();
       expect(registryMock.save).not.toHaveBeenCalled();
@@ -238,6 +232,43 @@ describe('check --integrity', () => {
       expect(corrupted[0].platform).toBe('_shared');
       expect(corrupted[0].conflictPlatforms).toEqual(['wasm']);
     });
+
+    it('should protect v2 damage and shared conflicts when another platform has an unknown version', async () => {
+      const registryMock = {
+        load: vi.fn(),
+        listStores: vi.fn().mockReturnValue([
+          {
+            libName: 'futurelib', commit: 'abc123', platform: 'macOS', size: 1024,
+            fileCount: 10, nodeCount: 11, contentHash: 'hash1', integrityVersion: 2,
+          },
+          {
+            libName: 'futurelib', commit: 'abc123', platform: 'iOS', size: 512,
+            fileCount: 5, nodeCount: 6, contentHash: 'hash2', integrityVersion: 99,
+          },
+        ]),
+      };
+      const { getRegistry } = await import('../../src/core/registry.js') as {
+        getRegistry: ReturnType<typeof vi.fn>;
+      };
+      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      const fsMock = (await import('fs/promises')).default as {
+        readdir: ReturnType<typeof vi.fn>;
+      };
+      fsMock.readdir.mockResolvedValue([
+        { name: 'wasm', isDirectory: () => true },
+      ]);
+      const storeMock = await import('../../src/core/store.js') as {
+        fullVerify: ReturnType<typeof vi.fn>;
+      };
+      storeMock.fullVerify.mockResolvedValue({ valid: false, reason: 'hash mismatch' });
+
+      const { checkStoreIntegrity } = await import('../../src/commands/check.js');
+      const corrupted = await checkStoreIntegrity();
+
+      expect(corrupted).toEqual([]);
+      expect(fsMock.readdir).not.toHaveBeenCalled();
+      expect(storeMock.fullVerify).not.toHaveBeenCalled();
+    });
   });
 
   describe('fixCorruptedStores', () => {
@@ -245,6 +276,7 @@ describe('check --integrity', () => {
       const registryMock = {
         load: vi.fn(),
         save: vi.fn(),
+        listStores: vi.fn().mockReturnValue([]),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
@@ -280,6 +312,7 @@ describe('check --integrity', () => {
       const registryMock = {
         load: vi.fn(),
         save: vi.fn(),
+        listStores: vi.fn().mockReturnValue([]),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
@@ -318,6 +351,7 @@ describe('check --integrity', () => {
       const registryMock = {
         load: vi.fn(),
         save: vi.fn(),
+        listStores: vi.fn().mockReturnValue([]),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
@@ -346,6 +380,154 @@ describe('check --integrity', () => {
       });
       expect(spaceMocks.execute).toHaveBeenCalledOnce();
     });
+
+    it('should keep all data when a stale repair request targets an unknown-version commit', async () => {
+      const registryMock = {
+        load: vi.fn(),
+        save: vi.fn(),
+        listStores: vi.fn().mockReturnValue([{
+          libName: 'futurelib', commit: 'abc123', platform: 'iOS', integrityVersion: 99,
+        }]),
+      };
+      const { getRegistry } = await import('../../src/core/registry.js') as {
+        getRegistry: ReturnType<typeof vi.fn>;
+      };
+      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      const loggerMock = await import('../../src/utils/logger.js') as {
+        warn: ReturnType<typeof vi.fn>;
+      };
+
+      const { fixCorruptedStores } = await import('../../src/commands/check.js');
+      await fixCorruptedStores([{
+        libName: 'futurelib',
+        commit: 'abc123',
+        platform: '_shared',
+        kind: 'shared_platform_conflict',
+        reason: '_shared 包含平台目录: wasm',
+        expected: {},
+        actual: { fileCount: 1, size: 0 },
+      }]);
+
+      expect(spaceMocks.buildCleanupPlan).not.toHaveBeenCalled();
+      expect(spaceMocks.execute).not.toHaveBeenCalled();
+      expect(loggerMock.warn).toHaveBeenCalledWith(expect.stringContaining(
+        'lib=futurelib, commit=abc123, platform=_shared, reason=unknown-integrity-version'
+      ));
+    });
+  });
+
+  describe('check repair unknown integrity protection', () => {
+    function emptyIssues() {
+      return {
+        invalidProjects: [],
+        danglingLinks: [],
+        orphanLibraries: [],
+        missingLibraries: [],
+        staleReferences: [],
+        corruptedStores: [],
+        legacyIntegrityStores: [],
+        unknownIntegrityStores: [],
+      };
+    }
+
+    it('removes an invalid project while preserving unknown-version Store references', async () => {
+      const removeProject = vi.fn();
+      const registryMock = {
+        load: vi.fn(),
+        save: vi.fn(),
+        listStores: vi.fn().mockReturnValue([{
+          libName: 'futurelib',
+          commit: 'abc123',
+          platform: 'iOS',
+          integrityVersion: 99,
+          usedBy: ['project-a'],
+        }]),
+        removeProject,
+      };
+      const { getRegistry } = await import('../../src/core/registry.js') as {
+        getRegistry: ReturnType<typeof vi.fn>;
+      };
+      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      const loggerMock = await import('../../src/utils/logger.js') as {
+        warn: ReturnType<typeof vi.fn>;
+      };
+      const { applyAllIssueFixesForTest } = await import('../../src/commands/check.js');
+
+      const result = await applyAllIssueFixesForTest({
+        ...emptyIssues(),
+        invalidProjects: [{ hash: 'project-a', path: '/missing/project-a' }],
+      });
+
+      expect(removeProject).toHaveBeenCalledWith('project-a', {
+        preserveStoreCommits: new Set([JSON.stringify(['futurelib', 'abc123'])]),
+      });
+      expect(loggerMock.warn).toHaveBeenCalledWith(expect.stringContaining(
+        'project=project-a, path=/missing/project-a'
+      ));
+      expect(result).toEqual({ fixed: 1, failed: 0, protected: 0 });
+    });
+
+    it('keeps stale references for unknown versions and repairs ordinary versions', async () => {
+      const removeStoreReference = vi.fn();
+      const registryMock = {
+        load: vi.fn(),
+        save: vi.fn(),
+        listStores: vi.fn().mockReturnValue([
+          {
+            libName: 'futurelib',
+            commit: 'abc123',
+            platform: 'iOS',
+            integrityVersion: 99,
+            usedBy: ['project-a'],
+          },
+          {
+            libName: 'ordinarylib',
+            commit: 'def456',
+            platform: 'macOS',
+            integrityVersion: 2,
+            usedBy: ['project-b'],
+          },
+        ]),
+        getLibraryStoreKeys: vi.fn((libName: string, commit: string) =>
+          [`${libName}:${commit}:macOS`]
+        ),
+        removeStoreReference,
+      };
+      const { getRegistry } = await import('../../src/core/registry.js') as {
+        getRegistry: ReturnType<typeof vi.fn>;
+      };
+      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      const loggerMock = await import('../../src/utils/logger.js') as {
+        warn: ReturnType<typeof vi.fn>;
+      };
+      const { applyAllIssueFixesForTest } = await import('../../src/commands/check.js');
+
+      const result = await applyAllIssueFixesForTest({
+        ...emptyIssues(),
+        staleReferences: [
+          {
+            libKey: 'futurelib:abc123',
+            projectHash: 'project-a',
+            projectPath: '/missing/project-a',
+          },
+          {
+            libKey: 'ordinarylib:def456',
+            projectHash: 'project-b',
+            projectPath: '/missing/project-b',
+          },
+        ],
+      });
+
+      expect(removeStoreReference).toHaveBeenCalledOnce();
+      expect(removeStoreReference).toHaveBeenCalledWith(
+        'ordinarylib:def456:macOS',
+        'project-b'
+      );
+      expect(loggerMock.warn).toHaveBeenCalledWith(expect.stringContaining(
+        'lib=futurelib, commit=abc123, project=project-a'
+      ));
+      expect(result).toEqual({ fixed: 1, failed: 0, protected: 1 });
+    });
   });
 
   describe('IntegrityIssue.corruptedStores field', () => {
@@ -353,7 +535,7 @@ describe('check --integrity', () => {
       const registryMock = {
         load: vi.fn(),
         listStores: vi.fn().mockReturnValue([
-          { libName: 'mylib', commit: 'abc123', platform: 'macOS', size: 1024, fileCount: 10, contentHash: 'hash1' },
+          { libName: 'mylib', commit: 'abc123', platform: 'macOS', size: 1024, fileCount: 10, nodeCount: 11, contentHash: 'hash1', integrityVersion: 2 },
         ]),
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
         updateStore: vi.fn(),
@@ -367,6 +549,10 @@ describe('check --integrity', () => {
       const storeMock = await import('../../src/core/store.js') as {
         fullVerify: ReturnType<typeof vi.fn>;
       };
+      const fsMock = (await import('fs/promises')).default as {
+        readdir: ReturnType<typeof vi.fn>;
+      };
+      fsMock.readdir.mockResolvedValue([]);
       storeMock.fullVerify.mockResolvedValue({ valid: false, reason: 'hash mismatch', actual: { fileCount: 10, size: 1024, contentHash: 'wronghash' } });
 
       const { checkStoreIntegrity } = await import('../../src/commands/check.js');

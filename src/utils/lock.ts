@@ -36,10 +36,12 @@ export async function withFileLock<T>(
 ): Promise<T> {
   const opts = { ...DEFAULT_OPTIONS, ...options };
 
-  // 确保文件存在（proper-lockfile 需要文件存在）
-  await ensureFileExists(filePath);
+  // realpath: false 允许首次保存时直接锁定尚不存在的目标文件。
+  // 只创建父目录，避免锁工具先生成零字节业务文件并被读取方误判为损坏数据。
+  await ensureLockParentExists(filePath);
 
   const release = await lockfile.lock(filePath, {
+    realpath: false,
     retries: {
       retries: opts.retries,
       minTimeout: opts.retryWait,
@@ -68,24 +70,17 @@ export async function withFileLock<T>(
  */
 export async function isLocked(filePath: string): Promise<boolean> {
   try {
-    return await lockfile.check(filePath);
+    return await lockfile.check(filePath, { realpath: false });
   } catch {
     return false;
   }
 }
 
 /**
- * 确保文件存在（锁定需要文件存在）
+ * 确保锁目录存在，目标文件由受保护操作自身原子创建。
  */
-async function ensureFileExists(filePath: string): Promise<void> {
-  try {
-    await fs.access(filePath);
-  } catch {
-    // 文件不存在，创建空文件
-    const dir = path.dirname(filePath);
-    await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(filePath, '', 'utf-8');
-  }
+async function ensureLockParentExists(filePath: string): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
 }
 
 export default {

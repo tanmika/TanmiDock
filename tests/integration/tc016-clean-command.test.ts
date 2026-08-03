@@ -315,6 +315,51 @@ describe('TC-016: clean 命令测试', () => {
         shouldBeDeleted: [{ libName, commit, platforms: ['macOS'] }],
       });
     });
+
+    it('should preserve unknown-version Store metadata while removing stale projects', async () => {
+      env = await createTestEnv();
+
+      const libName = 'libFutureIntegrityClean';
+      const commit = 'futureintegrityclean123456';
+      const staleProjectPath = path.join(env.tempDir, 'removed-project');
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['macOS'],
+        referencedBy: [staleProjectPath],
+      });
+
+      const registry = await loadRegistry(env);
+      const storeKey = `${libName}:${commit}:macOS`;
+      const projectHash = hashPath(staleProjectPath);
+      registry.stores[storeKey].integrityVersion = 99;
+      registry.projects[projectHash] = {
+        path: staleProjectPath,
+        platforms: ['macOS'],
+        dependencies: [{
+          libName,
+          commit,
+          linkedPath: `3rdparty/${libName}`,
+          platform: 'macOS',
+        }],
+      };
+      const usedByBefore = [...registry.stores[storeKey].usedBy];
+      const libraryReferencesBefore = [
+        ...(registry.libraries[`${libName}:${commit}`].referencedBy ?? []),
+      ];
+      await saveRegistry(env, registry);
+
+      await runCommand('clean', { force: true }, env);
+
+      const afterRegistry = await loadRegistry(env);
+      expect(afterRegistry.projects[projectHash]).toBeUndefined();
+      expect(afterRegistry.stores[storeKey].integrityVersion).toBe(99);
+      expect(afterRegistry.stores[storeKey].usedBy).toEqual(usedByBefore);
+      expect(afterRegistry.stores[storeKey].unlinkedAt).toBeUndefined();
+      expect(afterRegistry.libraries[`${libName}:${commit}`].referencedBy)
+        .toEqual(libraryReferencesBefore);
+      await verifyDirectoryExists(path.join(env.storeDir, libName, commit, 'macOS'));
+    });
   });
 
   describe('S-5.2.3: --dry-run 模式', () => {

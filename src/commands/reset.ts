@@ -125,6 +125,7 @@ export async function resetLibrary(
     selections: targets.map((target) => ({ id: target, platforms: 'all' as const })),
     requireUnreferenced: false,
     allowUnknownContent: true,
+    allowUnknownIntegrityVersion: true,
   });
   debug(
     `[reset] 调用统一清理执行器: plan=${plan.id}, groups=${plan.groups.length}, expected=${plan.expectedRelease.bytes}`

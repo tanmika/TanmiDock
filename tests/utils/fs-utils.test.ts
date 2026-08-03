@@ -280,6 +280,12 @@ describe('fs-utils integrity functions', () => {
   let tmpDir: string;
 
   beforeEach(async () => {
+    const mockedFs = (await import('fs/promises')).default;
+    vi.mocked(mockedFs.lstat).mockImplementation((target) => fsReal.lstat(target));
+    vi.mocked(mockedFs.readdir).mockImplementation((target, options) =>
+      fsReal.readdir(target, options as never) as never
+    );
+    vi.mocked(mockedFs.readlink).mockImplementation((target) => fsReal.readlink(target));
     tmpDir = await fsReal.mkdtemp(path.join(os.tmpdir(), 'fs-utils-integrity-'));
   });
 

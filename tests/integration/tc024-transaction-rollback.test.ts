@@ -9,7 +9,7 @@
  *
  * v2.0: 调用真实 link 命令，验证事务机制
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import path from 'path';
 import fs from 'fs/promises';
 import {
@@ -22,6 +22,7 @@ import {
 } from './setup.js';
 import { isSymlink } from '../../src/core/linker.js';
 import { Transaction } from '../../src/core/transaction.js';
+import * as logger from '../../src/utils/logger.js';
 
 /**
  * 创建项目配置文件
@@ -214,6 +215,117 @@ describe('TC-024: 事务回滚测试', () => {
   });
 
   describe('T-5: 事务恢复', () => {
+    it('should report log inspection failures without claiming rollback started', async () => {
+      env = await createTestEnv();
+      const transactionDir = path.join(env.homeDir, 'transactions');
+      await fs.mkdir(transactionDir, { recursive: true });
+      await fs.writeFile(path.join(transactionDir, 'truncated.json'), '{"version":1', 'utf-8');
+      const errorSpy = vi.spyOn(logger, 'error');
+      const hintSpy = vi.spyOn(logger, 'hint');
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['wasm'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toThrow('事务日志损坏或不可安全恢复');
+
+      expect(
+        errorSpy.mock.calls.some(([message]) => String(message).includes('回滚失败'))
+      ).toBe(false);
+      expect(
+        hintSpy.mock.calls.some(([message]) =>
+          String(message).includes('请手动检查 Store 和项目目录状态')
+        )
+      ).toBe(false);
+      errorSpy.mockRestore();
+      hintSpy.mockRestore();
+    });
+
+    it('should quarantine a legacy empty log and let link continue', async () => {
+      env = await createTestEnv();
+      await createProjectConfig(env, []);
+
+      const transactionDir = path.join(env.homeDir, 'transactions');
+      const sourcePath = path.join(transactionDir, 'legacy-empty.json');
+      const legacyModifiedAt = new Date('2026-04-22T03:04:05.000Z');
+      await fs.mkdir(transactionDir, { recursive: true });
+      await fs.writeFile(sourcePath, '');
+      await fs.utimes(sourcePath, legacyModifiedAt, legacyModifiedAt);
+      const warningSpy = vi.spyOn(logger, 'warn');
+
+      await runCommand(
+        'link',
+        { platform: ['wasm'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      const remainingLogs = await fs.readdir(transactionDir).catch(() => []);
+      expect(remainingLogs.filter((file) => file.endsWith('.json'))).toEqual([]);
+
+      const quarantineRoot = path.join(
+        env.homeDir,
+        'transactions-quarantine',
+        'legacy-empty'
+      );
+      const batches = await fs.readdir(quarantineRoot);
+      expect(batches).toHaveLength(1);
+      const quarantinedPath = path.join(quarantineRoot, batches[0], 'legacy-empty.json');
+      await expect(fs.readFile(quarantinedPath, 'utf-8')).resolves.toBe('');
+      const quarantinedStats = await fs.stat(quarantinedPath);
+      expect(quarantinedStats.size).toBe(0);
+      expect(quarantinedStats.mtime.toISOString()).toBe(legacyModifiedAt.toISOString());
+      expect(
+        warningSpy.mock.calls.some(([message]) => {
+          const text = String(message);
+          return (
+            text.includes(`source=${sourcePath}`) &&
+            text.includes('size=0') &&
+            text.includes(`modified=${legacyModifiedAt.toISOString()}`) &&
+            text.includes('reason=legacy-direct-write-truncated') &&
+            text.includes(`target=${quarantinedPath}`) &&
+            text.includes('state=quarantined')
+          );
+        })
+      ).toBe(true);
+      warningSpy.mockRestore();
+    });
+
+    it('should only move legacy empty logs during write recovery', async () => {
+      env = await createTestEnv();
+      const projectSentinel = path.join(env.projectDir, 'project-state.txt');
+      const storeSentinel = path.join(env.storeDir, 'store-state.txt');
+      const registryPath = path.join(env.homeDir, 'registry.json');
+      await fs.writeFile(projectSentinel, 'project-unchanged', 'utf-8');
+      await fs.writeFile(storeSentinel, 'store-unchanged', 'utf-8');
+      const registryBefore = await fs.readFile(registryPath, 'utf-8');
+
+      const transactionDir = path.join(env.homeDir, 'transactions');
+      const sourcePath = path.join(transactionDir, 'legacy-empty.json');
+      await fs.mkdir(transactionDir, { recursive: true });
+      await fs.writeFile(sourcePath, '');
+
+      await expect(Transaction.recoverPendingTransactions()).resolves.toBe(0);
+
+      await expect(fs.readFile(projectSentinel, 'utf-8')).resolves.toBe('project-unchanged');
+      await expect(fs.readFile(storeSentinel, 'utf-8')).resolves.toBe('store-unchanged');
+      await expect(fs.readFile(registryPath, 'utf-8')).resolves.toBe(registryBefore);
+      await expect(fs.access(sourcePath)).rejects.toThrow();
+
+      const quarantineRoot = path.join(
+        env.homeDir,
+        'transactions-quarantine',
+        'legacy-empty'
+      );
+      const batches = await fs.readdir(quarantineRoot);
+      await expect(
+        fs.readFile(path.join(quarantineRoot, batches[0], 'legacy-empty.json'), 'utf-8')
+      ).resolves.toBe('');
+    });
+
     it('should have no pending transactions after successful operations', async () => {
       env = await createTestEnv();
 

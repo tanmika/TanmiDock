@@ -144,7 +144,11 @@ export interface StoreEntry {
   url: string;
   size: number;
   fileCount?: number;        // 平台目录下递归文件总数
-  contentHash?: string;      // 平台目录内容 MD5
+  contentHash?: string;      // 平台目录内容哈希
+  /** 缺失表示历史 v1；新登记固定使用 v2。 */
+  integrityVersion?: number;
+  /** v2 内容身份中的目录、普通文件和符号链接节点总数。 */
+  nodeCount?: number;
   usedBy: string[]; // 项目 hash 列表
   unlinkedAt?: number; // 变成无引用的时间戳
   createdAt: string;
@@ -262,6 +266,8 @@ export interface ClassifiedDependency {
   storePath: string;
   /** 因缺少可信完整性记录而需要重新下载的平台 */
   repairRequiredPlatforms?: string[];
+  /** 完整性 v1 缓存；保留旧内容并在允许下载时按使用升级。 */
+  legacyIntegrityPlatforms?: string[];
 }
 
 // ============ 平台相关 ============

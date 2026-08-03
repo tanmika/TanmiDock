@@ -29,11 +29,18 @@ const mocks = vi.hoisted(() => ({
   error: vi.fn(),
   hint: vi.fn(),
   debug: vi.fn(),
+  clearLine: vi.fn(),
+  cursorTo: vi.fn(),
   selectWithCancel: vi.fn(),
   checkboxWithCancel: vi.fn(),
   confirmWithCancel: vi.fn(),
   storeExists: vi.fn(),
   isMaterializedStoreDirectory: vi.fn(),
+}));
+
+vi.mock('node:readline', () => ({
+  clearLine: mocks.clearLine,
+  cursorTo: mocks.cursorTo,
 }));
 
 vi.mock('fs/promises', () => ({
@@ -150,6 +157,7 @@ vi.mock('../../src/utils/prompt.js', () => ({
 }));
 
 import fs from 'fs/promises';
+import { PROMPT_CANCELLED } from '../../src/utils/prompt.js';
 import {
   collectCheckResultForTest,
   interactiveCheckForTest,
@@ -198,6 +206,7 @@ function createPlan() {
         measuredBytes: 200,
       },
     ],
+    protectedIntegrity: [],
     unregistered: {
       targets: [
         {
@@ -252,6 +261,8 @@ function createCheckResult(): CheckResult {
       missingLibraries: [],
       staleReferences: [],
       corruptedStores: [],
+      legacyIntegrityStores: [],
+      unknownIntegrityStores: [],
     },
     space: {
       snapshotId: snapshot.id,
@@ -352,6 +363,53 @@ describe('check workflow', () => {
       progress: expect.objectContaining({ completedCommits: 2, totalCommits: 2 }),
     }));
     expect(progress.at(-1)).toEqual({ stage: 'space', state: 'completed' });
+  });
+
+  it('clears the whole TTY line while rendering Chinese space progress', async () => {
+    const originalIsTTY = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+
+    try {
+      await runCheckForTest(checkOptions);
+
+      expect(mocks.clearLine).toHaveBeenCalledWith(process.stdout, 0);
+      expect(mocks.cursorTo).toHaveBeenCalledWith(process.stdout, 0);
+      expect(write).toHaveBeenCalledWith(expect.stringContaining('正在汇总 Store 总占用'));
+    } finally {
+      write.mockRestore();
+      if (originalIsTTY) {
+        Object.defineProperty(process.stdout, 'isTTY', originalIsTTY);
+      } else {
+        delete (process.stdout as { isTTY?: boolean }).isTTY;
+      }
+    }
+  });
+
+  it('renders unregistered-only space differences as a warning', async () => {
+    const issue = {
+      kind: 'unregistered' as const,
+      id: { libName: 'libB', commit: 'commit-b' },
+      platform: 'wasm',
+      message: '磁盘内容没有对应的 StoreEntry',
+    };
+    const snapshot = createSnapshot([issue]);
+    const plan = createPlan();
+    plan.actions = [];
+    mocks.buildSnapshot.mockResolvedValue(snapshot);
+    mocks.buildCalibrationPlan.mockReturnValue(plan);
+
+    await runCheckForTest({ ...checkOptions, dryRun: true });
+
+    expect(mocks.warn).toHaveBeenCalledWith(
+      expect.stringContaining('[!] 空间审计')
+    );
+    expect(mocks.warn).toHaveBeenCalledWith(
+      expect.stringContaining('1 个未登记平台待处理')
+    );
+    expect(mocks.error).not.toHaveBeenCalledWith(
+      expect.stringContaining('[✗] 空间审计')
+    );
   });
 
   it('保留暂时无法访问的项目链接和引用', async () => {
@@ -703,7 +761,7 @@ describe('check workflow', () => {
     );
   });
 
-  it('preserves unregistered platforms when fixing all repairable issues', async () => {
+  it('offers aggregate unregistered actions and preserves them from fix-all', async () => {
     const result = createCheckResult();
     const plan = result.space.calibrationPlan!;
     mocks.buildCalibrationPlan.mockReturnValue(plan);
@@ -712,13 +770,60 @@ describe('check workflow', () => {
       metadataActionCount: plan.actions.length,
       finalSnapshot: createSnapshot(),
     });
-    mocks.selectWithCancel.mockResolvedValue('fix-all');
+    mocks.selectWithCancel
+      .mockResolvedValueOnce('fix-all')
+      .mockResolvedValueOnce('keep');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    const unregisteredPrompt = mocks.selectWithCancel.mock.calls[1][0];
+    expect(unregisteredPrompt.choices.map((choice: { value: string }) => choice.value)).toEqual([
+      'keep',
+      'delete-unreferenced',
+    ]);
+    expect(mocks.executeCalibration).toHaveBeenCalledWith(
+      plan,
+      expect.objectContaining({ deleteUnregistered: false })
+    );
+  });
+
+  it('deletes only unreferenced unregistered platforms selected from fix-all', async () => {
+    const result = createCheckResult();
+    const plan = result.space.calibrationPlan!;
+    plan.unregistered.protectedCount = 1;
+    plan.unregistered.totalCount = 2;
+    mocks.buildCalibrationPlan.mockReturnValue(plan);
+    mocks.executeCalibration.mockResolvedValue({
+      planId: plan.id,
+      metadataActionCount: plan.actions.length,
+      finalSnapshot: createSnapshot(),
+    });
+    mocks.selectWithCancel
+      .mockResolvedValueOnce('fix-all')
+      .mockResolvedValueOnce('delete-unreferenced');
 
     await interactiveCheckForTest(result, checkOptions);
 
     expect(mocks.executeCalibration).toHaveBeenCalledWith(
       plan,
-      expect.objectContaining({ deleteUnregistered: false })
+      expect.objectContaining({ deleteUnregistered: true })
+    );
+    const deleteChoice = mocks.selectWithCancel.mock.calls[1][0].choices[1];
+    expect(deleteChoice.description).toContain('删除 1 项，保留 1 项');
+  });
+
+  it('cancels fix-all without calibration when unregistered action is cancelled', async () => {
+    const result = createCheckResult();
+    mocks.selectWithCancel
+      .mockResolvedValueOnce('fix-all')
+      .mockResolvedValueOnce(PROMPT_CANCELLED);
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.executeCalibration).not.toHaveBeenCalled();
+    expect(mocks.info).toHaveBeenCalledWith('已取消');
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('未登记平台处理取消: source=fix-all')
     );
   });
 
@@ -771,7 +876,9 @@ describe('check workflow', () => {
       },
       finalSnapshot: createSnapshot(),
     });
-    mocks.selectWithCancel.mockResolvedValue('fix-all');
+    mocks.selectWithCancel
+      .mockResolvedValueOnce('fix-all')
+      .mockResolvedValueOnce('delete-unreferenced');
 
     await interactiveCheckForTest(result, checkOptions);
 

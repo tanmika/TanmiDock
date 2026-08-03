@@ -7,6 +7,7 @@ import {
   SHARED_PLATFORM,
 } from './platform.js';
 import { writeTextFileAtomic } from '../utils/atomic-file.js';
+import * as logger from '../utils/logger.js';
 import type { StoreEntry } from '../types/index.js';
 
 export type StoreImportPhase =
@@ -24,7 +25,9 @@ export interface StoreImportTargetIntegrity {
   kind: 'file' | 'directory' | 'symlink';
   size: number;
   fileCount?: number;
+  nodeCount?: number;
   contentHash: string;
+  integrityVersion?: number;
 }
 
 export interface StoreImportJournalTarget {
@@ -132,8 +135,11 @@ function validIntegrity(integrity: StoreImportTargetIntegrity | undefined): bool
     Number.isFinite(integrity.size) &&
     integrity.size >= 0 &&
     Boolean(integrity.contentHash) &&
+    (integrity.integrityVersion === undefined || integrity.integrityVersion === 2) &&
     (integrity.fileCount === undefined ||
       (Number.isFinite(integrity.fileCount) && integrity.fileCount >= 0))
+    && (integrity.nodeCount === undefined ||
+      (Number.isFinite(integrity.nodeCount) && integrity.nodeCount >= 0))
   );
 }
 
@@ -297,9 +303,15 @@ export class StoreImportJournal {
     try {
       files = await fs.readdir(journalDir);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
         return { journals: [], corruptedFiles: [] };
       }
+      logger.error(
+        `[store-import-journal] 日志目录读取失败: journalDir=${journalDir}, stage=list, ` +
+        `code=${code ?? 'unknown'}, message=${(err as Error).message}, ` +
+        'state=blocked, action=stop-before-recovery'
+      );
       throw err;
     }
 
@@ -307,16 +319,41 @@ export class StoreImportJournal {
     const corruptedFiles: string[] = [];
     for (const file of files.filter((name) => name.endsWith('.json'))) {
       const filePath = path.join(journalDir, file);
+      let content: string;
       try {
-        const parsed = JSON.parse(await fs.readFile(filePath, 'utf-8')) as StoreImportJournalData;
-        if (file !== `${parsed.id}.json` || !validateJournal(parsed)) {
-          corruptedFiles.push(filePath);
-          continue;
-        }
-        journals.push(new StoreImportJournal(parsed, filePath));
-      } catch {
+        content = await fs.readFile(filePath, 'utf-8');
+      } catch (err) {
+        logger.error(
+          `[store-import-journal] 日志读取失败: file=${filePath}, stage=read, ` +
+          `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+          `message=${(err as Error).message}, state=corrupted, action=keep-file-and-stop-recovery`
+        );
         corruptedFiles.push(filePath);
+        continue;
       }
+      let parsed: StoreImportJournalData;
+      try {
+        parsed = JSON.parse(content) as StoreImportJournalData;
+      } catch (err) {
+        logger.error(
+          `[store-import-journal] 日志解析失败: file=${filePath}, stage=parse, ` +
+          `code=${(err as NodeJS.ErrnoException).code ?? 'invalid-json'}, ` +
+          `message=${(err as Error).message}, state=corrupted, action=keep-file-and-stop-recovery`
+        );
+        corruptedFiles.push(filePath);
+        continue;
+      }
+      if (file !== `${parsed.id}.json` || !validateJournal(parsed)) {
+        logger.error(
+          `[store-import-journal] 日志字段校验失败: file=${filePath}, stage=validate, ` +
+          `code=invalid-fields, transaction=${parsed.id ?? 'unknown'}, ` +
+          `message=filename-or-fields-mismatch, state=corrupted, ` +
+          'action=keep-file-and-stop-recovery'
+        );
+        corruptedFiles.push(filePath);
+        continue;
+      }
+      journals.push(new StoreImportJournal(parsed, filePath));
     }
 
     journals.sort((left, right) => left.data.createdAt - right.data.createdAt);

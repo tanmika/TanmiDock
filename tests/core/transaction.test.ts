@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import path from 'path';
 
 // Mock fs/promises
 vi.mock('fs/promises', () => ({
@@ -175,6 +176,24 @@ describe('Transaction', () => {
       await tx.save();
 
       expect(fsMock.writeFile).toHaveBeenCalledTimes(3); // begin + recordOp + save
+    });
+
+    it('should write a temporary log before atomically replacing the final log', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project', '/store');
+      await tx.begin();
+
+      const finalPath = `/mock/.tanmi-dock/transactions/${tx.id}.json`;
+      const tempPath = fsMock.writeFile.mock.calls[0][0] as string;
+      expect(tempPath).toMatch(
+        new RegExp(`^${finalPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.\\d+\\.[a-f0-9]{8}\\.tmp$`)
+      );
+      expect(tempPath).not.toBe(finalPath);
+      expect(fsMock.rename).toHaveBeenCalledWith(tempPath, finalPath);
     });
 
     it('should serialize concurrent saves and keep the newest transaction snapshot', async () => {
@@ -527,6 +546,207 @@ describe('Transaction', () => {
       expect(fsMock.rename).not.toHaveBeenCalled();
     });
 
+    it('should keep an empty legacy log unchanged during read-only inspection', async () => {
+      fsMock.readdir.mockResolvedValue(['legacy-empty.json']);
+      fsMock.readFile.mockResolvedValue('');
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.findPending()).rejects.toThrow(
+        '事务日志损坏或不可安全恢复'
+      );
+
+      expect(fsMock.lstat).not.toHaveBeenCalled();
+      expect(fsMock.mkdir).not.toHaveBeenCalled();
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('should quarantine a zero-byte legacy log before write recovery continues', async () => {
+      const sourcePath = '/mock/.tanmi-dock/transactions/legacy-empty.json';
+      fsMock.readdir.mockResolvedValueOnce(['legacy-empty.json']).mockResolvedValue([]);
+      fsMock.readFile.mockResolvedValue('');
+      fsMock.lstat.mockResolvedValue({
+        size: 0,
+        mtime: new Date('2026-04-22T03:04:05.000Z'),
+      });
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).resolves.toBe(0);
+
+      expect(fsMock.rename).toHaveBeenCalledOnce();
+      expect(fsMock.rename).toHaveBeenCalledWith(
+        sourcePath,
+        expect.stringMatching(
+          /^\/mock\/\.tanmi-dock\/transactions-quarantine\/legacy-empty\/[^/]+\/legacy-empty\.json$/
+        )
+      );
+      expect(fsMock.writeFile).not.toHaveBeenCalled();
+      expect(fsMock.unlink).not.toHaveBeenCalled();
+      expect(fsMock.rm).not.toHaveBeenCalled();
+    });
+
+    it('should keep every log in place when a non-empty corrupted log is also present', async () => {
+      fsMock.readdir.mockResolvedValue(['legacy-empty.json', 'truncated.json']);
+      fsMock.readFile.mockImplementation(async (logPath: string) =>
+        logPath.endsWith('legacy-empty.json') ? '' : '{"version":1'
+      );
+      fsMock.lstat.mockResolvedValue({
+        size: 0,
+        mtime: new Date('2026-04-22T03:04:05.000Z'),
+      });
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).rejects.toThrow(
+        '事务日志损坏或不可安全恢复'
+      );
+
+      expect(fsMock.mkdir).not.toHaveBeenCalled();
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('should keep an empty log in place when an unsupported legacy log is also present', async () => {
+      fsMock.readdir.mockResolvedValue(['legacy-empty.json', 'legacy-structure.json']);
+      fsMock.readFile.mockImplementation(async (logPath: string) =>
+        logPath.endsWith('legacy-empty.json')
+          ? ''
+          : JSON.stringify({
+              id: 'legacy-structure',
+              startTime: '2024-01-01T00:00:00Z',
+              projectPath: '/test/project',
+              operations: [],
+              status: 'pending',
+            })
+      );
+      fsMock.lstat.mockResolvedValue({
+        size: 0,
+        mtime: new Date('2026-04-22T03:04:05.000Z'),
+      });
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).rejects.toThrow(
+        '日志版本缺失或不受支持'
+      );
+      expect(fsMock.mkdir).not.toHaveBeenCalled();
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('should stop when an empty log cannot be inspected safely', async () => {
+      fsMock.readdir.mockResolvedValue(['legacy-empty.json']);
+      fsMock.readFile.mockResolvedValue('');
+      fsMock.lstat.mockRejectedValue(
+        Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      );
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).rejects.toThrow('permission denied');
+      expect(fsMock.mkdir).not.toHaveBeenCalled();
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('should stop when a zero-byte log cannot be moved into quarantine', async () => {
+      fsMock.readdir.mockResolvedValue(['legacy-empty.json']);
+      fsMock.readFile.mockResolvedValue('');
+      fsMock.lstat.mockResolvedValue({
+        size: 0,
+        mtime: new Date('2026-04-22T03:04:05.000Z'),
+      });
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.rename.mockRejectedValue(
+        Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      );
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).rejects.toThrow(
+        '旧版空事务日志隔离失败'
+      );
+      expect(fsMock.writeFile).not.toHaveBeenCalled();
+      expect(fsMock.unlink).not.toHaveBeenCalled();
+      expect(fsMock.rm).not.toHaveBeenCalled();
+    });
+
+    it('should keep source logs in place when the quarantine root cannot be created', async () => {
+      fsMock.readdir.mockResolvedValue(['legacy-empty.json']);
+      fsMock.readFile.mockResolvedValue('');
+      fsMock.lstat.mockResolvedValue({
+        size: 0,
+        mtime: new Date('2026-04-22T03:04:05.000Z'),
+      });
+      fsMock.mkdir.mockRejectedValue(
+        Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      );
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).rejects.toThrow(
+        '无法创建旧版空事务日志隔离目录'
+      );
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('should stop on a quarantine batch collision without overwriting files', async () => {
+      fsMock.readdir.mockResolvedValue(['legacy-empty.json']);
+      fsMock.readFile.mockResolvedValue('');
+      fsMock.lstat.mockResolvedValue({
+        size: 0,
+        mtime: new Date('2026-04-22T03:04:05.000Z'),
+      });
+      fsMock.mkdir
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(Object.assign(new Error('already exists'), { code: 'EEXIST' }));
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).rejects.toThrow(
+        '无法创建旧版空事务日志隔离目录'
+      );
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('should retain a partial batch and quarantine remaining logs on retry', async () => {
+      const firstPath = '/mock/.tanmi-dock/transactions/first-empty.json';
+      const secondPath = '/mock/.tanmi-dock/transactions/second-empty.json';
+      fsMock.readdir
+        .mockResolvedValueOnce(['first-empty.json', 'second-empty.json'])
+        .mockResolvedValueOnce(['second-empty.json'])
+        .mockResolvedValue([]);
+      fsMock.readFile.mockResolvedValue('');
+      fsMock.lstat.mockResolvedValue({
+        size: 0,
+        mtime: new Date('2026-04-22T03:04:05.000Z'),
+      });
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.rename
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(Object.assign(new Error('permission denied'), { code: 'EACCES' }))
+        .mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).rejects.toThrow(
+        '旧版空事务日志隔离失败'
+      );
+      await expect(Transaction.recoverPendingTransactions()).resolves.toBe(0);
+
+      expect(fsMock.rename).toHaveBeenCalledTimes(3);
+      expect(fsMock.rename.mock.calls[0][0]).toBe(firstPath);
+      expect(fsMock.rename.mock.calls[1][0]).toBe(secondPath);
+      expect(fsMock.rename.mock.calls[2][0]).toBe(secondPath);
+      expect(path.dirname(fsMock.rename.mock.calls[0][1])).not.toBe(
+        path.dirname(fsMock.rename.mock.calls[2][1])
+      );
+    });
+
+    it('should keep a non-empty truncated log and stop write recovery', async () => {
+      fsMock.readdir.mockResolvedValue(['truncated.json']);
+      fsMock.readFile.mockResolvedValue('{"version":1');
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).rejects.toThrow(
+        '事务日志损坏或不可安全恢复'
+      );
+      expect(fsMock.lstat).not.toHaveBeenCalled();
+      expect(fsMock.mkdir).not.toHaveBeenCalled();
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
     it('should stop on unreadable transaction logs', async () => {
       fsMock.readdir.mockResolvedValue(['unreadable.json']);
       fsMock.readFile.mockRejectedValue(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
@@ -664,6 +884,7 @@ describe('Transaction', () => {
         status: 'pending',
       };
       fsMock.readdir
+        .mockResolvedValueOnce([`${pendingLog.id}.json`])
         .mockResolvedValueOnce([`${pendingLog.id}.json`])
         .mockResolvedValue([]);
       fsMock.readFile.mockResolvedValue(JSON.stringify(pendingLog));

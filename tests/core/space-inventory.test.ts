@@ -26,9 +26,7 @@ function createRegistry(params: {
       `${libName}:${commit}:${platform}`,
     getProject: (hash: string) => projects[hash],
     getStore: (key: string) =>
-      params.stores.find(
-        (entry) => `${entry.libName}:${entry.commit}:${entry.platform}` === key
-      ),
+      params.stores.find((entry) => `${entry.libName}:${entry.commit}:${entry.platform}` === key),
     addStoreReference: (key: string, projectHash: string) => {
       const entry = params.stores.find(
         (store) => `${store.libName}:${store.commit}:${store.platform}` === key
@@ -90,6 +88,20 @@ describe('space inventory', () => {
     expect(candidates[0].sharedBytes).toBe(300);
   });
 
+  it('excludes the complete version from reclaimable bytes when any entry uses an unknown integrity version', async () => {
+    const root = await createStore();
+    const unknown = storeEntry('macOS', 100);
+    unknown.integrityVersion = 99;
+    const registry = createRegistry({
+      stores: [unknown, storeEntry('_shared', 300)],
+    });
+
+    const snapshot = await buildStoreSpaceSnapshot(registry, root, { mode: 'summary' });
+
+    expect(snapshot.totals.registered.bytes).toBe(400);
+    expect(snapshot.totals.reclaimable.bytes).toBe(0);
+  });
+
   it('reports audit progress for every inspected commit and final measurement', async () => {
     const root = await createStore();
     const registry = createRegistry({
@@ -107,12 +119,14 @@ describe('space inventory', () => {
       completedCommits: 0,
       totalCommits: 1,
     });
-    expect(progress).toContainEqual(expect.objectContaining({
-      phase: 'inspect-commits',
-      completedCommits: 1,
-      totalCommits: 1,
-      current: { libName: 'libA', commit: 'commit-a' },
-    }));
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        phase: 'inspect-commits',
+        completedCommits: 1,
+        totalCommits: 1,
+        current: { libName: 'libA', commit: 'commit-a' },
+      })
+    );
     expect(progress.at(-2)?.phase).toBe('measure-store');
     expect(progress.at(-1)).toMatchObject({
       phase: 'completed',
@@ -238,15 +252,19 @@ describe('space inventory', () => {
     const summary = await buildStoreSpaceSnapshot(registry, root, { mode: 'summary' });
     const wasm = summary.commits[0].segments.find((segment) => segment.platform === 'wasm');
     expect(wasm?.projectRefs).toEqual(['project-a']);
-    expect(buildCleanupCandidates(summary)[0].platforms.find((item) => item.platform === 'wasm')?.referencedBy)
-      .toEqual(['project-a']);
+    expect(
+      buildCleanupCandidates(summary)[0].platforms.find((item) => item.platform === 'wasm')
+        ?.referencedBy
+    ).toEqual(['project-a']);
 
     const audit = await buildStoreSpaceSnapshot(registry, root, { mode: 'audit' });
-    expect(audit.issues).toContainEqual(expect.objectContaining({
-      kind: 'reference-mismatch',
-      platform: 'wasm',
-      message: expect.stringContaining('project=project-a'),
-    }));
+    expect(audit.issues).toContainEqual(
+      expect.objectContaining({
+        kind: 'reference-mismatch',
+        platform: 'wasm',
+        message: expect.stringContaining('project=project-a'),
+      })
+    );
 
     const { repairRecordedProjectReferences } = await import('../../src/core/space/inventory.js');
     const repaired = await repairRecordedProjectReferences(registry, root);
@@ -262,6 +280,43 @@ describe('space inventory', () => {
       linkedPath: '3rdparty/libA',
     });
     expect(stores.find((entry) => entry.platform === 'wasm')?.usedBy).toEqual(['project-a']);
+  });
+
+  it('keeps references unchanged for a commit containing an unknown integrity version', async () => {
+    const root = await createStore();
+    const wasmPath = path.join(root, 'libA', 'commit-a', 'wasm');
+    await fs.mkdir(wasmPath);
+    await fs.writeFile(path.join(wasmPath, 'lib.a'), Buffer.alloc(4096));
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'td-space-project-'));
+    cleanups.push(() => fs.rm(projectRoot, { recursive: true, force: true }));
+    const linkedRoot = path.join(projectRoot, '3rdparty', 'libA');
+    await fs.mkdir(linkedRoot, { recursive: true });
+    await fs.symlink(wasmPath, path.join(linkedRoot, 'wasm'));
+    const project: ProjectInfo = {
+      path: projectRoot,
+      configPath: path.join(projectRoot, 'codepac-dep.json'),
+      lastLinked: '2026-07-17',
+      platforms: ['macOS', 'wasm'],
+      dependencies: [
+        { libName: 'libA', commit: 'commit-a', platform: 'macOS', linkedPath: '3rdparty/libA' },
+      ],
+    };
+    const unknown = storeEntry('macOS', 100, ['project-a']);
+    unknown.integrityVersion = 99;
+    const stores = [unknown, storeEntry('wasm', 200), storeEntry('_shared', 300)];
+    const registry = createRegistry({ stores, projects: { 'project-a': project } });
+
+    const { repairRecordedProjectReferences } = await import('../../src/core/space/inventory.js');
+    const repaired = await repairRecordedProjectReferences(registry, root);
+
+    expect(repaired).toEqual({
+      projectsUpdated: 0,
+      dependenciesAdded: 0,
+      storeReferencesAdded: 0,
+      details: [],
+    });
+    expect(project.dependencies).toHaveLength(1);
+    expect(stores.find((entry) => entry.platform === 'wasm')?.usedBy).toEqual([]);
   });
 
   it('marks registered platforms uncertain and non-reclaimable when project links cannot be inspected', async () => {
@@ -301,8 +356,9 @@ describe('space inventory', () => {
       expect(wasm?.referenceWarnings[0]).toContain('无法检查项目链接');
       expect(snapshot.totals.reclaimable.bytes).toBe(0);
       expect(
-        buildCleanupCandidates(snapshot)[0].platforms.find((platform) => platform.platform === 'wasm')
-          ?.referenceStatus
+        buildCleanupCandidates(snapshot)[0].platforms.find(
+          (platform) => platform.platform === 'wasm'
+        )?.referenceStatus
       ).toBe('uncertain');
     } finally {
       readdir.mockRestore();

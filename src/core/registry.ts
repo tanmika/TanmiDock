@@ -13,6 +13,11 @@ import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import * as logger from '../utils/logger.js';
 import type { Registry, ProjectInfo, LibraryInfo, StoreEntry } from '../types/index.js';
 import { EMPTY_REGISTRY } from '../types/index.js';
+import {
+  findUnknownIntegrityStores,
+  getUnknownIntegrityCommitKeys,
+  hasUnknownIntegrityVersion,
+} from './store-integrity.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -32,6 +37,60 @@ function validateRegistryDocument(value: unknown): Partial<Registry> {
 }
 
 type ProjectPathState = 'available' | 'missing' | 'uncertain';
+
+export type LibraryInfoMetadata = Pick<LibraryInfo, 'libName' | 'commit' | 'branch' | 'url'> &
+  Partial<Pick<LibraryInfo, 'referencedBy' | 'createdAt' | 'lastAccess' | 'unavailablePlatforms'>>;
+
+export interface RegistryMutationAuthorization {
+  reason?: 'reset';
+  allowUnknownIntegrityVersion?: boolean;
+}
+
+type ResolvedLibraryInfoMetadata = LibraryInfoMetadata & Pick<LibraryInfo, 'lastAccess'>;
+
+/**
+ * LibraryInfo 是同版本 StoreEntry 的派生数据。所有调用方共用此函数，保证平台集合、
+ * General 判定和 _shared 容量规则始终一致。
+ */
+export function deriveLibraryInfoFromStores(
+  stores: Iterable<StoreEntry>,
+  metadata: ResolvedLibraryInfoMetadata,
+  existing?: LibraryInfo
+): LibraryInfo | null {
+  const matchingStores = [...stores].filter(
+    (entry) => entry.libName === metadata.libName && entry.commit === metadata.commit
+  );
+  const storesByPlatform = new Map(matchingStores.map((entry) => [entry.platform, entry]));
+  const concretePlatforms = [...storesByPlatform.keys()]
+    .filter((platform) => platform !== GENERAL_PLATFORM && platform !== SHARED_PLATFORM)
+    .sort();
+  const general = storesByPlatform.get(GENERAL_PLATFORM);
+  const shared = storesByPlatform.get(SHARED_PLATFORM);
+  const isGeneral = concretePlatforms.length === 0 && general !== undefined;
+  const platforms = isGeneral ? [GENERAL_PLATFORM] : concretePlatforms;
+  if (platforms.length === 0) return null;
+
+  const concreteSize = concretePlatforms.reduce(
+    (total, platform) => total + (storesByPlatform.get(platform)?.size ?? 0),
+    0
+  );
+  const size = isGeneral ? general.size : concreteSize + (shared?.size ?? general?.size ?? 0);
+  return {
+    libName: metadata.libName,
+    commit: metadata.commit,
+    branch: existing?.branch || metadata.branch,
+    url: existing?.url || metadata.url,
+    platforms,
+    size,
+    isGeneral,
+    referencedBy: [...(existing?.referencedBy ?? metadata.referencedBy ?? [])],
+    createdAt: existing?.createdAt ?? metadata.createdAt ?? metadata.lastAccess,
+    lastAccess: metadata.lastAccess,
+    unavailablePlatforms: existing?.unavailablePlatforms
+      ? [...existing.unavailablePlatforms]
+      : metadata.unavailablePlatforms,
+  };
+}
 
 /**
  * 只有操作系统明确报告目录不存在时，项目登记才可以参与清理。
@@ -65,11 +124,181 @@ async function inspectProjectPath(
 class RegistryManager {
   private static instance: RegistryManager;
   private registry: Registry = { ...EMPTY_REGISTRY };
+  /** 最近一次成功读取或写入的磁盘状态，用于文件事务暂时移走 Registry 时继续校验。 */
+  private persistedRegistry: Registry = structuredClone(EMPTY_REGISTRY);
   private loaded = false;
   private migrationsApplied = false;
   private storeImportsRecovered = false;
 
   private constructor() {}
+
+  /** 从指定 Registry 状态重建库级派生数据。 */
+  private rebuildLibraryFromStores(
+    targetRegistry: Registry,
+    metadata: LibraryInfoMetadata
+  ): LibraryInfo | null {
+    const key = this.getLibraryKey(metadata.libName, metadata.commit);
+    return deriveLibraryInfoFromStores(
+      Object.values(targetRegistry.stores),
+      {
+        ...metadata,
+        lastAccess: metadata.lastAccess ?? new Date().toISOString(),
+      },
+      targetRegistry.libraries[key]
+    );
+  }
+
+  private canModifyUnknownIntegrity(options: RegistryMutationAuthorization): boolean {
+    return options.reason === 'reset' && options.allowUnknownIntegrityVersion === true;
+  }
+
+  private assertCommitMutationAllowed(
+    targetRegistry: Registry,
+    libName: string,
+    commit: string,
+    options: RegistryMutationAuthorization = {}
+  ): void {
+    const unknown = Object.values(targetRegistry.stores).filter(
+      (entry) =>
+        entry.libName === libName && entry.commit === commit && hasUnknownIntegrityVersion(entry)
+    );
+    if (unknown.length === 0 || this.canModifyUnknownIntegrity(options)) return;
+    throw new Error(
+      `Registry 修改目标使用未知完整性版本，整个库版本已保留: ${libName}/${commit}; ` +
+        `entries=${unknown.map((entry) => `${entry.platform}:v${entry.integrityVersion}`).join(',')}`
+    );
+  }
+
+  private reconcileRegistryLibrary(
+    targetRegistry: Registry,
+    metadata: LibraryInfoMetadata,
+    options: RegistryMutationAuthorization = {}
+  ): LibraryInfo | null {
+    this.assertCommitMutationAllowed(targetRegistry, metadata.libName, metadata.commit, options);
+    const key = this.getLibraryKey(metadata.libName, metadata.commit);
+    const rebuilt = this.rebuildLibraryFromStores(targetRegistry, metadata);
+    if (rebuilt) targetRegistry.libraries[key] = rebuilt;
+    else delete targetRegistry.libraries[key];
+    return rebuilt;
+  }
+
+  private commitSnapshot(targetRegistry: Registry, libName: string, commit: string): string {
+    const stores = Object.entries(targetRegistry.stores)
+      .filter(([, entry]) => entry.libName === libName && entry.commit === commit)
+      .sort(([left], [right]) => left.localeCompare(right));
+    return JSON.stringify({
+      stores,
+      library: targetRegistry.libraries[this.getLibraryKey(libName, commit)] ?? null,
+    });
+  }
+
+  private assertDiskUnknownIntegrityPreserved(
+    diskRegistry: Registry,
+    nextRegistry: Registry,
+    options: RegistryMutationAuthorization = {}
+  ): void {
+    if (this.canModifyUnknownIntegrity(options)) return;
+    const protectedCommits = getUnknownIntegrityCommitKeys(Object.values(diskRegistry.stores));
+    for (const encoded of protectedCommits) {
+      const [libName, commit] = JSON.parse(encoded) as [string, string];
+      if (
+        this.commitSnapshot(diskRegistry, libName, commit) !==
+        this.commitSnapshot(nextRegistry, libName, commit)
+      ) {
+        throw new Error(
+          `磁盘 Registry 中的未知完整性版本在操作期间发生变化，已停止保存: ` +
+            `${libName}/${commit}`
+        );
+      }
+    }
+  }
+
+  private changedCommitIdentities(
+    before: Registry,
+    after: Registry
+  ): Array<{ libName: string; commit: string }> {
+    const identities = new Map<string, { libName: string; commit: string }>();
+    for (const target of [before, after]) {
+      for (const entry of Object.values(target.stores)) {
+        identities.set(JSON.stringify([entry.libName, entry.commit]), {
+          libName: entry.libName,
+          commit: entry.commit,
+        });
+      }
+      for (const library of Object.values(target.libraries)) {
+        identities.set(JSON.stringify([library.libName, library.commit]), {
+          libName: library.libName,
+          commit: library.commit,
+        });
+      }
+    }
+    return [...identities.values()].filter(
+      ({ libName, commit }) =>
+        this.commitSnapshot(before, libName, commit) !== this.commitSnapshot(after, libName, commit)
+    );
+  }
+
+  /**
+   * 普通保存和原子修改共用同一套提交校验。变化涉及已知完整性版本时，
+   * LibraryInfo 必须重新由 StoreEntry 推导；未知版本只能由 reset 显式授权处理。
+   */
+  private prepareRegistryDraft(
+    before: Registry,
+    draft: Registry,
+    options: RegistryMutationAuthorization = {}
+  ): void {
+    const changedCommits = this.changedCommitIdentities(before, draft);
+    for (const { libName, commit } of changedCommits) {
+      this.assertCommitMutationAllowed(before, libName, commit, options);
+      this.assertCommitMutationAllowed(draft, libName, commit, options);
+      const metadata =
+        draft.libraries[this.getLibraryKey(libName, commit)] ??
+        before.libraries[this.getLibraryKey(libName, commit)] ??
+        Object.values(draft.stores).find(
+          (entry) => entry.libName === libName && entry.commit === commit
+        );
+      if (!metadata) continue;
+
+      const storeCount = Object.values(draft.stores).filter(
+        (entry) => entry.libName === libName && entry.commit === commit
+      ).length;
+      const isAvailabilityOnly =
+        storeCount === 0 &&
+        'platforms' in metadata &&
+        metadata.platforms.length === 0 &&
+        metadata.size === 0 &&
+        metadata.isGeneral !== true;
+      if (!isAvailabilityOnly) {
+        this.reconcileRegistryLibrary(draft, metadata, options);
+      }
+    }
+    logger.debug(
+      `[registry] 登记草案校验完成: changedCommits=${changedCommits.length}, ` +
+        `reason=${options.reason ?? 'ordinary'}, ` +
+        `allowUnknownIntegrityVersion=${options.allowUnknownIntegrityVersion === true}`
+    );
+  }
+
+  private async readRegistryForMutation(registryPath: string): Promise<Registry> {
+    try {
+      const parsed = validateRegistryDocument(
+        JSON.parse(await fs.readFile(registryPath, 'utf-8')) as unknown
+      );
+      return {
+        ...EMPTY_REGISTRY,
+        ...parsed,
+        projects: parsed.projects ?? {},
+        libraries: parsed.libraries ?? {},
+        stores: parsed.stores ?? {},
+        manualUnavailablePlatforms: parsed.manualUnavailablePlatforms ?? {},
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return structuredClone(EMPTY_REGISTRY);
+      }
+      throw err;
+    }
+  }
 
   static getInstance(): RegistryManager {
     if (!RegistryManager.instance) {
@@ -90,8 +319,7 @@ class RegistryManager {
   ): Promise<void> {
     const shouldMigrate = options.migrate !== false;
     const shouldRecoverStoreImports = options.recoverStoreImports ?? shouldMigrate;
-    const shouldRecoverProjectTransactions =
-      options.recoverProjectTransactions ?? shouldMigrate;
+    const shouldRecoverProjectTransactions = options.recoverProjectTransactions ?? shouldMigrate;
     // 只读加载后，同一进程中的后续普通命令仍需补做迁移。
     if (this.loaded) {
       if (shouldRecoverStoreImports && !this.storeImportsRecovered) {
@@ -137,6 +365,7 @@ class RegistryManager {
     }
     // 标记为已加载，这样 migration 中调用的方法可以正常工作
     this.loaded = true;
+    this.persistedRegistry = structuredClone(this.registry);
     if (shouldRecoverStoreImports) {
       await this.recoverStoreImports();
     }
@@ -178,6 +407,17 @@ class RegistryManager {
 
       const { libName, commit } = parsed;
       const storeKeys = this.getLibraryStoreKeys(libName, commit);
+
+      const unknownIntegrity = findUnknownIntegrityStores(this, libName, commit);
+      if (unknownIntegrity.length > 0) {
+        logger.debug(
+          `[registry] 引用迁移跳过未知完整性版本: lib=${libName}, commit=${commit}, ` +
+            `entries=${unknownIntegrity
+              .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+              .join(',')}, action=keep-registry`
+        );
+        continue;
+      }
 
       // 保护：如果没有对应的 StoreEntry，保留 referencedBy 数据避免丢失
       if (storeKeys.length === 0) {
@@ -255,6 +495,16 @@ class RegistryManager {
       if (colonIndex === -1) continue;
       const libName = libCommit.slice(0, colonIndex);
       const commit = libCommit.slice(colonIndex + 1);
+      const unknownIntegrity = findUnknownIntegrityStores(this, libName, commit);
+      if (unknownIntegrity.length > 0) {
+        logger.debug(
+          `[registry] shared 迁移跳过未知完整性版本: lib=${libName}, commit=${commit}, ` +
+            `entries=${unknownIntegrity
+              .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+              .join(',')}, action=keep-registry`
+        );
+        continue;
+      }
 
       // 检查磁盘上是否存在 _shared 目录
       const sharedPath = path.join(storePath, libName, commit, '_shared');
@@ -274,6 +524,7 @@ class RegistryManager {
         const firstPlatformEntry =
           platformKeys.length > 0 ? this.registry.stores[platformKeys[0]] : null;
 
+        const now = new Date().toISOString();
         this.registry.stores[sharedKey] = {
           libName,
           commit,
@@ -282,14 +533,40 @@ class RegistryManager {
           url: firstPlatformEntry?.url ?? '',
           size: sharedSize,
           usedBy: [], // _shared 不追踪引用，跟随平台
-          createdAt: firstPlatformEntry?.createdAt ?? new Date().toISOString(),
-          lastAccess: new Date().toISOString(),
+          createdAt: firstPlatformEntry?.createdAt ?? now,
+          lastAccess: now,
         };
 
+        const existingLibrary = this.registry.libraries[this.getLibraryKey(libName, commit)];
+        this.reconcileLibraryFromStores({
+          libName,
+          commit,
+          branch: existingLibrary?.branch || firstPlatformEntry?.branch || '',
+          url: existingLibrary?.url || firstPlatformEntry?.url || '',
+          createdAt: existingLibrary?.createdAt ?? firstPlatformEntry?.createdAt ?? now,
+          lastAccess: existingLibrary?.lastAccess ?? firstPlatformEntry?.lastAccess ?? now,
+        });
+
         migrated = true;
-        logger.debug(`迁移 _shared: ${libName}:${commit.slice(0, 8)} (${sharedSize} bytes)`);
-      } catch {
-        // 目录不存在或无法访问，跳过
+        logger.debug(
+          `[registry] shared 迁移完成: lib=${libName}, commit=${commit}, ` +
+            `sharedSize=${sharedSize}, action=register-and-reconcile-library`
+        );
+      } catch (err) {
+        if (isPathMissingError(err)) {
+          logger.debug(
+            `[registry] shared 迁移跳过缺失目录: lib=${libName}, commit=${commit}, ` +
+              `path=${sharedPath}, code=${(err as NodeJS.ErrnoException).code ?? 'ENOENT'}, ` +
+              'action=keep-registry'
+          );
+          continue;
+        }
+        logger.error(
+          `[registry] shared 迁移访问失败: lib=${libName}, commit=${commit}, ` +
+            `path=${sharedPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+            `message=${(err as Error).message}, action=stop-before-registry-save`
+        );
+        throw err;
       }
     }
 
@@ -346,11 +623,18 @@ class RegistryManager {
   /**
    * 保存注册表（带文件锁保护）
    */
-  async save(): Promise<void> {
+  async save(options: RegistryMutationAuthorization = {}): Promise<void> {
     await ensureConfigDir();
     const registryPath = getRegistryPath();
     await withFileLock(registryPath, async () => {
-      await writeTextFileAtomic(registryPath, JSON.stringify(this.registry, null, 2));
+      const diskRegistry = await this.readRegistryForMutation(registryPath);
+      const draft = structuredClone(this.registry);
+      this.assertDiskUnknownIntegrityPreserved(diskRegistry, draft, options);
+      this.prepareRegistryDraft(this.persistedRegistry, draft, options);
+      this.assertDiskUnknownIntegrityPreserved(this.persistedRegistry, draft, options);
+      await writeTextFileAtomic(registryPath, JSON.stringify(draft, null, 2));
+      this.registry = draft;
+      this.persistedRegistry = structuredClone(draft);
     });
   }
 
@@ -358,17 +642,24 @@ class RegistryManager {
    * 在完整副本上应用一组登记数据修改。只有磁盘原子替换成功后才更新内存状态，
    * 避免保存失败时当前进程继续使用只修改了一半的 Registry。
    */
-  async mutateAtomically(mutator: (draft: Registry) => void): Promise<void> {
+  async mutateAtomically(
+    mutator: (draft: Registry) => void,
+    options: RegistryMutationAuthorization = {}
+  ): Promise<void> {
     this.ensureLoaded();
     const draft = structuredClone(this.registry);
     mutator(draft);
+    this.prepareRegistryDraft(this.registry, draft, options);
 
     await ensureConfigDir();
     const registryPath = getRegistryPath();
     await withFileLock(registryPath, async () => {
+      const diskRegistry = await this.readRegistryForMutation(registryPath);
+      this.assertDiskUnknownIntegrityPreserved(diskRegistry, draft, options);
       await writeTextFileAtomic(registryPath, JSON.stringify(draft, null, 2));
     });
     this.registry = draft;
+    this.persistedRegistry = structuredClone(draft);
   }
 
   /**
@@ -383,6 +674,28 @@ class RegistryManager {
     this.ensureLoaded();
     if (entries.length === 0 && libraries.length === 0 && removeStoreKeys.length === 0) return;
 
+    const metadataByCommit = new Map<string, LibraryInfoMetadata>();
+    const rememberMetadata = (metadata: LibraryInfoMetadata): void => {
+      metadataByCommit.set(JSON.stringify([metadata.libName, metadata.commit]), metadata);
+    };
+    for (const library of libraries) rememberMetadata(library);
+    for (const entry of entries) {
+      if (hasUnknownIntegrityVersion(entry)) {
+        throw new Error(
+          `当前客户端不能写入未知完整性版本: ${entry.libName}/${entry.commit}/` +
+            `${entry.platform}:v${entry.integrityVersion}`
+        );
+      }
+      rememberMetadata(entry);
+    }
+    for (const key of removeStoreKeys) {
+      const current = this.registry.stores[key];
+      if (current) rememberMetadata(current);
+    }
+    for (const metadata of metadataByCommit.values()) {
+      this.assertCommitMutationAllowed(this.registry, metadata.libName, metadata.commit);
+    }
+
     for (const key of removeStoreKeys) {
       const current = this.registry.stores[key];
       if (current && (current.usedBy ?? []).length > 0) {
@@ -392,6 +705,7 @@ class RegistryManager {
 
     const registryPath = getRegistryPath();
     const now = Date.now();
+    let persistedAfterWrite: Registry | undefined;
     const mergeEntry = (existing: StoreEntry | undefined, imported: StoreEntry): StoreEntry => {
       const usedBy = [...(existing?.usedBy ?? imported.usedBy ?? [])];
       const merged: StoreEntry = {
@@ -407,73 +721,18 @@ class RegistryManager {
       }
       return merged;
     };
-    const mergeLibrary = (
-      existing: LibraryInfo | undefined,
-      imported: LibraryInfo
-    ): LibraryInfo => ({
-      ...imported,
-      branch: existing?.branch || imported.branch,
-      url: existing?.url || imported.url,
-      referencedBy: [...(existing?.referencedBy ?? imported.referencedBy ?? [])],
-      createdAt: existing?.createdAt ?? imported.createdAt,
-      unavailablePlatforms: existing?.unavailablePlatforms
-        ? [...existing.unavailablePlatforms]
-        : imported.unavailablePlatforms,
-    });
-    const rebuildLibrary = (
-      targetRegistry: Registry,
-      imported: LibraryInfo
-    ): LibraryInfo | null => {
-      const existing = targetRegistry.libraries[this.getLibraryKey(imported.libName, imported.commit)];
-      const metadata = mergeLibrary(existing, imported);
-      const stores = Object.values(targetRegistry.stores).filter(
-        (entry) => entry.libName === imported.libName && entry.commit === imported.commit
-      );
-      const concretePlatforms = [
-        ...new Set(
-          stores
-            .map((entry) => entry.platform)
-            .filter(
-              (platform) => platform !== GENERAL_PLATFORM && platform !== SHARED_PLATFORM
-            )
-        ),
-      ].sort();
-      const general = stores.find((entry) => entry.platform === GENERAL_PLATFORM);
-      const shared = stores.find((entry) => entry.platform === SHARED_PLATFORM);
-      const isGeneral = concretePlatforms.length === 0 && general !== undefined;
-      const platforms = isGeneral ? [GENERAL_PLATFORM] : concretePlatforms;
-      if (platforms.length === 0) return null;
-
-      const concreteSize = stores
-        .filter((entry) => concretePlatforms.includes(entry.platform))
-        .reduce((total, entry) => total + entry.size, 0);
-      const size = isGeneral ? general.size : concreteSize + (shared?.size ?? general?.size ?? 0);
-      return {
-        ...metadata,
-        platforms,
-        size,
-        isGeneral,
-      };
-    };
-
     await ensureConfigDir();
     await withFileLock(registryPath, async () => {
-      let diskRegistry: Registry;
-      try {
-        const parsed = validateRegistryDocument(
-          JSON.parse(await fs.readFile(registryPath, 'utf-8')) as unknown
-        );
-        diskRegistry = {
-          ...EMPTY_REGISTRY,
-          ...parsed,
-          projects: parsed.projects ?? {},
-          libraries: parsed.libraries ?? {},
-          stores: parsed.stores ?? {},
-          manualUnavailablePlatforms: parsed.manualUnavailablePlatforms ?? {},
-        };
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-        diskRegistry = structuredClone(EMPTY_REGISTRY);
+      const diskRegistry = await this.readRegistryForMutation(registryPath);
+      const diskMetadata = new Map(metadataByCommit);
+      for (const key of removeStoreKeys) {
+        const current = diskRegistry.stores[key];
+        if (current) {
+          diskMetadata.set(JSON.stringify([current.libName, current.commit]), current);
+        }
+      }
+      for (const metadata of diskMetadata.values()) {
+        this.assertCommitMutationAllowed(diskRegistry, metadata.libName, metadata.commit);
       }
 
       for (const key of removeStoreKeys) {
@@ -487,13 +746,11 @@ class RegistryManager {
         const key = this.getStoreKey(entry.libName, entry.commit, entry.platform);
         diskRegistry.stores[key] = mergeEntry(diskRegistry.stores[key], entry);
       }
-      for (const library of libraries) {
-        const key = this.getLibraryKey(library.libName, library.commit);
-        const rebuilt = rebuildLibrary(diskRegistry, library);
-        if (rebuilt) diskRegistry.libraries[key] = rebuilt;
-        else delete diskRegistry.libraries[key];
+      for (const metadata of diskMetadata.values()) {
+        this.reconcileRegistryLibrary(diskRegistry, metadata);
       }
       await writeTextFileAtomic(registryPath, JSON.stringify(diskRegistry, null, 2));
+      persistedAfterWrite = structuredClone(diskRegistry);
     });
 
     // 只合并 Store 字段，保留当前链接事务尚未提交的项目与引用内存状态。
@@ -502,16 +759,66 @@ class RegistryManager {
       const key = this.getStoreKey(entry.libName, entry.commit, entry.platform);
       this.registry.stores[key] = mergeEntry(this.registry.stores[key], entry);
     }
-    for (const library of libraries) {
-      const key = this.getLibraryKey(library.libName, library.commit);
-      const rebuilt = rebuildLibrary(this.registry, library);
-      if (rebuilt) this.registry.libraries[key] = rebuilt;
-      else delete this.registry.libraries[key];
+    for (const metadata of metadataByCommit.values()) {
+      this.reconcileRegistryLibrary(this.registry, metadata);
     }
+    if (persistedAfterWrite) this.persistedRegistry = persistedAfterWrite;
     logger.debug(
       `[registry] Store 导入登记保存完成: entries=${entries.length}, libraries=${libraries.length}, removed=${removeStoreKeys.join(',') || 'none'}, keys=${entries
         .map((entry) => this.getStoreKey(entry.libName, entry.commit, entry.platform))
         .join(',')}`
+    );
+  }
+
+  /** 以替换事务中的旧快照原子恢复 Store 条目与库级登记。 */
+  async restoreStoreReplacementAtomically(
+    entries: StoreEntry[],
+    library: LibraryInfo | null
+  ): Promise<void> {
+    this.ensureLoaded();
+    if (entries.length === 0) return;
+
+    const { libName, commit } = entries[0];
+    if (entries.some((entry) => entry.libName !== libName || entry.commit !== commit)) {
+      throw new Error('Store 替换恢复快照包含多个库版本');
+    }
+    if (library && (library.libName !== libName || library.commit !== commit)) {
+      throw new Error('Store 替换恢复的库级快照与平台快照不一致');
+    }
+    if (entries.some(hasUnknownIntegrityVersion)) {
+      throw new Error(`Store 替换恢复快照包含未知完整性版本: ${libName}/${commit}`);
+    }
+    this.assertCommitMutationAllowed(this.registry, libName, commit);
+
+    const registryPath = getRegistryPath();
+    let persistedAfterWrite: Registry | undefined;
+    const applySnapshots = (target: Registry): void => {
+      for (const entry of entries) {
+        target.stores[this.getStoreKey(entry.libName, entry.commit, entry.platform)] =
+          structuredClone(entry);
+      }
+      const libraryKey = this.getLibraryKey(libName, commit);
+      if (library) {
+        target.libraries[libraryKey] = structuredClone(library);
+      } else {
+        delete target.libraries[libraryKey];
+      }
+    };
+
+    await ensureConfigDir();
+    await withFileLock(registryPath, async () => {
+      const diskRegistry = await this.readRegistryForMutation(registryPath);
+      this.assertCommitMutationAllowed(diskRegistry, libName, commit);
+      applySnapshots(diskRegistry);
+      await writeTextFileAtomic(registryPath, JSON.stringify(diskRegistry, null, 2));
+      persistedAfterWrite = structuredClone(diskRegistry);
+    });
+
+    applySnapshots(this.registry);
+    if (persistedAfterWrite) this.persistedRegistry = persistedAfterWrite;
+    logger.debug(
+      `[registry] Store 替换恢复完成: lib=${libName}, commit=${commit}, ` +
+        `entries=${entries.length}, library=${library ? 'restored' : 'removed'}`
     );
   }
 
@@ -531,7 +838,8 @@ class RegistryManager {
    */
   getProject(pathHash: string): ProjectInfo | undefined {
     this.ensureLoaded();
-    return this.registry.projects[pathHash];
+    const project = this.registry.projects[pathHash];
+    return project ? structuredClone(project) : undefined;
   }
 
   /**
@@ -548,7 +856,7 @@ class RegistryManager {
   addProject(info: ProjectInfo): void {
     this.ensureLoaded();
     const hash = this.hashPath(info.path);
-    this.registry.projects[hash] = info;
+    this.registry.projects[hash] = structuredClone(info);
   }
 
   /**
@@ -558,7 +866,7 @@ class RegistryManager {
     this.ensureLoaded();
     const project = this.registry.projects[pathHash];
     if (project) {
-      this.registry.projects[pathHash] = { ...project, ...updates };
+      this.registry.projects[pathHash] = structuredClone({ ...project, ...updates });
     }
   }
 
@@ -566,22 +874,42 @@ class RegistryManager {
    * 移除项目
    * 注意：会移除该项目对所有 StoreEntry 的引用（包括直接依赖和嵌套依赖）
    */
-  removeProject(pathHash: string): void {
+  removeProject(
+    pathHash: string,
+    options: { preserveStoreCommits?: ReadonlySet<string> } = {}
+  ): void {
     this.ensureLoaded();
     const project = this.registry.projects[pathHash];
     if (project) {
       // 移除所有 StoreEntry 中对该项目的引用
-      // 这包括直接依赖和通过 registerNestedLibraries 注册的嵌套依赖
+      // 这包括直接依赖和通过 registerNestedLibraryReferences 收集的嵌套依赖
       let removedCount = 0;
+      let protectedCount = 0;
+      const protectedCommits = getUnknownIntegrityCommitKeys(Object.values(this.registry.stores));
+      for (const key of options.preserveStoreCommits ?? []) protectedCommits.add(key);
       for (const storeKey of Object.keys(this.registry.stores)) {
         const store = this.registry.stores[storeKey];
+        const commitKey = JSON.stringify([store.libName, store.commit]);
+        if (protectedCommits.has(commitKey)) {
+          logger.debug(
+            `[registry] 项目清理保留受保护版本引用: project=${pathHash}, ` +
+              `lib=${store.libName}, commit=${store.commit}, platform=${store.platform}, ` +
+              'action=keep-registry'
+          );
+          if (store.usedBy?.includes(pathHash)) protectedCount++;
+          continue;
+        }
         if (store.usedBy?.includes(pathHash)) {
           this.removeStoreReference(storeKey, pathHash);
           removedCount++;
         }
       }
       delete this.registry.projects[pathHash];
-      logger.debug(`移除项目 ${project.path}: 清理了 ${removedCount} 个 Store 引用`);
+      logger.debug(
+        `[registry] 项目移除完成: project=${pathHash}, path=${project.path}, ` +
+          `removedReferences=${removedCount}, protectedReferences=${protectedCount}, ` +
+          'output=project-removed'
+      );
     }
   }
 
@@ -590,7 +918,7 @@ class RegistryManager {
    */
   listProjects(): ProjectInfo[] {
     this.ensureLoaded();
-    return Object.values(this.registry.projects);
+    return structuredClone(Object.values(this.registry.projects));
   }
 
   /**
@@ -619,7 +947,11 @@ class RegistryManager {
       });
 
       if (dependencies.length > 0) {
-        results.push({ projectHash, project, dependencies });
+        results.push({
+          projectHash,
+          project: structuredClone(project),
+          dependencies: structuredClone(dependencies),
+        });
       }
     }
 
@@ -640,7 +972,93 @@ class RegistryManager {
    */
   getLibrary(key: string): LibraryInfo | undefined {
     this.ensureLoaded();
-    return this.registry.libraries[key];
+    const library = this.registry.libraries[key];
+    return library ? structuredClone(library) : undefined;
+  }
+
+  /**
+   * 预览一组 Store 变更提交后的 LibraryInfo。导入事务在写入日志、保存 Registry 和
+   * 提交后复核时使用同一派生规则，removeStoreKeys 会先于新增条目应用。
+   */
+  previewLibraryFromStores(
+    metadata: LibraryInfoMetadata,
+    importedEntries: StoreEntry[] = [],
+    removeStoreKeys: string[] = []
+  ): LibraryInfo | null {
+    this.ensureLoaded();
+    const stores = new Map(Object.entries(this.registry.stores));
+    for (const key of removeStoreKeys) stores.delete(key);
+    for (const entry of importedEntries) {
+      stores.set(this.getStoreKey(entry.libName, entry.commit, entry.platform), entry);
+    }
+    const key = this.getLibraryKey(metadata.libName, metadata.commit);
+    const derived = deriveLibraryInfoFromStores(
+      stores.values(),
+      {
+        ...metadata,
+        lastAccess: metadata.lastAccess ?? new Date().toISOString(),
+      },
+      this.registry.libraries[key]
+    );
+    logger.debug(
+      `[registry] 库级登记预览完成: lib=${metadata.libName}, commit=${metadata.commit}, ` +
+        `imported=${importedEntries.map((entry) => entry.platform).join(',') || 'none'}, ` +
+        `removed=${removeStoreKeys.join(',') || 'none'}, ` +
+        `platforms=${derived?.platforms.join(',') || 'none'}, ` +
+        `isGeneral=${derived?.isGeneral ?? 'none'}, size=${derived?.size ?? 'none'}`
+    );
+    return derived;
+  }
+
+  /**
+   * 根据同版本全部 StoreEntry 同步库级派生信息。
+   * 平台目录分别计入容量，_shared 只计一次；General 直接使用 general 登记容量。
+   */
+  reconcileLibraryFromStores(metadata: LibraryInfoMetadata): LibraryInfo | null {
+    this.ensureLoaded();
+    const key = this.getLibraryKey(metadata.libName, metadata.commit);
+    const unknownIntegrity = findUnknownIntegrityStores(this, metadata.libName, metadata.commit);
+    if (unknownIntegrity.length > 0) {
+      logger.debug(
+        `[registry] 库级登记协调跳过未知完整性版本: lib=${metadata.libName}, ` +
+          `commit=${metadata.commit}, entries=${unknownIntegrity
+            .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+            .join(',')}, action=keep-library`
+      );
+      const existing = this.registry.libraries[key];
+      return existing ? structuredClone(existing) : null;
+    }
+
+    const rebuilt = this.rebuildLibraryFromStores(this.registry, metadata);
+    if (!rebuilt) {
+      delete this.registry.libraries[key];
+      logger.debug(
+        `[registry] 库级登记协调完成: lib=${metadata.libName}, commit=${metadata.commit}, ` +
+          `storeEntries=0, output=${key}, action=remove-library`
+      );
+      return null;
+    }
+
+    this.registry.libraries[key] = rebuilt;
+    logger.debug(
+      `[registry] 库级登记协调完成: lib=${metadata.libName}, commit=${metadata.commit}, ` +
+        `platforms=${rebuilt.platforms.join(',')}, isGeneral=${rebuilt.isGeneral}, ` +
+        `size=${rebuilt.size}, output=${key}`
+    );
+    return structuredClone(rebuilt);
+  }
+
+  /** 链接流程要求目标至少存在一个 StoreEntry，因此空结果作为错误返回。 */
+  syncLibraryFromStores(
+    metadata: Pick<LibraryInfo, 'libName' | 'commit' | 'branch' | 'url'>
+  ): LibraryInfo {
+    const rebuilt = this.reconcileLibraryFromStores(metadata);
+    if (rebuilt) return rebuilt;
+    logger.error(
+      `[registry] 库级登记重建失败: lib=${metadata.libName}, commit=${metadata.commit}, ` +
+        'storeEntries=0, action=stop'
+    );
+    throw new Error(`无法从 StoreEntry 重建库级登记: ${metadata.libName}@${metadata.commit}`);
   }
 
   /**
@@ -648,8 +1066,19 @@ class RegistryManager {
    */
   addLibrary(info: LibraryInfo): void {
     this.ensureLoaded();
+    this.assertCommitMutationAllowed(this.registry, info.libName, info.commit);
     const key = this.getLibraryKey(info.libName, info.commit);
-    this.registry.libraries[key] = info;
+    const storeKeys = this.getLibraryStoreKeys(info.libName, info.commit);
+    if (storeKeys.length === 0) {
+      if (info.platforms.length !== 0 || info.size !== 0 || info.isGeneral) {
+        throw new Error(
+          `无 StoreEntry 的 LibraryInfo 只能保存空平台可用性记录: ${info.libName}/${info.commit}`
+        );
+      }
+      this.registry.libraries[key] = structuredClone(info);
+      return;
+    }
+    this.reconcileRegistryLibrary(this.registry, info);
   }
 
   /**
@@ -659,16 +1088,76 @@ class RegistryManager {
     this.ensureLoaded();
     const lib = this.registry.libraries[key];
     if (lib) {
-      this.registry.libraries[key] = { ...lib, ...updates };
+      const next = { ...lib, ...updates };
+      if (next.libName !== lib.libName || next.commit !== lib.commit) {
+        throw new Error(`LibraryInfo 更新不能改变库版本身份: ${key}`);
+      }
+      this.assertCommitMutationAllowed(this.registry, lib.libName, lib.commit);
+      const storeKeys = this.getLibraryStoreKeys(lib.libName, lib.commit);
+      if (storeKeys.length === 0) {
+        if (next.platforms.length !== 0 || next.size !== 0 || next.isGeneral) {
+          throw new Error(`无 StoreEntry 的 LibraryInfo 只能更新可用性信息: ${key}`);
+        }
+        this.registry.libraries[key] = structuredClone(next);
+        return;
+      }
+      this.reconcileRegistryLibrary(this.registry, next);
     }
   }
 
   /**
    * 移除库
    */
-  removeLibrary(key: string): void {
+  removeLibrary(key: string, options: RegistryMutationAuthorization = {}): void {
     this.ensureLoaded();
+    const library = this.registry.libraries[key];
+    if (!library) return;
+    this.assertCommitMutationAllowed(this.registry, library.libName, library.commit, options);
+    if (this.getLibraryStoreKeys(library.libName, library.commit).length > 0) {
+      throw new Error(`LibraryInfo 由 StoreEntry 派生，仍有 StoreEntry 时不能单独删除: ${key}`);
+    }
     delete this.registry.libraries[key];
+  }
+
+  /** 保存远程不可用平台；库级平台、容量和 General 状态继续由 StoreEntry 推导。 */
+  setLibraryAvailability(
+    metadata: Pick<LibraryInfo, 'libName' | 'commit' | 'branch' | 'url'>,
+    unavailablePlatforms: string[]
+  ): LibraryInfo {
+    this.ensureLoaded();
+    this.assertCommitMutationAllowed(this.registry, metadata.libName, metadata.commit);
+    const key = this.getLibraryKey(metadata.libName, metadata.commit);
+    const now = new Date().toISOString();
+    const existing = this.registry.libraries[key];
+    const normalizedUnavailable = [...new Set(unavailablePlatforms)].sort();
+    if (this.getLibraryStoreKeys(metadata.libName, metadata.commit).length === 0) {
+      const availability: LibraryInfo = {
+        libName: metadata.libName,
+        commit: metadata.commit,
+        branch: existing?.branch || metadata.branch,
+        url: existing?.url || metadata.url,
+        platforms: [],
+        size: 0,
+        isGeneral: false,
+        referencedBy: [...(existing?.referencedBy ?? [])],
+        unavailablePlatforms: normalizedUnavailable,
+        createdAt: existing?.createdAt ?? now,
+        lastAccess: now,
+      };
+      this.registry.libraries[key] = structuredClone(availability);
+      return structuredClone(availability);
+    }
+
+    const rebuilt = this.reconcileRegistryLibrary(this.registry, {
+      ...metadata,
+      unavailablePlatforms: normalizedUnavailable,
+      createdAt: existing?.createdAt,
+      lastAccess: now,
+      referencedBy: existing?.referencedBy,
+    });
+    if (!rebuilt) throw new Error(`无法保存库可用性记录: ${metadata.libName}/${metadata.commit}`);
+    rebuilt.unavailablePlatforms = normalizedUnavailable;
+    return structuredClone(rebuilt);
   }
 
   /**
@@ -676,7 +1165,7 @@ class RegistryManager {
    */
   listLibraries(): LibraryInfo[] {
     this.ensureLoaded();
-    return Object.values(this.registry.libraries);
+    return structuredClone(Object.values(this.registry.libraries));
   }
 
   getManualUnavailableRuleKey(libName: string, commit?: string): string {
@@ -706,7 +1195,7 @@ class RegistryManager {
       ...new Set([...(this.registry.manualUnavailablePlatforms[key] ?? []), ...platforms]),
     ].sort();
     this.registry.manualUnavailablePlatforms[key] = nextPlatforms;
-    return nextPlatforms;
+    return [...nextPlatforms];
   }
 
   removeManualUnavailablePlatforms(
@@ -766,7 +1255,8 @@ class RegistryManager {
    */
   getStore(key: string): StoreEntry | undefined {
     this.ensureLoaded();
-    return this.registry.stores[key];
+    const entry = this.registry.stores[key];
+    return entry ? structuredClone(entry) : undefined;
   }
 
   /**
@@ -774,8 +1264,17 @@ class RegistryManager {
    */
   addStore(entry: StoreEntry): void {
     this.ensureLoaded();
+    this.assertCommitMutationAllowed(this.registry, entry.libName, entry.commit);
+    if (hasUnknownIntegrityVersion(entry)) {
+      throw new Error(
+        `当前客户端不能添加未知完整性版本: ${entry.libName}/${entry.commit}/` +
+          `${entry.platform}:v${entry.integrityVersion}`
+      );
+    }
     const key = this.getStoreKey(entry.libName, entry.commit, entry.platform);
-    this.registry.stores[key] = entry;
+    const snapshot = structuredClone(entry);
+    this.registry.stores[key] = snapshot;
+    this.reconcileRegistryLibrary(this.registry, snapshot);
   }
 
   /**
@@ -785,16 +1284,39 @@ class RegistryManager {
     this.ensureLoaded();
     const entry = this.registry.stores[key];
     if (entry) {
-      this.registry.stores[key] = { ...entry, ...updates };
+      this.assertCommitMutationAllowed(this.registry, entry.libName, entry.commit);
+      const next = { ...entry, ...updates };
+      if (
+        next.libName !== entry.libName ||
+        next.commit !== entry.commit ||
+        next.platform !== entry.platform
+      ) {
+        throw new Error(`StoreEntry 更新不能改变库版本或平台身份: ${key}`);
+      }
+      if (hasUnknownIntegrityVersion(next)) {
+        throw new Error(
+          `当前客户端不能写入未知完整性版本: ${entry.libName}/${entry.commit}/` +
+            `${entry.platform}:v${next.integrityVersion}`
+        );
+      }
+      const snapshot = structuredClone(next);
+      this.registry.stores[key] = snapshot;
+      this.reconcileRegistryLibrary(this.registry, snapshot);
     }
   }
 
   /**
    * 移除 Store 条目
    */
-  removeStore(key: string): void {
+  removeStore(key: string, options: RegistryMutationAuthorization = {}): void {
     this.ensureLoaded();
+    const entry = this.registry.stores[key];
+    if (!entry) return;
+    this.assertCommitMutationAllowed(this.registry, entry.libName, entry.commit, options);
+    const metadata =
+      this.registry.libraries[this.getLibraryKey(entry.libName, entry.commit)] ?? entry;
     delete this.registry.stores[key];
+    this.reconcileRegistryLibrary(this.registry, metadata, options);
   }
 
   /**
@@ -802,7 +1324,7 @@ class RegistryManager {
    */
   listStores(): StoreEntry[] {
     this.ensureLoaded();
-    return Object.values(this.registry.stores);
+    return structuredClone(Object.values(this.registry.stores));
   }
 
   /**
@@ -878,6 +1400,7 @@ class RegistryManager {
     this.ensureLoaded();
     const entry = this.registry.stores[storeKey];
     if (entry) {
+      this.assertCommitMutationAllowed(this.registry, entry.libName, entry.commit);
       if (!entry.usedBy.includes(projectHash)) {
         entry.usedBy.push(projectHash);
       }
@@ -893,6 +1416,7 @@ class RegistryManager {
     this.ensureLoaded();
     const entry = this.registry.stores[storeKey];
     if (entry) {
+      this.assertCommitMutationAllowed(this.registry, entry.libName, entry.commit);
       entry.usedBy = entry.usedBy.filter((h) => h !== projectHash);
       // 如果变成无引用，记录时间
       if (entry.usedBy.length === 0 && !entry.unlinkedAt) {
@@ -935,10 +1459,11 @@ class RegistryManager {
   ): { added: string[]; removed: string[]; retained: string[] } {
     this.ensureLoaded();
     const expected = new Set(storeKeys);
+    const protectedCommits = getUnknownIntegrityCommitKeys(Object.values(this.registry.stores));
     const missing = [...expected].filter((storeKey) => !this.registry.stores[storeKey]);
     logger.debug(
       `[registry] 项目引用替换开始: project=${projectHash}, expected=${expected.size}, ` +
-      `current=${this.getProjectStoreKeys(projectHash).length}, missing=${missing.join(',') || 'none'}`
+        `current=${this.getProjectStoreKeys(projectHash).length}, missing=${missing.join(',') || 'none'}`
     );
     if (missing.length > 0) {
       throw new Error(`项目引用对应的 Store 条目不存在: ${missing.join(', ')}`);
@@ -947,9 +1472,15 @@ class RegistryManager {
     const added: string[] = [];
     const removed: string[] = [];
     const retained: string[] = [];
+    const protectedStoreKeys: string[] = [];
     for (const [storeKey, entry] of Object.entries(this.registry.stores)) {
       const hasReference = entry.usedBy.includes(projectHash);
       const shouldReference = expected.has(storeKey);
+      if (protectedCommits.has(JSON.stringify([entry.libName, entry.commit]))) {
+        protectedStoreKeys.push(storeKey);
+        if (hasReference) retained.push(storeKey);
+        continue;
+      }
       if (hasReference && shouldReference) {
         retained.push(storeKey);
       } else if (hasReference) {
@@ -963,8 +1494,9 @@ class RegistryManager {
 
     logger.debug(
       `[registry] 项目引用替换完成: project=${projectHash}, expected=${expected.size}, ` +
-      `added=${added.join(',') || 'none'}, removed=${removed.join(',') || 'none'}, ` +
-      `retained=${retained.join(',') || 'none'}, final=${this.getProjectStoreKeys(projectHash).length}`
+        `added=${added.join(',') || 'none'}, removed=${removed.join(',') || 'none'}, ` +
+        `retained=${retained.join(',') || 'none'}, protected=${protectedStoreKeys.join(',') || 'none'}, ` +
+        `final=${this.getProjectStoreKeys(projectHash).length}`
     );
     return { added, removed, retained };
   }
@@ -1005,7 +1537,7 @@ class RegistryManager {
    */
   getLibraryReferences(libKey: string): string[] {
     this.ensureLoaded();
-    return this.registry.libraries[libKey]?.referencedBy ?? [];
+    return [...(this.registry.libraries[libKey]?.referencedBy ?? [])];
   }
 
   // 空间、项目归属和共享收益统计统一由 SpaceService 提供。
@@ -1022,9 +1554,9 @@ class RegistryManager {
   /**
    * 获取原始注册表对象
    */
-  getRaw(): Registry {
+  getRaw(): Readonly<Registry> {
     this.ensureLoaded();
-    return this.registry;
+    return structuredClone(this.registry);
   }
 
   /** 项目事务提交前保存内存状态，Store 导入结果已经包含在该快照中。 */
@@ -1036,10 +1568,14 @@ class RegistryManager {
   /** 文件事务回滚后同步恢复 Registry 内存状态，避免同一进程继续读取未提交引用。 */
   restoreState(snapshot: Registry): void {
     this.ensureLoaded();
-    this.registry = structuredClone(snapshot);
+    const draft = structuredClone(snapshot);
+    this.prepareRegistryDraft(this.registry, draft);
+    this.assertDiskUnknownIntegrityPreserved(this.registry, draft);
+    this.registry = draft;
+    this.persistedRegistry = structuredClone(draft);
     logger.debug(
       `[registry] 内存状态恢复完成: projects=${Object.keys(this.registry.projects).length}, ` +
-      `stores=${Object.keys(this.registry.stores).length}, libraries=${Object.keys(this.registry.libraries).length}`
+        `stores=${Object.keys(this.registry.stores).length}, libraries=${Object.keys(this.registry.libraries).length}`
     );
   }
 
@@ -1059,17 +1595,17 @@ class RegistryManager {
       if (state === 'missing') staleHashes.push(hash);
     }
 
-    logger.debug(
-      `[registry] 过期项目检查完成: missing=${staleHashes.join(',') || 'none'}`
-    );
+    logger.debug(`[registry] 过期项目检查完成: missing=${staleHashes.join(',') || 'none'}`);
 
     return staleHashes;
   }
 
   /** 清理目录明确不存在的项目。 */
-  async cleanStaleProjects(): Promise<string[]> {
+  async cleanStaleProjects(
+    options: { preserveStoreCommits?: ReadonlySet<string> } = {}
+  ): Promise<string[]> {
     const staleHashes = await this.findStaleProjects();
-    for (const hash of staleHashes) this.removeProject(hash);
+    for (const hash of staleHashes) this.removeProject(hash, options);
     logger.debug(
       `[registry] 过期项目清理完成: removed=${staleHashes.join(',') || 'none'}, remaining=${Object.keys(this.registry.projects).length}`
     );
@@ -1081,10 +1617,14 @@ class RegistryManager {
    * 检查所有 StoreEntry.usedBy 中的项目是否还存在
    * @returns 被清理的引用数量
    */
-  async cleanStaleReferences(): Promise<number> {
+  async cleanStaleReferences(
+    options: { preserveStoreCommits?: ReadonlySet<string> } = {}
+  ): Promise<number> {
     this.ensureLoaded();
     let cleaned = 0;
     const projectStates = new Map<string, ProjectPathState>();
+    const protectedCommits = getUnknownIntegrityCommitKeys(Object.values(this.registry.stores));
+    for (const key of options.preserveStoreCommits ?? []) protectedCommits.add(key);
 
     logger.debug(
       `[registry] Store 引用检查开始: stores=${Object.keys(this.registry.stores).length}, projects=${Object.keys(this.registry.projects).length}`
@@ -1092,6 +1632,14 @@ class RegistryManager {
 
     // 清理 stores.usedBy 中的失效引用
     for (const entry of Object.values(this.registry.stores)) {
+      const commitKey = JSON.stringify([entry.libName, entry.commit]);
+      if (protectedCommits.has(commitKey)) {
+        logger.debug(
+          `[registry] Store 引用检查跳过受保护版本: lib=${entry.libName}, ` +
+            `commit=${entry.commit}, platform=${entry.platform}, action=keep-registry`
+        );
+        continue;
+      }
       const validRefs: string[] = [];
 
       for (const projectHash of entry.usedBy) {
@@ -1128,6 +1676,8 @@ class RegistryManager {
 
     // 清理 libraries.referencedBy 中的残留数据（迁移遗留）
     for (const lib of Object.values(this.registry.libraries)) {
+      const commitKey = JSON.stringify([lib.libName, lib.commit]);
+      if (protectedCommits.has(commitKey)) continue;
       if (lib.referencedBy && lib.referencedBy.length > 0) {
         lib.referencedBy = [];
         // 不计入 cleaned，因为这是迁移遗留数据，不是真正的失效引用

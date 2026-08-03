@@ -12,6 +12,7 @@ vi.mock('fs/promises', () => ({
     rm: vi.fn(),
     readdir: vi.fn(),
     realpath: vi.fn(),
+    stat: vi.fn(),
   },
 }));
 
@@ -36,6 +37,7 @@ describe('registry', () => {
     rm: ReturnType<typeof vi.fn>;
     readdir: ReturnType<typeof vi.fn>;
     realpath: ReturnType<typeof vi.fn>;
+    stat: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(async () => {
@@ -51,8 +53,10 @@ describe('registry', () => {
     fsMock.rm.mockReset();
     fsMock.readdir.mockReset();
     fsMock.realpath.mockReset();
+    fsMock.stat.mockReset();
     fsMock.rm.mockResolvedValue(undefined);
     fsMock.readdir.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+    fsMock.stat.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
     fsMock.realpath.mockImplementation(async (target: string) => target);
     fsMock.open.mockResolvedValue({
       writeFile: fsMock.writeFile,
@@ -106,6 +110,95 @@ describe('registry', () => {
       await registry.load();
 
       expect(registry.listProjects()).toHaveLength(1);
+    });
+
+    it('keeps project and Store inputs isolated from caller mutations', async () => {
+      fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+      const project = {
+        path: '/test/project',
+        configPath: '/test/project/codepac-dep.json',
+        lastLinked: '2026-01-01',
+        platforms: ['macOS'],
+        dependencies: [],
+      };
+      const store = {
+        libName: 'mylib',
+        commit: 'commit1',
+        platform: 'macOS',
+        branch: 'main',
+        url: '',
+        size: 10,
+        integrityVersion: 2,
+        usedBy: [] as string[],
+        createdAt: '2026-01-01',
+        lastAccess: '2026-01-01',
+      };
+
+      registry.addProject(project);
+      registry.addStore(store);
+      project.platforms.push('iOS');
+      store.usedBy.push('external-project');
+      store.integrityVersion = 99;
+
+      expect(registry.getProject(registry.hashPath(project.path))?.platforms).toEqual(['macOS']);
+      expect(registry.getStore('mylib:commit1:macOS')).toMatchObject({
+        integrityVersion: 2,
+        usedBy: [],
+      });
+    });
+
+    it('returns isolated snapshots from Registry read APIs', async () => {
+      fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+      registry.addProject({
+        path: '/test/project',
+        configPath: 'codepac-dep.json',
+        lastLinked: '2026-01-01',
+        platforms: ['macOS'],
+        dependencies: [],
+      });
+      registry.addStore({
+        libName: 'mylib',
+        commit: 'commit1',
+        platform: 'macOS',
+        branch: 'main',
+        url: '',
+        size: 10,
+        integrityVersion: 2,
+        usedBy: [],
+        createdAt: '2026-01-01',
+        lastAccess: '2026-01-01',
+      });
+
+      registry.getProject(registry.hashPath('/test/project'))!.platforms.push('iOS');
+      registry.listProjects()[0].dependencies.push({
+        libName: 'other',
+        commit: 'other',
+        platform: 'iOS',
+        linkedPath: '3rdparty/other',
+      });
+      registry.getStore('mylib:commit1:macOS')!.integrityVersion = 99;
+      registry.listStores()[0].usedBy.push('external-project');
+      registry.getLibrary('mylib:commit1')!.platforms.push('iOS');
+      registry.listLibraries()[0].size = 999;
+
+      expect(registry.getProject(registry.hashPath('/test/project'))).toMatchObject({
+        platforms: ['macOS'],
+        dependencies: [],
+      });
+      expect(registry.getStore('mylib:commit1:macOS')).toMatchObject({
+        integrityVersion: 2,
+        usedBy: [],
+      });
+      expect(registry.getLibrary('mylib:commit1')).toMatchObject({
+        platforms: ['macOS'],
+        size: 10,
+      });
     });
 
     it('should preserve a malformed Registry file and stop loading', async () => {
@@ -238,6 +331,228 @@ describe('registry', () => {
       expect(fsMock.rename).toHaveBeenCalled();
     });
 
+    it('should preserve legacy references when the commit contains an unknown integrity version', async () => {
+      const existingRegistry = {
+        version: '1.0.0',
+        projects: {
+          project1: {
+            path: '/test',
+            configPath: '3rdparty/codepac-dep.json',
+            lastLinked: '2026-01-01',
+            platforms: ['macOS'],
+            dependencies: [],
+          },
+        },
+        libraries: {
+          'mylib:commit1': {
+            libName: 'mylib',
+            commit: 'commit1',
+            branch: 'main',
+            url: 'https://example.com/mylib.git',
+            platforms: ['macOS', 'iOS'],
+            size: 2048,
+            referencedBy: ['project1'],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+          },
+        },
+        stores: {
+          'mylib:commit1:macOS': {
+            libName: 'mylib',
+            commit: 'commit1',
+            platform: 'macOS',
+            branch: 'main',
+            url: 'https://example.com/mylib.git',
+            size: 1024,
+            usedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+          },
+          'mylib:commit1:iOS': {
+            libName: 'mylib',
+            commit: 'commit1',
+            platform: 'iOS',
+            branch: 'main',
+            url: 'https://example.com/mylib.git',
+            size: 1024,
+            usedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+            integrityVersion: 99,
+          },
+        },
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(existingRegistry));
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      expect(registry.getLibrary('mylib:commit1')?.referencedBy).toEqual(['project1']);
+      expect(registry.getStore('mylib:commit1:macOS')?.usedBy).toEqual([]);
+      expect(registry.getStore('mylib:commit1:iOS')?.usedBy).toEqual([]);
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('should not register an existing shared directory for an unknown integrity version', async () => {
+      const sharedPath = '/mock/store/mylib/commit1/_shared';
+      const existingRegistry = {
+        version: '1.0.0',
+        projects: {},
+        libraries: {},
+        stores: {
+          'mylib:commit1:macOS': {
+            libName: 'mylib',
+            commit: 'commit1',
+            platform: 'macOS',
+            branch: 'main',
+            url: 'https://example.com/mylib.git',
+            size: 1024,
+            usedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+            integrityVersion: 99,
+          },
+        },
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(existingRegistry));
+      fsMock.stat.mockImplementation(async (target: string) => ({
+        isDirectory: () => target === sharedPath,
+        size: 4,
+      }));
+      fsMock.readdir.mockImplementation(
+        async (target: string, options?: { withFileTypes?: boolean }) => {
+          if (target !== sharedPath) {
+            throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+          }
+          if (options?.withFileTypes) {
+            return [{ name: 'payload.bin', isDirectory: () => false, isFile: () => true }];
+          }
+          return ['payload.bin'];
+        }
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      expect(registry.getStore('mylib:commit1:_shared')).toBeUndefined();
+      expect(fsMock.stat).not.toHaveBeenCalledWith(sharedPath);
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('should reconcile library size after migrating an existing shared directory', async () => {
+      const sharedPath = '/mock/store/mylib/commit1/_shared';
+      const payloadPath = `${sharedPath}/payload.bin`;
+      const existingRegistry = {
+        version: '1.0.0',
+        projects: {},
+        libraries: {
+          'mylib:commit1': {
+            libName: 'mylib',
+            commit: 'commit1',
+            branch: 'main',
+            url: 'https://example.com/mylib.git',
+            platforms: ['macOS'],
+            size: 1024,
+            isGeneral: false,
+            referencedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-02-01',
+          },
+        },
+        stores: {
+          'mylib:commit1:macOS': {
+            libName: 'mylib',
+            commit: 'commit1',
+            platform: 'macOS',
+            branch: 'main',
+            url: 'https://example.com/mylib.git',
+            size: 1024,
+            usedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-02-01',
+          },
+        },
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(existingRegistry));
+      fsMock.stat.mockImplementation(async (target: string) => {
+        if (target === sharedPath) {
+          return { isDirectory: () => true, size: 0 };
+        }
+        if (target === payloadPath) {
+          return { isDirectory: () => false, size: 256 };
+        }
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      });
+      fsMock.readdir.mockImplementation(
+        async (target: string, options?: { withFileTypes?: boolean }) => {
+          if (target !== sharedPath) {
+            throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+          }
+          if (options?.withFileTypes) {
+            return [{ name: 'payload.bin', isDirectory: () => false, isFile: () => true }];
+          }
+          return ['payload.bin'];
+        }
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      expect(registry.getStore('mylib:commit1:_shared')?.size).toBe(256);
+      expect(registry.getLibrary('mylib:commit1')).toMatchObject({
+        platforms: ['macOS'],
+        size: 1280,
+        isGeneral: false,
+        createdAt: '2026-01-01',
+        lastAccess: '2026-02-01',
+      });
+      expect(fsMock.rename).toHaveBeenCalled();
+    });
+
+    it('should stop shared migration when the directory cannot be inspected', async () => {
+      const sharedPath = '/mock/store/mylib/commit1/_shared';
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {
+            'mylib:commit1:macOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 1024,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+        })
+      );
+      fsMock.stat.mockRejectedValue(
+        Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      );
+      const logger = await import('../../src/utils/logger.js');
+      const errorSpy = vi.spyOn(logger, 'error');
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+
+      await expect(registry.load()).rejects.toMatchObject({ code: 'EACCES' });
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `[registry] shared 迁移访问失败: lib=mylib, commit=commit1, path=${sharedPath}, ` +
+            'code=EACCES, message=permission denied, action=stop-before-registry-save'
+        )
+      );
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
     it('should save registry', async () => {
       fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
       fsMock.writeFile.mockResolvedValue(undefined);
@@ -288,6 +603,186 @@ describe('registry', () => {
       ).rejects.toThrow('rename failed');
 
       expect(registry.getStore('mylib:commit1:macOS')?.size).toBe(10);
+    });
+
+    it('protects an unknown-version commit across every ordinary Registry mutation API', async () => {
+      const unknownRegistry = {
+        version: '1.0.0',
+        projects: {},
+        libraries: {
+          'futurelib:futurecommit': {
+            libName: 'futurelib',
+            commit: 'futurecommit',
+            branch: 'future',
+            url: '',
+            platforms: ['macOS'],
+            size: 1000,
+            isGeneral: false,
+            referencedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+          },
+        },
+        stores: {
+          'futurelib:futurecommit:macOS': {
+            libName: 'futurelib',
+            commit: 'futurecommit',
+            platform: 'macOS',
+            branch: 'future',
+            url: '',
+            size: 1000,
+            integrityVersion: 99,
+            usedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+          },
+        },
+        manualUnavailablePlatforms: {},
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(unknownRegistry));
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      const unknownStoreKey = 'futurelib:futurecommit:macOS';
+      const unknownLibraryKey = 'futurelib:futurecommit';
+      const newPlatform = {
+        ...unknownRegistry.stores[unknownStoreKey],
+        platform: 'iOS',
+        integrityVersion: 2,
+      };
+
+      expect(() => registry.addStore(newPlatform)).toThrow('整个库版本已保留');
+      expect(() => registry.updateStore(unknownStoreKey, { size: 2000 })).toThrow(
+        '整个库版本已保留'
+      );
+      expect(() => registry.removeStore(unknownStoreKey)).toThrow('整个库版本已保留');
+      expect(() => registry.addStoreReference(unknownStoreKey, 'project-a')).toThrow(
+        '整个库版本已保留'
+      );
+      expect(() => registry.removeStoreReference(unknownStoreKey, 'project-a')).toThrow(
+        '整个库版本已保留'
+      );
+      expect(() => registry.updateLibrary(unknownLibraryKey, { lastAccess: '2026-02-01' })).toThrow(
+        '整个库版本已保留'
+      );
+      expect(() => registry.removeLibrary(unknownLibraryKey)).toThrow('整个库版本已保留');
+      await expect(
+        registry.mutateAtomically((draft) => {
+          draft.stores[unknownStoreKey].size = 2000;
+        })
+      ).rejects.toThrow('整个库版本已保留');
+      await expect(registry.mergeImportedStoresAtomically([newPlatform], [])).rejects.toThrow(
+        '整个库版本已保留'
+      );
+      expect(registry.getRaw()).toEqual(unknownRegistry);
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('allows explicit reset authorization to remove an unknown-version commit', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {
+            'futurelib:futurecommit': {
+              libName: 'futurelib',
+              commit: 'futurecommit',
+              branch: 'future',
+              url: '',
+              platforms: ['macOS'],
+              size: 1000,
+              isGeneral: false,
+              referencedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+          stores: {
+            'futurelib:futurecommit:macOS': {
+              libName: 'futurelib',
+              commit: 'futurecommit',
+              platform: 'macOS',
+              branch: 'future',
+              url: '',
+              size: 1000,
+              integrityVersion: 99,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+          manualUnavailablePlatforms: {},
+        })
+      );
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+
+      registry.removeStore('futurelib:futurecommit:macOS', {
+        reason: 'reset',
+        allowUnknownIntegrityVersion: true,
+      });
+
+      expect(registry.getStore('futurelib:futurecommit:macOS')).toBeUndefined();
+      expect(registry.getLibrary('futurelib:futurecommit')).toBeUndefined();
+    });
+
+    it('stops saving when the locked disk Registry gains an unknown-version commit', async () => {
+      const initialRegistry = {
+        version: '1.0.0',
+        projects: {},
+        libraries: {},
+        stores: {},
+        manualUnavailablePlatforms: {},
+      };
+      const futureDiskRegistry = {
+        ...initialRegistry,
+        libraries: {
+          'futurelib:futurecommit': {
+            libName: 'futurelib',
+            commit: 'futurecommit',
+            branch: 'future',
+            url: '',
+            platforms: ['macOS'],
+            size: 1000,
+            isGeneral: false,
+            referencedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+          },
+        },
+        stores: {
+          'futurelib:futurecommit:macOS': {
+            libName: 'futurelib',
+            commit: 'futurecommit',
+            platform: 'macOS',
+            branch: 'future',
+            url: '',
+            size: 1000,
+            integrityVersion: 99,
+            usedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-01',
+          },
+        },
+      };
+      fsMock.readFile
+        .mockResolvedValueOnce(JSON.stringify(initialRegistry))
+        .mockResolvedValueOnce(JSON.stringify(futureDiskRegistry));
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      registry.addProject({
+        path: '/pending-project',
+        configPath: 'codepac-dep.json',
+        lastLinked: '2026-01-01',
+        dependencies: [],
+      });
+
+      await expect(registry.save()).rejects.toThrow(
+        '磁盘 Registry 中的未知完整性版本在操作期间发生变化'
+      );
+      expect(fsMock.rename).not.toHaveBeenCalled();
     });
 
     it('persists imported stores and libraries without saving pending project changes', async () => {
@@ -354,6 +849,194 @@ describe('registry', () => {
         referencedBy: [],
       });
       expect(registry.getProjectByPath('/pending-project')).toBeDefined();
+    });
+
+    it('原子恢复 Store 替换的旧平台登记和库级容量', async () => {
+      const diskRegistry = {
+        version: '1.0.0',
+        projects: {},
+        libraries: {
+          'mylib:commit1': {
+            libName: 'mylib',
+            commit: 'commit1',
+            branch: 'main',
+            url: '',
+            platforms: ['macOS'],
+            size: 99,
+            isGeneral: false,
+            referencedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-02-01',
+          },
+        },
+        stores: {
+          'mylib:commit1:macOS': {
+            libName: 'mylib',
+            commit: 'commit1',
+            platform: 'macOS',
+            branch: 'main',
+            url: '',
+            size: 99,
+            integrityVersion: 2,
+            fileCount: 2,
+            nodeCount: 2,
+            contentHash: 'new',
+            usedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-02-01',
+          },
+        },
+        manualUnavailablePlatforms: {},
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(diskRegistry));
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      await registry.restoreStoreReplacementAtomically(
+        [
+          {
+            ...diskRegistry.stores['mylib:commit1:macOS'],
+            size: 41,
+            integrityVersion: undefined,
+            fileCount: 1,
+            nodeCount: undefined,
+            contentHash: 'old',
+            lastAccess: '2026-01-01',
+          },
+        ],
+        {
+          ...diskRegistry.libraries['mylib:commit1'],
+          size: 41,
+          lastAccess: '2026-01-01',
+        }
+      );
+
+      expect(registry.getStore('mylib:commit1:macOS')).toMatchObject({
+        size: 41,
+        integrityVersion: undefined,
+        contentHash: 'old',
+      });
+      expect(registry.getLibrary('mylib:commit1')).toMatchObject({
+        size: 41,
+        lastAccess: '2026-01-01',
+      });
+    });
+
+    it('原子恢复 Store 替换时严格还原缺失的库级登记', async () => {
+      const diskRegistry = {
+        version: '1.0.0',
+        projects: {},
+        libraries: {
+          'mylib:commit1': {
+            libName: 'mylib',
+            commit: 'commit1',
+            branch: 'main',
+            url: '',
+            platforms: ['macOS'],
+            size: 99,
+            isGeneral: false,
+            referencedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-02-01',
+          },
+        },
+        stores: {
+          'mylib:commit1:macOS': {
+            libName: 'mylib',
+            commit: 'commit1',
+            platform: 'macOS',
+            branch: 'main',
+            url: '',
+            size: 99,
+            integrityVersion: 2,
+            fileCount: 2,
+            nodeCount: 2,
+            contentHash: 'new',
+            usedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-02-01',
+          },
+        },
+        manualUnavailablePlatforms: {},
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(diskRegistry));
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      await registry.restoreStoreReplacementAtomically(
+        [{
+          ...diskRegistry.stores['mylib:commit1:macOS'],
+          size: 41,
+          integrityVersion: undefined,
+          fileCount: 1,
+          nodeCount: undefined,
+          contentHash: 'old',
+          lastAccess: '2026-01-01',
+        }],
+        null
+      );
+
+      expect(registry.getStore('mylib:commit1:macOS')).toMatchObject({
+        size: 41,
+        integrityVersion: undefined,
+        contentHash: 'old',
+      });
+      expect(registry.getLibrary('mylib:commit1')).toBeUndefined();
+      const persistedCall = fsMock.writeFile.mock.calls.at(-1);
+      const persisted = JSON.parse(String(persistedCall?.[0]));
+      expect(persisted.libraries['mylib:commit1']).toBeUndefined();
+    });
+
+    it('keeps normal import metadata replacement semantics while preserving references', async () => {
+      const existingStore = {
+        libName: 'mylib',
+        commit: 'commit1',
+        platform: 'macOS',
+        branch: 'old-branch',
+        url: 'https://old.test/mylib.git',
+        size: 10,
+        usedBy: ['project-a'],
+        createdAt: '2025-01-01',
+        lastAccess: '2025-01-02',
+      };
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: { 'mylib:commit1:macOS': existingStore },
+          manualUnavailablePlatforms: {},
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      await registry.mergeImportedStoresAtomically(
+        [
+          {
+            ...existingStore,
+            branch: 'new-branch',
+            url: 'https://new.test/mylib.git',
+            size: 20,
+            usedBy: [],
+            createdAt: '2026-01-01',
+            lastAccess: '2026-01-02',
+          },
+        ],
+        []
+      );
+
+      expect(registry.getStore('mylib:commit1:macOS')).toMatchObject({
+        branch: 'new-branch',
+        url: 'https://new.test/mylib.git',
+        size: 20,
+        usedBy: ['project-a'],
+        createdAt: '2025-01-01',
+        lastAccess: '2026-01-02',
+      });
     });
 
     it('merges imported stores into registry data that predates reference arrays', async () => {
@@ -534,6 +1217,363 @@ describe('registry', () => {
       });
     });
 
+    it('syncs linked library metadata from all Store entries and counts shared once', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {
+            'mylib:commit1': {
+              libName: 'mylib',
+              commit: 'commit1',
+              branch: 'main',
+              url: '',
+              platforms: ['macOS'],
+              size: 10,
+              isGeneral: false,
+              referencedBy: ['project-a'],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+          stores: {
+            'mylib:commit1:macOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 10,
+              usedBy: ['project-a'],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+            'mylib:commit1:iOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'iOS',
+              branch: 'main',
+              url: '',
+              size: 20,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+            'mylib:commit1:_shared': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: '_shared',
+              branch: 'main',
+              url: '',
+              size: 3,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+          manualUnavailablePlatforms: {},
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+
+      const library = registry.syncLibraryFromStores({
+        libName: 'mylib',
+        commit: 'commit1',
+        branch: 'main',
+        url: '',
+      });
+
+      expect(library).toMatchObject({
+        platforms: ['iOS', 'macOS'],
+        size: 33,
+        isGeneral: false,
+        referencedBy: ['project-a'],
+        createdAt: '2026-01-01',
+      });
+      expect(registry.getLibrary('mylib:commit1')).toEqual(library);
+    });
+
+    it('preserves library metadata when any Store entry uses an unknown integrity version', async () => {
+      const originalLibrary = {
+        libName: 'mylib',
+        commit: 'commit1',
+        branch: 'future',
+        url: 'future-url',
+        platforms: ['future-platform'],
+        size: 9876,
+        isGeneral: false,
+        referencedBy: ['project-a'],
+        createdAt: '2026-01-01',
+        lastAccess: '2026-01-02',
+      };
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: { 'mylib:commit1': originalLibrary },
+          stores: {
+            'mylib:commit1:macOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 10,
+              integrityVersion: 99,
+              usedBy: ['project-a'],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+          manualUnavailablePlatforms: {},
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+
+      const library = registry.syncLibraryFromStores({
+        libName: 'mylib',
+        commit: 'commit1',
+        branch: 'main',
+        url: 'current-url',
+      });
+
+      expect(library).toEqual(originalLibrary);
+      expect(registry.getLibrary('mylib:commit1')).toEqual(originalLibrary);
+    });
+
+    it('previews General to platform conversion after removing the old General entry', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {
+            'mylib:commit1': {
+              libName: 'mylib',
+              commit: 'commit1',
+              branch: 'main',
+              url: '',
+              platforms: ['general'],
+              size: 30,
+              isGeneral: true,
+              referencedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+          stores: {
+            'mylib:commit1:general': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'general',
+              branch: 'main',
+              url: '',
+              size: 30,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+          manualUnavailablePlatforms: {},
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      const makeEntry = (platform: string, size: number) => ({
+        libName: 'mylib',
+        commit: 'commit1',
+        platform,
+        branch: 'main',
+        url: '',
+        size,
+        usedBy: [],
+        createdAt: '2026-02-01',
+        lastAccess: '2026-02-01',
+      });
+
+      const preview = registry.previewLibraryFromStores(
+        { libName: 'mylib', commit: 'commit1', branch: 'main', url: '' },
+        [makeEntry('macOS', 10), makeEntry('_shared', 3)],
+        ['mylib:commit1:general']
+      );
+
+      expect(preview).toMatchObject({
+        platforms: ['macOS'],
+        size: 13,
+        isGeneral: false,
+        createdAt: '2026-01-01',
+      });
+    });
+
+    it('previews platform to General conversion from the post-removal Store set', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {
+            'mylib:commit1': {
+              libName: 'mylib',
+              commit: 'commit1',
+              branch: 'main',
+              url: '',
+              platforms: ['iOS', 'macOS'],
+              size: 33,
+              isGeneral: false,
+              referencedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+          stores: {
+            'mylib:commit1:macOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 10,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+            'mylib:commit1:iOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'iOS',
+              branch: 'main',
+              url: '',
+              size: 20,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+            'mylib:commit1:_shared': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: '_shared',
+              branch: 'main',
+              url: '',
+              size: 3,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+          manualUnavailablePlatforms: {},
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      const generalEntry = {
+        libName: 'mylib',
+        commit: 'commit1',
+        platform: 'general',
+        branch: 'main',
+        url: '',
+        size: 25,
+        usedBy: [],
+        createdAt: '2026-02-01',
+        lastAccess: '2026-02-01',
+      };
+
+      const preview = registry.previewLibraryFromStores(
+        { libName: 'mylib', commit: 'commit1', branch: 'main', url: '' },
+        [generalEntry],
+        ['mylib:commit1:macOS', 'mylib:commit1:iOS', 'mylib:commit1:_shared']
+      );
+
+      expect(preview).toMatchObject({
+        platforms: ['general'],
+        size: 25,
+        isGeneral: true,
+        createdAt: '2026-01-01',
+      });
+    });
+
+    it('reconciles a library after one platform Store entry is removed', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {
+            'mylib:commit1': {
+              libName: 'mylib',
+              commit: 'commit1',
+              branch: 'main',
+              url: '',
+              platforms: ['iOS', 'macOS'],
+              size: 33,
+              isGeneral: false,
+              referencedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-02',
+            },
+          },
+          stores: {
+            'mylib:commit1:macOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 10,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-02',
+            },
+            'mylib:commit1:iOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'iOS',
+              branch: 'main',
+              url: '',
+              size: 20,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-02',
+            },
+            'mylib:commit1:_shared': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: '_shared',
+              branch: 'main',
+              url: '',
+              size: 3,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-02',
+            },
+          },
+          manualUnavailablePlatforms: {},
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load({ migrate: false });
+      registry.removeStore('mylib:commit1:iOS');
+      const existing = registry.getLibrary('mylib:commit1')!;
+
+      const reconciled = registry.reconcileLibraryFromStores(existing);
+
+      expect(reconciled).toMatchObject({
+        platforms: ['macOS'],
+        size: 13,
+        isGeneral: false,
+        lastAccess: '2026-01-02',
+      });
+      expect(registry.getLibrary('mylib:commit1')).toEqual(reconciled);
+    });
+
     describe('hashPath', () => {
       it('should generate consistent hash for same path', async () => {
         fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
@@ -684,22 +1724,40 @@ describe('registry', () => {
         const registry = getRegistry();
         await registry.load();
 
-        const library = {
+        registry.addStore({
+          libName: 'mylib',
+          commit: 'abc123',
+          platform: 'macOS',
+          branch: 'main',
+          url: 'https://github.com/test/mylib.git',
+          size: 1000,
+          usedBy: [],
+          createdAt: '2026-01-05',
+          lastAccess: '2026-01-05',
+        });
+        const metadata = {
           libName: 'mylib',
           commit: 'abc123',
           branch: 'main',
           url: 'https://github.com/test/mylib.git',
-          platforms: ['mac'],
-          size: 1000,
+          platforms: ['wrong-platform'],
+          size: 9999,
+          isGeneral: true,
           referencedBy: [],
           createdAt: '2026-01-05',
           lastAccess: '2026-01-05',
         };
-        registry.addLibrary(library);
+        registry.addLibrary(metadata);
 
         const key = registry.getLibraryKey('mylib', 'abc123');
         const retrieved = registry.getLibrary(key);
-        expect(retrieved).toEqual(library);
+        expect(retrieved).toMatchObject({
+          libName: 'mylib',
+          commit: 'abc123',
+          platforms: ['macOS'],
+          size: 1000,
+          isGeneral: false,
+        });
       });
 
       it('should update library', async () => {
@@ -709,23 +1767,33 @@ describe('registry', () => {
         const registry = getRegistry();
         await registry.load();
 
-        registry.addLibrary({
+        registry.addStore({
           libName: 'mylib',
           commit: 'abc123',
+          platform: 'macOS',
           branch: 'main',
           url: 'https://github.com/test/mylib.git',
-          platforms: ['mac'],
           size: 1000,
-          referencedBy: [],
+          usedBy: [],
           createdAt: '2026-01-05',
           lastAccess: '2026-01-05',
         });
 
         const key = registry.getLibraryKey('mylib', 'abc123');
-        registry.updateLibrary(key, { size: 2000 });
+        registry.updateLibrary(key, {
+          size: 2000,
+          platforms: ['wasm'],
+          isGeneral: true,
+          lastAccess: '2026-01-06',
+        });
 
         const updated = registry.getLibrary(key);
-        expect(updated?.size).toBe(2000);
+        expect(updated).toMatchObject({
+          size: 1000,
+          platforms: ['macOS'],
+          isGeneral: false,
+          lastAccess: '2026-01-06',
+        });
       });
 
       it('should remove library', async () => {
@@ -740,8 +1808,9 @@ describe('registry', () => {
           commit: 'abc123',
           branch: 'main',
           url: 'https://github.com/test/mylib.git',
-          platforms: ['mac'],
-          size: 1000,
+          platforms: [],
+          size: 0,
+          isGeneral: false,
           referencedBy: [],
           createdAt: '2026-01-05',
           lastAccess: '2026-01-05',
@@ -760,25 +1829,25 @@ describe('registry', () => {
         const registry = getRegistry();
         await registry.load();
 
-        registry.addLibrary({
+        registry.addStore({
           libName: 'lib1',
           commit: 'abc',
+          platform: 'macOS',
           branch: 'main',
           url: 'https://github.com/test/lib1.git',
-          platforms: ['mac'],
           size: 1000,
-          referencedBy: [],
+          usedBy: [],
           createdAt: '2026-01-05',
           lastAccess: '2026-01-05',
         });
-        registry.addLibrary({
+        registry.addStore({
           libName: 'lib2',
           commit: 'def',
+          platform: 'macOS',
           branch: 'main',
           url: 'https://github.com/test/lib2.git',
-          platforms: ['mac'],
           size: 2000,
-          referencedBy: [],
+          usedBy: [],
           createdAt: '2026-01-05',
           lastAccess: '2026-01-05',
         });
@@ -884,8 +1953,9 @@ describe('registry', () => {
           commit: 'abc',
           branch: 'main',
           url: 'https://github.com/test/referenced.git',
-          platforms: ['mac'],
-          size: 1000,
+          platforms: [],
+          size: 0,
+          isGeneral: false,
           referencedBy: ['project-1'],
           createdAt: '2026-01-05',
           lastAccess: '2026-01-05',
@@ -895,8 +1965,9 @@ describe('registry', () => {
           commit: 'def',
           branch: 'main',
           url: 'https://github.com/test/unreferenced.git',
-          platforms: ['mac'],
-          size: 2000,
+          platforms: [],
+          size: 0,
+          isGeneral: false,
           referencedBy: [],
           createdAt: '2026-01-05',
           lastAccess: '2026-01-05',
@@ -915,19 +1986,6 @@ describe('registry', () => {
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
         await registry.load();
-
-        // Add library
-        registry.addLibrary({
-          libName: 'mylib',
-          commit: 'abc123',
-          branch: 'main',
-          url: 'https://github.com/test/mylib.git',
-          platforms: ['macOS'],
-          size: 1000,
-          referencedBy: [],
-          createdAt: '2026-01-05',
-          lastAccess: '2026-01-05',
-        });
 
         // Add StoreEntry (new API)
         const storeKey = registry.getStoreKey('mylib', 'abc123', 'macOS');
@@ -974,6 +2032,50 @@ describe('registry', () => {
         expect(registry.getProject(projectHash)).toBeUndefined();
         // Verify StoreEntry reference removed (new behavior)
         expect(registry.getStore(storeKey)?.usedBy).not.toContain(projectHash);
+      });
+
+      it('移除项目时默认保留未知完整性版本的引用', async () => {
+        const projectPath = '/test/future-project';
+        const projectHash = 'future-project-hash';
+        fsMock.readFile.mockResolvedValue(
+          JSON.stringify({
+            version: '1.0.0',
+            projects: {
+              [projectHash]: {
+                path: projectPath,
+                configPath: '3rdparty/codepac-dep.json',
+                lastLinked: '2026-01-05',
+                dependencies: [],
+              },
+            },
+            libraries: {},
+            stores: {
+              'futurelib:futurecommit:macOS': {
+                libName: 'futurelib',
+                commit: 'futurecommit',
+                platform: 'macOS',
+                branch: 'main',
+                url: 'https://github.com/test/futurelib.git',
+                size: 1000,
+                integrityVersion: 99,
+                usedBy: [projectHash],
+                createdAt: '2026-01-05',
+                lastAccess: '2026-01-05',
+              },
+            },
+            manualUnavailablePlatforms: {},
+          })
+        );
+
+        const { getRegistry } = await import('../../src/core/registry.js');
+        const registry = getRegistry();
+        await registry.load({ migrate: false });
+        const storeKey = registry.getStoreKey('futurelib', 'futurecommit', 'macOS');
+
+        registry.removeProject(projectHash);
+
+        expect(registry.getProject(projectHash)).toBeUndefined();
+        expect(registry.getStore(storeKey)?.usedBy).toEqual([projectHash]);
       });
     });
 
@@ -1356,6 +2458,58 @@ describe('registry', () => {
         expect(registry.getProjectStoreKeys(projectHash)).toEqual([wasmKey]);
       });
 
+      it('替换项目引用时保留未知完整性版本的原引用状态', async () => {
+        const projectHash = 'project-hash-future';
+        fsMock.readFile.mockResolvedValue(
+          JSON.stringify({
+            version: '1.0.0',
+            projects: {},
+            libraries: {},
+            stores: {
+              'futurelib:futurecommit:macOS': {
+                libName: 'futurelib',
+                commit: 'futurecommit',
+                platform: 'macOS',
+                branch: 'main',
+                url: '',
+                size: 1000,
+                integrityVersion: 99,
+                usedBy: [projectHash],
+                createdAt: '2026-01-05',
+                lastAccess: '2026-01-05',
+              },
+            },
+            manualUnavailablePlatforms: {},
+          })
+        );
+
+        const { getRegistry } = await import('../../src/core/registry.js');
+        const registry = getRegistry();
+        await registry.load({ migrate: false });
+        const futureKey = registry.getStoreKey('futurelib', 'futurecommit', 'macOS');
+        const currentKey = registry.getStoreKey('currentlib', 'currentcommit', 'macOS');
+        registry.addStore({
+          libName: 'currentlib',
+          commit: 'currentcommit',
+          platform: 'macOS',
+          branch: 'main',
+          url: '',
+          size: 1000,
+          integrityVersion: 2,
+          usedBy: [],
+          createdAt: '2026-01-05',
+          lastAccess: '2026-01-05',
+        });
+
+        const result = registry.replaceProjectReferences(projectHash, [currentKey]);
+
+        expect(result.added).toEqual([currentKey]);
+        expect(result.removed).toEqual([]);
+        expect(result.retained).toEqual([futureKey]);
+        expect(registry.getStore(futureKey)?.usedBy).toEqual([projectHash]);
+        expect(registry.getStore(futureKey)?.unlinkedAt).toBeUndefined();
+      });
+
       it('does not change references when a desired Store entry is missing', async () => {
         fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
@@ -1375,9 +2529,9 @@ describe('registry', () => {
           lastAccess: '2026-01-05',
         });
 
-        expect(() =>
-          registry.replaceProjectReferences(projectHash, ['mylib:abc123:wasm'])
-        ).toThrow('项目引用对应的 Store 条目不存在');
+        expect(() => registry.replaceProjectReferences(projectHash, ['mylib:abc123:wasm'])).toThrow(
+          '项目引用对应的 Store 条目不存在'
+        );
         expect(registry.getProjectStoreKeys(projectHash)).toEqual(['mylib:abc123:macOS']);
       });
 
@@ -1518,6 +2672,35 @@ describe('registry', () => {
         const entry = registry.getStore('libA:commit-a:wasm');
         expect(entry?.usedBy).toEqual([]);
         expect(entry?.unlinkedAt).toEqual(expect.any(Number));
+      });
+
+      it('removes a stale project while preserving an explicitly protected Store commit', async () => {
+        const { registry, projectHash } = await createReferencedProject();
+        fsMock.access.mockRejectedValueOnce(
+          Object.assign(new Error('directory not found'), { code: 'ENOENT' })
+        );
+        const preserveStoreCommits = new Set([JSON.stringify(['libA', 'commit-a'])]);
+
+        await expect(registry.cleanStaleProjects({ preserveStoreCommits })).resolves.toEqual([
+          projectHash,
+        ]);
+
+        expect(registry.getProject(projectHash)).toBeUndefined();
+        expect(registry.getStore('libA:commit-a:wasm')?.usedBy).toEqual([projectHash]);
+        expect(registry.getStore('libA:commit-a:wasm')?.unlinkedAt).toBeUndefined();
+      });
+
+      it('preserves an explicitly protected Store commit during stale reference cleanup', async () => {
+        const { registry, projectHash } = await createReferencedProject();
+        fsMock.access.mockRejectedValueOnce(
+          Object.assign(new Error('not a directory'), { code: 'ENOTDIR' })
+        );
+        const preserveStoreCommits = new Set([JSON.stringify(['libA', 'commit-a'])]);
+
+        await expect(registry.cleanStaleReferences({ preserveStoreCommits })).resolves.toBe(0);
+
+        expect(registry.getStore('libA:commit-a:wasm')?.usedBy).toEqual([projectHash]);
+        expect(registry.getStore('libA:commit-a:wasm')?.unlinkedAt).toBeUndefined();
       });
     });
   });

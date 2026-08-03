@@ -167,6 +167,8 @@ export interface BuildCleanupPlanRequest {
   selections: CleanupSelection[];
   requireUnreferenced: boolean;
   allowUnknownContent?: boolean;
+  /** 仅 reset 的显式整版本重置可删除未知完整性版本。 */
+  allowUnknownIntegrityVersion?: boolean;
   /** 保持所选平台的目录边界，不将全部平台自动提升为整版本删除。 */
   preservePlatformBoundaries?: boolean;
 }
@@ -192,6 +194,8 @@ export interface CleanupPlan {
   id: string;
   storePath: string;
   reason: CleanupReason;
+  /** 仅 reset 在用户明确确认后可携带，用于执行和中断恢复时复核删除授权。 */
+  allowUnknownIntegrityVersion: boolean;
   createdAt: number;
   groups: CleanupGroupPlan[];
   expectedRelease: SpaceAmount;
@@ -267,6 +271,11 @@ export interface SpaceCalibrationPlan {
   snapshotId: string;
   createdAt: number;
   actions: CalibrationAction[];
+  /** 当前客户端无法理解其完整性记录，整个库版本保持只读。 */
+  protectedIntegrity: Array<{
+    id: StoreCommitId;
+    entries: Array<{ platform: string; integrityVersion: number }>;
+  }>;
   unregistered: {
     targets: CalibrationUnregisteredTarget[];
     totalCount: number;

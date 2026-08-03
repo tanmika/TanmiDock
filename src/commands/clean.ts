@@ -6,6 +6,7 @@ import { ensureInitialized } from '../core/guard.js';
 import { getRegistry } from '../core/registry.js';
 import * as config from '../core/config.js';
 import { SpaceService } from '../core/space/service.js';
+import { getUnknownIntegrityCommitKeys } from '../core/store-integrity.js';
 import { buildUnreferencedSelectionSummary } from '../core/space/cleanup-selection.js';
 import type {
   CleanupCandidate,
@@ -264,8 +265,13 @@ export async function cleanLibraries(options: CleanOptions): Promise<void> {
     const staleProjectCount = (await registry.findStaleProjects()).length;
     if (staleProjectCount > 0) info(`将清理 ${staleProjectCount} 个无效项目记录`);
   } else {
-    const staleHashes = await registry.cleanStaleProjects();
-    const staleRefs = await registry.cleanStaleReferences();
+    const preserveStoreCommits = getUnknownIntegrityCommitKeys(registry.listStores());
+    debug(
+      `[clean] 失效引用清理开始: protectedCommits=${preserveStoreCommits.size}, ` +
+      `action=preserve-unknown-integrity-registry`
+    );
+    const staleHashes = await registry.cleanStaleProjects({ preserveStoreCommits });
+    const staleRefs = await registry.cleanStaleReferences({ preserveStoreCommits });
     if (staleHashes.length > 0) info(`清理了 ${staleHashes.length} 个无效项目记录`);
     if (staleRefs > 0) info(`清理了 ${staleRefs} 个失效引用`);
     if (staleHashes.length > 0 || staleRefs > 0) await registry.save();

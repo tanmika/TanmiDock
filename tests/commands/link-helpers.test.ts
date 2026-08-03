@@ -97,6 +97,7 @@ vi.mock('../../src/utils/disk.js', () => ({
   checkDiskSpace: vi.fn(),
 }));
 vi.mock('../../src/utils/fs-utils.js', () => ({
+  CURRENT_INTEGRITY_VERSION: 2,
   getDirSize: vi.fn(),
   getDirectoryIntegrity: vi.fn(),
   isPathMissingError: vi.fn(
@@ -338,7 +339,61 @@ describe('link helpers', () => {
   });
 
   describe('verifyExistingPlatforms', () => {
-    it('should require repair when StoreEntry has no fileCount', async () => {
+    it('should protect the whole commit before repairing a requested platform', async () => {
+      const stores = {
+        'mylib:abc123:macOS': {
+          libName: 'mylib', commit: 'abc123', platform: 'macOS', integrityVersion: 2,
+        },
+        'mylib:abc123:iOS': {
+          libName: 'mylib', commit: 'abc123', platform: 'iOS', integrityVersion: 99,
+        },
+      };
+      const registryMock = {
+        getLibraryStoreKeys: vi.fn().mockReturnValue(Object.keys(stores)),
+        getStore: vi.fn((key: keyof typeof stores) => stores[key]),
+      };
+      const { getRegistry } = await import('../../src/core/registry.js') as {
+        getRegistry: ReturnType<typeof vi.fn>;
+      };
+      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      const loggerMock = await import('../../src/utils/logger.js') as {
+        error: ReturnType<typeof vi.fn>;
+      };
+
+      const { assertNoUnknownIntegrityVersionsBeforeRepair } = await import('../../src/commands/link.js');
+
+      expect(() => assertNoUnknownIntegrityVersionsBeforeRepair(
+        { libName: 'mylib', commit: 'abc123' },
+        'test-before-repair'
+      )).toThrow('iOS:v99');
+      expect(loggerMock.error).toHaveBeenCalledWith(expect.stringContaining(
+        'stage=test-before-repair, lib=mylib, commit=abc123, entries=iOS:v99, action=stop-before-repair'
+      ));
+    });
+
+    it('should stop automatic handling for an unknown integrity version', async () => {
+      const registryMock = {
+        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
+        getStore: vi.fn().mockReturnValue({
+          size: 1024,
+          fileCount: 1,
+          nodeCount: 1,
+          contentHash: 'future-hash',
+          integrityVersion: 99,
+        }),
+      };
+      const { getRegistry } = await import('../../src/core/registry.js') as {
+        getRegistry: ReturnType<typeof vi.fn>;
+      };
+      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+
+      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      await expect(
+        verifyExistingPlatforms('mylib', 'abc123', ['macOS'])
+      ).rejects.toThrow('未知完整性版本 99');
+    });
+
+    it('should defer a physically usable v1 StoreEntry with no fileCount', async () => {
       const registryMock = {
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
         getStore: vi.fn().mockReturnValue({ size: 1024 }), // 无 fileCount
@@ -351,19 +406,22 @@ describe('link helpers', () => {
 
       const storeMock = await import('../../src/core/store.js') as {
         captureIntegrity: ReturnType<typeof vi.fn>;
+        exists: ReturnType<typeof vi.fn>;
       };
+      storeMock.exists.mockResolvedValue(true);
 
       const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
       const result = await verifyExistingPlatforms('mylib', 'abc123', ['macOS', 'iOS']);
 
       expect(result.valid).toEqual([]);
       expect(result.corrupted).toEqual([]);
-      expect(result.repairRequired).toEqual(['macOS', 'iOS']);
+      expect(result.repairRequired).toEqual([]);
+      expect(result.legacy).toEqual(['macOS', 'iOS']);
       expect(storeMock.captureIntegrity).not.toHaveBeenCalled();
       expect(registryMock.updateStore).not.toHaveBeenCalled();
     });
 
-    it('should require repair when StoreEntry has no contentHash', async () => {
+    it('should defer a physically usable v1 StoreEntry with no contentHash', async () => {
       const registryMock = {
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
         getStore: vi.fn().mockReturnValue({ size: 1024, fileCount: 10 }),
@@ -373,15 +431,21 @@ describe('link helpers', () => {
       };
       (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
 
+      const storeMock = await import('../../src/core/store.js') as {
+        exists: ReturnType<typeof vi.fn>;
+      };
+      storeMock.exists.mockResolvedValue(true);
+
       const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
       const result = await verifyExistingPlatforms('mylib', 'abc123', ['macOS']);
 
       expect(result.valid).toEqual([]);
       expect(result.corrupted).toEqual([]);
-      expect(result.repairRequired).toEqual(['macOS']);
+      expect(result.repairRequired).toEqual([]);
+      expect(result.legacy).toEqual(['macOS']);
     });
 
-    it('should mark old StoreEntry as corrupted when backfilled directory is empty', async () => {
+    it('should require repair while retaining legacy status when a v1 directory is empty', async () => {
       const registryMock = {
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
         getStore: vi.fn().mockReturnValue({ size: 1024 }),
@@ -394,12 +458,9 @@ describe('link helpers', () => {
 
       const storeMock = await import('../../src/core/store.js') as {
         captureIntegrity: ReturnType<typeof vi.fn>;
+        exists: ReturnType<typeof vi.fn>;
       };
-      storeMock.captureIntegrity.mockResolvedValue({
-        size: 0,
-        fileCount: 0,
-        contentHash: 'd41d8cd98f00b204e9800998ecf8427e',
-      });
+      storeMock.exists.mockResolvedValue(false);
 
       const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
       const result = await verifyExistingPlatforms('mylib', 'abc123', ['macOS']);
@@ -407,31 +468,45 @@ describe('link helpers', () => {
       expect(result.valid).toEqual([]);
       expect(result.corrupted).toEqual([]);
       expect(result.repairRequired).toEqual(['macOS']);
+      expect(result.legacy).toEqual(['macOS']);
+      expect(storeMock.captureIntegrity).not.toHaveBeenCalled();
       expect(registryMock.updateStore).not.toHaveBeenCalled();
     });
 
-    it('should mark existing StoreEntry as corrupted when fileCount is zero', async () => {
+    it('should fully verify and accept an empty v2 directory', async () => {
       const registryMock = {
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({ size: 0, fileCount: 0 }),
+        getStore: vi.fn().mockReturnValue({
+          size: 0, fileCount: 0, nodeCount: 0, contentHash: 'hash123', integrityVersion: 2,
+        }),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
       };
       (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      const storeMock = await import('../../src/core/store.js') as {
+        fullVerify: ReturnType<typeof vi.fn>;
+      };
+      storeMock.fullVerify.mockResolvedValue({
+        valid: true,
+        actual: { size: 0, fileCount: 0, nodeCount: 0, contentHash: 'hash123' },
+      });
 
       const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
       const result = await verifyExistingPlatforms('mylib', 'abc123', ['macOS']);
 
-      expect(result.valid).toEqual([]);
-      expect(result.corrupted).toEqual(['macOS']);
+      expect(result.valid).toEqual(['macOS']);
+      expect(result.corrupted).toEqual([]);
       expect(result.repairRequired).toEqual([]);
+      expect(storeMock.fullVerify).toHaveBeenCalledOnce();
     });
 
     it('should mark corrupted when quickVerify fails', async () => {
       const registryMock = {
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({ size: 1024, fileCount: 10, contentHash: 'hash123' }),
+        getStore: vi.fn().mockReturnValue({
+          size: 1024, fileCount: 10, nodeCount: 11, contentHash: 'hash123', integrityVersion: 2,
+        }),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
@@ -454,7 +529,9 @@ describe('link helpers', () => {
     it('should return valid when quickVerify passes', async () => {
       const registryMock = {
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({ size: 1024, fileCount: 10, contentHash: 'hash123' }),
+        getStore: vi.fn().mockReturnValue({
+          size: 1024, fileCount: 10, nodeCount: 11, contentHash: 'hash123', integrityVersion: 2,
+        }),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
@@ -464,7 +541,14 @@ describe('link helpers', () => {
       const storeMock = await import('../../src/core/store.js') as {
         fullVerify: ReturnType<typeof vi.fn>;
       };
-      storeMock.fullVerify.mockResolvedValue({ valid: true });
+      storeMock.fullVerify.mockResolvedValue({
+        valid: true,
+        actual: { size: 2048, fileCount: 10, contentHash: 'hash123' },
+      });
+
+      const loggerMock = await import('../../src/utils/logger.js') as {
+        debug: ReturnType<typeof vi.fn>;
+      };
 
       const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
       const result = await verifyExistingPlatforms('mylib', 'abc123', ['macOS', 'iOS']);
@@ -472,6 +556,20 @@ describe('link helpers', () => {
       expect(result.valid).toEqual(['macOS', 'iOS']);
       expect(result.corrupted).toEqual([]);
       expect(result.repairRequired).toEqual([]);
+      expect(
+        loggerMock.debug.mock.calls.some(([message]) =>
+          String(message).includes(
+            'registeredSize=1024, registeredFileCount=10, registeredHash=hash123'
+          )
+        )
+      ).toBe(true);
+      expect(
+        loggerMock.debug.mock.calls.some(([message]) =>
+          String(message).includes(
+            'actualSize=2048, actualFileCount=10, actualHash=hash123, result=valid, action=keep'
+          )
+        )
+      ).toBe(true);
     });
 
     it('should handle empty platforms list', async () => {
@@ -495,16 +593,31 @@ describe('link helpers', () => {
     });
 
     it('should correct stale General library info when requested platform exists', async () => {
+      const library = {
+        libName: 'libopencv',
+        commit: 'abc123',
+        branch: 'main',
+        url: 'git@example.com:libopencv.git',
+        platforms: ['general'],
+        size: 512,
+        isGeneral: true,
+      };
       const registryMock = {
         getLibraryKey: vi.fn((lib: string, commit: string) => `${lib}:${commit}`),
         getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue(undefined),
-        removeStore: vi.fn(),
-        getLibrary: vi.fn().mockReturnValue({
+        getStore: vi.fn().mockReturnValue({
           libName: 'libopencv',
           commit: 'abc123',
-          platforms: ['general'],
-          isGeneral: true,
+          platform: 'wasm',
+          size: 1024,
+        }),
+        removeStore: vi.fn(),
+        getLibrary: vi.fn().mockReturnValue(library),
+        syncLibraryFromStores: vi.fn().mockReturnValue({
+          ...library,
+          platforms: ['wasm'],
+          size: 1024,
+          isGeneral: false,
         }),
         updateLibrary: vi.fn(),
       };
@@ -525,11 +638,52 @@ describe('link helpers', () => {
       );
 
       expect(result).toBe(false);
-      expect(registryMock.updateLibrary).toHaveBeenCalledWith('libopencv:abc123', {
-        platforms: ['wasm'],
-        isGeneral: false,
-        lastAccess: expect.any(String),
-      });
+      expect(registryMock.syncLibraryFromStores).toHaveBeenCalledWith(library);
+      expect(registryMock.updateLibrary).not.toHaveBeenCalled();
+    });
+
+    it('should defer stale General reconciliation until a physical platform has a StoreEntry', async () => {
+      const registryMock = {
+        getLibraryKey: vi.fn((lib: string, commit: string) => `${lib}:${commit}`),
+        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
+        getStore: vi.fn().mockReturnValue(undefined),
+        getLibrary: vi.fn().mockReturnValue({
+          libName: 'libopencv',
+          commit: 'abc123',
+          branch: 'main',
+          url: 'git@example.com:libopencv.git',
+          platforms: ['general'],
+          size: 512,
+          isGeneral: true,
+        }),
+        syncLibraryFromStores: vi.fn(),
+        updateLibrary: vi.fn(),
+      };
+      const { getRegistry } = await import('../../src/core/registry.js') as {
+        getRegistry: ReturnType<typeof vi.fn>;
+      };
+      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+
+      const storeMock = await import('../../src/core/store.js') as {
+        exists: ReturnType<typeof vi.fn>;
+      };
+      storeMock.exists.mockResolvedValue(true);
+
+      const logger = await import('../../src/utils/logger.js') as {
+        debug: ReturnType<typeof vi.fn>;
+      };
+      const { resolveLibraryGeneralState } = await import('../../src/commands/link.js');
+      const result = await resolveLibraryGeneralState(
+        { libName: 'libopencv', commit: 'abc123' },
+        ['wasm']
+      );
+
+      expect(result).toBe(false);
+      expect(registryMock.syncLibraryFromStores).not.toHaveBeenCalled();
+      expect(registryMock.updateLibrary).not.toHaveBeenCalled();
+      expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining(
+        'actual=wasm, registered=none, action=wait-for-store-import'
+      ));
     });
 
     it('should not treat platform sparse library as General when only shared content exists', async () => {
@@ -568,10 +722,7 @@ describe('link helpers', () => {
       );
 
       expect(result).toBe(false);
-      expect(registryMock.updateLibrary).toHaveBeenCalledWith('libopencv:abc123', {
-        isGeneral: false,
-        lastAccess: expect.any(String),
-      });
+      expect(registryMock.updateLibrary).not.toHaveBeenCalled();
     });
   });
 

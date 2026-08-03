@@ -64,6 +64,7 @@ describe('calibrate command', () => {
       snapshotId: 'snapshot-a',
       createdAt: 1,
       actions: [],
+      protectedIntegrity: [],
       unregistered: {
         targets: [],
         totalCount: 0,

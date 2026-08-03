@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { GENERAL_PLATFORM, SHARED_PLATFORM } from '../platform.js';
+import { hasUnknownIntegrityVersion } from '../store-integrity.js';
 import { isPathInsideStore } from './meter.js';
 import { createSpaceAmount } from './types.js';
 import type {
@@ -152,6 +153,20 @@ export function buildCleanupPlan(
   for (const selection of request.selections) {
     const commit = snapshot.commits.find((item) => sameCommit(item, selection.id));
     if (!commit) throw new Error(`找不到清理目标: ${selection.id.libName}/${selection.id.commit}`);
+    const unknownIntegrityEntries = commit.segments
+      .flatMap((segment) => segment.entries)
+      .filter(hasUnknownIntegrityVersion);
+    const canRemoveUnknownIntegrity =
+      request.reason === 'reset' && request.allowUnknownIntegrityVersion === true;
+    if (unknownIntegrityEntries.length > 0 && !canRemoveUnknownIntegrity) {
+      warnings.push(
+        `${commit.id.libName}/${commit.id.commit.slice(0, 8)} 使用未知完整性版本，` +
+        `整个库版本已保留；entries=${unknownIntegrityEntries
+          .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+          .join(',')}`
+      );
+      continue;
+    }
     if (commit.segments.length === 0) {
       if (measurementUnavailable(commit.measured)) {
         warnings.push(measurementWarning(commit));
@@ -260,6 +275,8 @@ export function buildCleanupPlan(
     id: crypto.randomBytes(8).toString('hex'),
     storePath: snapshot.storePath,
     reason: request.reason,
+    allowUnknownIntegrityVersion:
+      request.reason === 'reset' && request.allowUnknownIntegrityVersion === true,
     createdAt: Date.now(),
     groups,
     expectedRelease: combineAmounts(groups.map((group) => group.expectedRelease)),

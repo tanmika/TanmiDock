@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type RegistryManager from '../../src/core/registry.js';
+import { deriveLibraryInfoFromStores } from '../../src/core/registry.js';
 import { CalibrationExecutor } from '../../src/core/space/calibration-executor.js';
 import { buildCalibrationPlan } from '../../src/core/space/calibration-planner.js';
 import { CleanupExecutor } from '../../src/core/space/cleanup-executor.js';
@@ -45,6 +46,7 @@ function library(libName: string, commit: string): LibraryInfo {
 
 class MemoryRegistry {
   readonly mutateCalls = vi.fn();
+  beforeMutation?: () => void;
   afterMutation?: () => void;
 
   constructor(readonly data: Registry) {}
@@ -59,6 +61,15 @@ class MemoryRegistry {
 
   getStoreKey(libName: string, commit: string, platform: string): string {
     return `${libName}:${commit}:${platform}`;
+  }
+
+  getLibraryKey(libName: string, commit: string): string {
+    return `${libName}:${commit}`;
+  }
+
+  getLibraryStoreKeys(libName: string, commit: string): string[] {
+    const prefix = `${libName}:${commit}:`;
+    return Object.keys(this.data.stores).filter((key) => key.startsWith(prefix));
   }
 
   getRaw(): Registry {
@@ -81,10 +92,23 @@ class MemoryRegistry {
     delete this.data.libraries[key];
   }
 
+  reconcileLibraryFromStores(metadata: LibraryInfo): LibraryInfo | null {
+    const key = this.getLibraryKey(metadata.libName, metadata.commit);
+    const derived = deriveLibraryInfoFromStores(
+      Object.values(this.data.stores),
+      { ...metadata, lastAccess: metadata.lastAccess },
+      this.data.libraries[key]
+    );
+    if (derived) this.data.libraries[key] = derived;
+    else delete this.data.libraries[key];
+    return derived;
+  }
+
   async save(): Promise<void> {}
 
   async mutateAtomically(mutator: (draft: Registry) => void): Promise<void> {
     this.mutateCalls();
+    this.beforeMutation?.();
     const draft = structuredClone(this.data);
     mutator(draft);
     Object.assign(this.data, draft);
@@ -167,6 +191,13 @@ describe('calibration executor', () => {
     expect(data.stores['libA:commit-a:macOS'].size).toBeGreaterThan(1);
     expect(data.stores['libA:commit-a:general']).toBeUndefined();
     expect(data.stores['libA:commit-a:_shared'].usedBy).toEqual(['project-new', 'project-old']);
+    expect(data.libraries['libA:commit-a']).toMatchObject({
+      platforms: ['macOS'],
+      isGeneral: false,
+      size:
+        data.stores['libA:commit-a:macOS'].size +
+        data.stores['libA:commit-a:_shared'].size,
+    });
     expect(data.stores['libMissing:commit-b:android']).toBeUndefined();
     expect(data.libraries['libMissing:commit-b']).toBeUndefined();
     expect(data.projects['project-a'].dependencies).toHaveLength(1);
@@ -210,6 +241,37 @@ describe('calibration executor', () => {
     ).rejects.toThrow('发生变化');
     expect(registry.mutateCalls).not.toHaveBeenCalled();
     await expect(fs.access(platformPath)).resolves.toBeUndefined();
+  });
+
+  it('stops metadata updates when an unknown integrity version appears before registry save', async () => {
+    const root = await createRoot();
+    const platformPath = path.join(root, 'libA', 'commit-a', 'macOS');
+    await fs.mkdir(platformPath, { recursive: true });
+    await fs.writeFile(path.join(platformPath, 'data.bin'), Buffer.alloc(8192));
+    const data: Registry = {
+      version: '1.0.0',
+      projects: {},
+      libraries: { 'libA:commit-a': library('libA', 'commit-a') },
+      stores: {
+        'libA:commit-a:macOS': storeEntry('libA', 'commit-a', 'macOS', 1),
+      },
+      manualUnavailablePlatforms: {},
+    };
+    const registry = new MemoryRegistry(data);
+    const snapshot = await buildStoreSpaceSnapshot(registry as unknown as RegistryManager, root, {
+      mode: 'audit',
+    });
+    const plan = buildCalibrationPlan(snapshot);
+    registry.beforeMutation = () => {
+      data.stores['libA:commit-a:macOS'].integrityVersion = 99;
+    };
+
+    await expect(
+      createExecutor(registry, root).execute(plan, { deleteUnregistered: false })
+    ).rejects.toThrow('登记保存前出现未知完整性版本');
+
+    expect(data.stores['libA:commit-a:macOS'].size).toBe(1);
+    expect(data.stores['libA:commit-a:macOS'].integrityVersion).toBe(99);
   });
 
   it('deletes only unreferenced platform directories and preserves shared content', async () => {

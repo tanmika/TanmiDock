@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { GENERAL_PLATFORM, SHARED_PLATFORM } from '../platform.js';
 import type { StoreEntry } from '../../types/index.js';
+import { hasUnknownIntegrityVersion } from '../store-integrity.js';
 import type {
   CalibrationAction,
   CalibrationUnregisteredTarget,
@@ -98,6 +99,9 @@ function buildCommitActions(commit: StoreCommitSpace): CalibrationAction[] {
 
 function buildUnregisteredTargets(snapshot: StoreSpaceSnapshot): CalibrationUnregisteredTarget[] {
   return snapshot.commits
+    .filter((commit) => !commit.segments.some((segment) =>
+      segment.entries.some(hasUnknownIntegrityVersion)
+    ))
     .flatMap((commit) =>
       commit.segments
         .filter(
@@ -125,7 +129,25 @@ function buildUnregisteredTargets(snapshot: StoreSpaceSnapshot): CalibrationUnre
 
 export function buildCalibrationPlan(snapshot: StoreSpaceSnapshot): SpaceCalibrationPlan {
   if (snapshot.mode !== 'audit') throw new Error('空间校准需要 audit 快照');
-  const actions = snapshot.commits.flatMap(buildCommitActions);
+  const protectedIntegrity = snapshot.commits.flatMap((commit) => {
+    const entries = commit.segments
+      .flatMap((segment) => segment.entries)
+      .filter(hasUnknownIntegrityVersion)
+      .map((entry) => ({
+        platform: entry.platform,
+        integrityVersion: entry.integrityVersion,
+      }));
+    return entries.length > 0 ? [{
+      id: { libName: commit.id.libName, commit: commit.id.commit },
+      entries,
+    }] : [];
+  });
+  const protectedKeys = new Set(
+    protectedIntegrity.map((item) => JSON.stringify([item.id.libName, item.id.commit]))
+  );
+  const actions = snapshot.commits
+    .filter((commit) => !protectedKeys.has(JSON.stringify([commit.id.libName, commit.id.commit])))
+    .flatMap(buildCommitActions);
   const targets = buildUnregisteredTargets(snapshot);
   const deletable = targets.filter((target) => target.referenceStatus === 'unreferenced');
   const refreshActions = actions.filter((action) => action.kind === 'refresh-size');
@@ -137,6 +159,7 @@ export function buildCalibrationPlan(snapshot: StoreSpaceSnapshot): SpaceCalibra
     snapshotId: snapshot.id,
     createdAt: Date.now(),
     actions,
+    protectedIntegrity,
     unregistered: {
       targets,
       totalCount: targets.length,
@@ -179,6 +202,12 @@ function comparableAction(action: CalibrationAction): unknown {
 export function calibrationPlanSignature(plan: SpaceCalibrationPlan): string {
   return JSON.stringify({
     actions: plan.actions.map(comparableAction),
+    protectedIntegrity: plan.protectedIntegrity.map((item) => ({
+      id: item.id,
+      entries: item.entries.map((entry) => ({ ...entry })).sort((a, b) =>
+        a.platform.localeCompare(b.platform)
+      ),
+    })),
     unregistered: plan.unregistered.targets.map((target) => ({
       id: target.id,
       platform: target.platform,

@@ -151,4 +151,36 @@ describe('calibration planner', () => {
       removedStoreKeys: ['libA:commit-a:_shared'],
     });
   });
+
+  it('protects every calibration action and unregistered platform for an unknown-version commit', async () => {
+    const root = await tempStore();
+    const commitPath = path.join(root, 'libA', 'commit-a');
+    for (const platform of ['macOS', 'iOS', '_shared']) {
+      await fs.mkdir(path.join(commitPath, platform), { recursive: true });
+      await fs.writeFile(path.join(commitPath, platform, 'data.bin'), Buffer.alloc(8192));
+    }
+    const futureEntry = entry('libA', 'commit-a', 'macOS', 1);
+    futureEntry.integrityVersion = 99;
+    const data: Registry = {
+      version: '1.0.0',
+      projects: {},
+      libraries: { 'libA:commit-a': library('libA', 'commit-a') },
+      stores: {
+        'libA:commit-a:macOS': futureEntry,
+        'libA:commit-a:general': entry('libA', 'commit-a', 'general', 2),
+        'libA:commit-a:_shared': entry('libA', 'commit-a', '_shared', 3),
+      },
+      manualUnavailablePlatforms: {},
+    };
+
+    const snapshot = await buildStoreSpaceSnapshot(registry(data), root, { mode: 'audit' });
+    const plan = buildCalibrationPlan(snapshot);
+
+    expect(plan.actions).toEqual([]);
+    expect(plan.unregistered.targets).toEqual([]);
+    expect(plan.protectedIntegrity).toEqual([{
+      id: { libName: 'libA', commit: 'commit-a' },
+      entries: [{ platform: 'macOS', integrityVersion: 99 }],
+    }]);
+  });
 });

@@ -144,8 +144,9 @@ describe('TC-018: unlink 命令测试', () => {
       expect(stat.isSymbolicLink()).toBe(false);
       expect(stat.isDirectory()).toBe(true);
 
-      // 验证内容存在
-      await verifyDirectoryExists(path.join(localPath, '_shared'));
+      // General 项目目录直接对应 Store 的 _shared 内容，还原后保持相同可见结构。
+      expect(await fs.readFile(path.join(localPath, 'config.cmake'), 'utf-8')).toBe('# CMake config');
+      await verifyDirectoryDeleted(path.join(localPath, '_shared'));
     });
   });
 
@@ -562,7 +563,7 @@ describe('TC-018: 嵌套依赖 unlink 回归测试', () => {
     // Given: 本地库带嵌套依赖
     await createLocalLibWithNestedDeps(env.projectDir, mainLib, [nestedLib]);
 
-    // When: 执行 link（触发 ABSORB + registerNestedLibraries）
+    // When: 执行 link（触发 ABSORB + registerNestedLibraryReferences）
     await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
 
     // Then: 嵌套库在 Registry 中且有引用

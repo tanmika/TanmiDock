@@ -443,7 +443,7 @@ async function countFilesFallback(dirPath: string): Promise<number> {
  * @param dirPath 目录路径
  * @returns MD5 哈希字符串
  */
-export async function hashDirectory(dirPath: string): Promise<string> {
+export async function hashDirectoryV1(dirPath: string): Promise<string> {
   // 收集所有文件的相对路径
   const files = await collectFilePaths(dirPath);
   files.sort();
@@ -463,6 +463,141 @@ export async function hashDirectory(dirPath: string): Promise<string> {
   }
 
   return hash.digest('hex');
+}
+
+export const CURRENT_INTEGRITY_VERSION = 2 as const;
+export type IntegrityVersion = 1 | typeof CURRENT_INTEGRITY_VERSION;
+
+export interface DirectoryContentIdentity {
+  integrityVersion: typeof CURRENT_INTEGRITY_VERSION;
+  fileCount: number;
+  nodeCount: number;
+  contentHash: string;
+}
+
+interface ContentIdentityNode {
+  kind: 'directory' | 'file' | 'symlink';
+  relativePath: string;
+  absolutePath: string;
+  contentLength: number;
+  /** 符号链接目标在收集阶段固定，避免长度和哈希读取到两个不同状态。 */
+  content?: Buffer;
+}
+
+function writeUint64(value: number): Buffer {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`完整性字段长度无效: ${value}`);
+  }
+  const buffer = Buffer.allocUnsafe(8);
+  buffer.writeBigUInt64BE(BigInt(value));
+  return buffer;
+}
+
+function normalizeIdentityPath(relativePath: string): string {
+  return relativePath.split(path.sep).join('/');
+}
+
+async function collectContentIdentityNodes(
+  rootPath: string,
+  currentPath: string,
+  nodes: ContentIdentityNode[]
+): Promise<void> {
+  const entries = await fs.readdir(currentPath, { withFileTypes: true });
+  for (const entry of entries) {
+    const absolutePath = path.join(currentPath, entry.name);
+    const relativePath = normalizeIdentityPath(path.relative(rootPath, absolutePath));
+    const stat = await fs.lstat(absolutePath);
+    if (stat.isSymbolicLink()) {
+      const target = Buffer.from(await fs.readlink(absolutePath), 'utf8');
+      nodes.push({
+        kind: 'symlink',
+        relativePath,
+        absolutePath,
+        contentLength: target.length,
+        content: target,
+      });
+      continue;
+    }
+    if (stat.isDirectory()) {
+      nodes.push({ kind: 'directory', relativePath, absolutePath, contentLength: 0 });
+      await collectContentIdentityNodes(rootPath, absolutePath, nodes);
+      continue;
+    }
+    if (stat.isFile()) {
+      nodes.push({ kind: 'file', relativePath, absolutePath, contentLength: stat.size });
+      continue;
+    }
+    throw new Error(`完整性检查不支持的节点类型: ${absolutePath}`);
+  }
+}
+
+/**
+ * 计算目录内容身份 v2。字段均带类型和长度边界，目录、普通文件与符号链接按 UTF-8 路径排序。
+ * 根目录本身不计入节点数；空的子目录会作为独立节点参与哈希。
+ */
+export async function getDirectoryContentIdentity(
+  dirPath: string
+): Promise<DirectoryContentIdentity> {
+  const rootStat = await fs.lstat(dirPath);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new Error(`完整性检查目标不是实体目录: ${dirPath}`);
+  }
+
+  const nodes: ContentIdentityNode[] = [];
+  await collectContentIdentityNodes(dirPath, dirPath, nodes);
+  nodes.sort((left, right) =>
+    Buffer.compare(Buffer.from(left.relativePath, 'utf8'), Buffer.from(right.relativePath, 'utf8'))
+  );
+
+  const hash = crypto.createHash('sha256');
+  hash.update(Buffer.from('tanmi-dock-content-identity\0v2\0', 'utf8'));
+  let fileCount = 0;
+  for (const node of nodes) {
+    const relativePath = Buffer.from(node.relativePath, 'utf8');
+    const kind = node.kind === 'directory' ? 0x44 : node.kind === 'file' ? 0x46 : 0x4c;
+    hash.update(Buffer.from([kind]));
+    hash.update(writeUint64(relativePath.length));
+    hash.update(relativePath);
+    hash.update(writeUint64(node.contentLength));
+    if (node.kind === 'file') {
+      fileCount++;
+      await new Promise<void>((resolve, reject) => {
+        let bytesRead = 0;
+        const stream = createReadStream(node.absolutePath);
+        stream.on('data', (chunk: Buffer | string) => {
+          bytesRead += Buffer.byteLength(chunk);
+          hash.update(chunk);
+        });
+        stream.on('end', () => {
+          if (bytesRead !== node.contentLength) {
+            reject(
+              new Error(
+                `完整性检查期间文件长度发生变化: ${node.absolutePath}, ` +
+                `expected=${node.contentLength}, actual=${bytesRead}`
+              )
+            );
+            return;
+          }
+          resolve();
+        });
+        stream.on('error', reject);
+      });
+    } else if (node.kind === 'symlink') {
+      hash.update(node.content!);
+    }
+  }
+
+  return {
+    integrityVersion: CURRENT_INTEGRITY_VERSION,
+    fileCount,
+    nodeCount: nodes.length,
+    contentHash: hash.digest('hex'),
+  };
+}
+
+/** 新调用统一使用 v2；v1 只通过 hashDirectoryV1 显式服务历史记录。 */
+export async function hashDirectory(dirPath: string): Promise<string> {
+  return (await getDirectoryContentIdentity(dirPath)).contentHash;
 }
 
 /**
@@ -510,19 +645,23 @@ async function collectFilePathsFallback(
 }
 
 /**
- * 获取目录完整性信息（size + fileCount + contentHash）
+ * 获取目录的内容身份与空间占用快照。
+ * size 表示文件系统实际分配空间；fileCount 和 contentHash 表示内容身份。
  * @param dirPath 目录路径
  * @returns 完整性信息对象
  */
 export async function getDirectoryIntegrity(dirPath: string): Promise<{
-  size: number; fileCount: number; contentHash: string;
+  size: number;
+  fileCount: number;
+  nodeCount: number;
+  contentHash: string;
+  integrityVersion: typeof CURRENT_INTEGRITY_VERSION;
 }> {
-  const [size, fileCount, contentHash] = await Promise.all([
+  const [size, identity] = await Promise.all([
     getDirSize(dirPath),
-    countFiles(dirPath),
-    hashDirectory(dirPath),
+    getDirectoryContentIdentity(dirPath),
   ]);
-  return { size, fileCount, contentHash };
+  return { size, ...identity };
 }
 
 export default {
@@ -534,6 +673,8 @@ export default {
   ensureDir,
   removeDir,
   countFiles,
+  hashDirectoryV1,
   hashDirectory,
+  getDirectoryContentIdentity,
   getDirectoryIntegrity,
 };

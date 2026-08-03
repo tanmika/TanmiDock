@@ -6,6 +6,7 @@ import pLimit from 'p-limit';
 import { GENERAL_PLATFORM, SHARED_PLATFORM, isPlatformDir } from '../platform.js';
 import { debug, error } from '../../utils/logger.js';
 import type RegistryManager from '../registry.js';
+import { hasUnknownIntegrityVersion } from '../store-integrity.js';
 import { measureDirectory, pathExists } from './meter.js';
 import { createSpaceAmount } from './types.js';
 import type {
@@ -576,10 +577,31 @@ export async function repairRecordedProjectReferences(
   let storeReferencesAdded = 0;
   const details: string[] = [];
   const projects = registry.getRaw().projects;
+  const protectedCommits = new Set(
+    commits
+      .filter((commit) =>
+        commit.segments.some((segment) => segment.entries.some(hasUnknownIntegrityVersion))
+      )
+      .map((commit) => commitMapKey(commit.id))
+  );
+
+  for (const commit of commits) {
+    if (!protectedCommits.has(commitMapKey(commit.id))) continue;
+    const entries = commit.segments
+      .flatMap((segment) => segment.entries)
+      .filter(hasUnknownIntegrityVersion);
+    debug(
+      `[space] 引用修复跳过未知完整性版本: lib=${commit.id.libName}, ` +
+        `commit=${commit.id.commit}, entries=${entries
+          .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+          .join(',')}, action=keep-registry`
+    );
+  }
 
   for (const [projectHash, project] of Object.entries(projects)) {
     const additions: ProjectInfo['dependencies'] = [];
     for (const commit of commits) {
+      if (protectedCommits.has(commitMapKey(commit.id))) continue;
       for (const segment of commit.segments) {
         const platform = dependencyPlatformForSegment(commit, segment);
         if (!platform) continue;
@@ -607,7 +629,7 @@ export async function repairRecordedProjectReferences(
             dependenciesAdded++;
             details.push(
               `project=${projectHash}, lib=${template.libName}, commit=${template.commit}, ` +
-              `platform=${platform}, linkedPath=${template.linkedPath}`
+                `platform=${platform}, linkedPath=${template.linkedPath}`
             );
           }
           for (const storeKey of segment.registryKeys) {
@@ -691,6 +713,18 @@ function calculateRegisteredTotal(commits: StoreCommitSpace[]): number {
 function calculateReclaimableTotal(commits: StoreCommitSpace[]): number {
   let total = 0;
   for (const commit of commits) {
+    const unknownEntries = commit.segments
+      .flatMap((segment) => segment.entries)
+      .filter(hasUnknownIntegrityVersion);
+    if (unknownEntries.length > 0) {
+      debug(
+        `[space] 可回收容量跳过未知完整性版本: lib=${commit.id.libName}, ` +
+          `commit=${commit.id.commit}, entries=${unknownEntries
+            .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+            .join(',')}, reclaimable=0`
+      );
+      continue;
+    }
     const platforms = commit.segments.filter((segment) => segment.kind === 'platform');
     const shared = commit.segments.find((segment) => segment.kind === 'shared');
     if (commit.layout === 'general') {

@@ -11,6 +11,7 @@ import { buildCleanupPlan } from './cleanup-planner.js';
 import { CleanupExecutor } from './cleanup-executor.js';
 import { CalibrationExecutor } from './calibration-executor.js';
 import { buildCalibrationPlan } from './calibration-planner.js';
+import { findUnknownIntegrityStores } from '../store-integrity.js';
 import type {
   BuildCleanupPlanRequest,
   CleanupCandidate,
@@ -47,7 +48,33 @@ export class SpaceService {
       'targeted',
       request.selections.map((selection) => selection.id)
     );
-    return buildCleanupPlan(request, snapshot);
+    const canRemoveUnknownIntegrity =
+      request.reason === 'reset' && request.allowUnknownIntegrityVersion === true;
+    const protectedSelections = canRemoveUnknownIntegrity
+      ? []
+      : request.selections.filter((selection) =>
+        findUnknownIntegrityStores(
+          this.registry,
+          selection.id.libName,
+          selection.id.commit
+        ).length > 0
+      );
+    const protectedKeys = new Set(
+      protectedSelections.map((selection) =>
+        JSON.stringify([selection.id.libName, selection.id.commit])
+      )
+    );
+    const safeRequest = {
+      ...request,
+      selections: request.selections.filter((selection) =>
+        !protectedKeys.has(JSON.stringify([selection.id.libName, selection.id.commit]))
+      ),
+    };
+    const plan = buildCleanupPlan(safeRequest, snapshot);
+    plan.warnings.unshift(...protectedSelections.map((selection) =>
+      `${selection.id.libName}/${selection.id.commit.slice(0, 8)} 使用未知完整性版本，自动清理已跳过`
+    ));
+    return plan;
   }
 
   getProjectReport(snapshot: StoreSpaceSnapshot, projectHash: string): ProjectSpaceReport {

@@ -19,11 +19,12 @@ import {
   normalizePlatformValue,
 } from './platform.js';
 import type RegistryManager from './registry.js';
-import type {
-  AbsorbLocalResult,
-  AbsorbProgressOptions,
-  AbsorbResult,
-  NestedAbsorbInfo,
+import {
+  hasVisibleContent,
+  type AbsorbLocalResult,
+  type AbsorbProgressOptions,
+  type AbsorbResult,
+  type NestedAbsorbInfo,
 } from './store.js';
 import {
   StoreImportJournal,
@@ -32,6 +33,15 @@ import {
   type StoreImportTargetIntegrity,
   type StoreImportTargetKind,
 } from './store-import-journal.js';
+import {
+  StoreReplacementJournal,
+  type StoreReplacementJournalData,
+  type StoreReplacementTarget,
+} from './store-replacement-journal.js';
+import {
+  classifyIntegrityVersion,
+  findUnknownIntegrityStores,
+} from './store-integrity.js';
 
 export interface StoreImportOptions extends AbsorbProgressOptions {
   libDir: string;
@@ -40,6 +50,10 @@ export interface StoreImportOptions extends AbsorbProgressOptions {
   branch?: string;
   url?: string;
   sourceKind: 'download' | 'local';
+  /** 仅在当前命令允许下载时更新历史 v1；缺失表示允许，用于独立导入调用。 */
+  allowLegacyIntegrityUpgrade?: boolean;
+  /** 上层完整性检查确认需要原子替换的已登记目标，仅接受本次平台与 _shared。 */
+  replaceIntegrityTargets?: string[];
 }
 
 interface PlannedTarget {
@@ -52,7 +66,6 @@ interface PlannedTarget {
 interface PlannedImport {
   targets: PlannedTarget[];
   skippedTargets: PlannedTarget[];
-  nestedLibraries: NestedAbsorbInfo[];
 }
 
 interface StoreImportServiceOptions {
@@ -62,9 +75,25 @@ interface StoreImportServiceOptions {
 interface GeneralImportResult {
   sharedPath: string;
   added: boolean;
+  nestedLibraries: NestedAbsorbInfo[];
 }
 
+interface GeneralImportValidation {
+  requestedReplacementTargets: Set<string>;
+  generalEntry?: StoreEntry;
+  reuseLegacyGeneral: boolean;
+}
+
+type StoreImportAncestry = ReadonlySet<string>;
+
 const KNOWN_IMPORT_PLATFORMS = new Set(KNOWN_PLATFORM_VALUES);
+
+function sameStringMembers(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) return false;
+  const sortedLeft = [...left].sort();
+  const sortedRight = [...right].sort();
+  return sortedLeft.every((value, index) => value === sortedRight[index]);
+}
 
 interface PhysicalStoreRoot {
   logicalPath: string;
@@ -195,6 +224,16 @@ async function pathExists(targetPath: string): Promise<boolean> {
   }
 }
 
+async function directoryHasVisibleContent(targetPath: string): Promise<boolean> {
+  try {
+    if (!(await fs.lstat(targetPath)).isDirectory()) return false;
+    return await hasVisibleContent(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
 async function hashFile(filePath: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
@@ -242,7 +281,9 @@ function storeEntryMatchesDisk(recorded: StoreEntry, actual: StoreEntry): boolea
     recorded.url === actual.url &&
     recorded.size === actual.size &&
     recorded.fileCount === actual.fileCount &&
-    recorded.contentHash === actual.contentHash
+    recorded.nodeCount === actual.nodeCount &&
+    recorded.contentHash === actual.contentHash &&
+    recorded.integrityVersion === actual.integrityVersion
   );
 }
 
@@ -303,6 +344,8 @@ async function removeEmptyAncestors(startPath: string, stopPath: string): Promis
  * 提升成功的缓存会先独立登记，项目链接失败时仍可作为无引用缓存保留。
  */
 export class StoreImportService {
+  private static readonly importQueues = new Map<string, Promise<void>>();
+
   constructor(
     private readonly registry: RegistryManager,
     private readonly storePath: string,
@@ -310,16 +353,195 @@ export class StoreImportService {
   ) {}
 
   async importLibrary(options: StoreImportOptions & { platforms: string[] }): Promise<AbsorbResult> {
+    return this.importLibraryWithAncestry(options, new Set());
+  }
+
+  private async importLibraryWithAncestry(
+    options: StoreImportOptions & { platforms: string[] },
+    ancestry: StoreImportAncestry
+  ): Promise<AbsorbResult> {
     const normalizedPlatforms = [...new Set(options.platforms.map(normalizePlatformValue))];
-    assertSafeImportRequest(this.storePath, options, normalizedPlatforms);
-    await this.assertImportDestination(options, normalizedPlatforms, true);
-    const plan = await this.planLibraryImport(options, normalizedPlatforms);
+    await this.validateLibraryImportRequest(options, normalizedPlatforms);
+    const nextAncestry = this.extendImportAncestry(options, ancestry);
+    // 嵌套库不能在持有父库队列时导入，否则并行的交叉依赖会形成等待环。
+    const nestedLibraries = await this.importNestedDependencies(options, nextAncestry);
+    return this.serializeImport(options, () =>
+      this.importLibraryLocked(options, nestedLibraries)
+    );
+  }
+
+  private async importLibraryLocked(
+    options: StoreImportOptions & { platforms: string[] },
+    nestedLibraries: NestedAbsorbInfo[]
+  ): Promise<AbsorbResult> {
+    const normalizedPlatforms = [...new Set(options.platforms.map(normalizePlatformValue))];
+    const requestedReplacementTargets = await this.validateLibraryImportRequest(
+      options,
+      normalizedPlatforms
+    );
+    const allowLegacyIntegrityUpgrade = options.allowLegacyIntegrityUpgrade ?? true;
+    const detectedLegacyPlatforms = normalizedPlatforms.filter((platform) => {
+      const entry = this.registry.getStore(
+        this.registry.getStoreKey(options.libName, options.commit, platform)
+      );
+      return entry !== undefined &&
+        classifyIntegrityVersion(entry.integrityVersion) === 'legacy';
+    });
+    const sharedEntry = this.registry.getStore(
+      this.registry.getStoreKey(options.libName, options.commit, SHARED_PLATFORM)
+    );
+    const sharedIsLegacy = sharedEntry !== undefined &&
+      classifyIntegrityVersion(sharedEntry.integrityVersion) === 'legacy';
+    const deferredLegacyPlatforms = allowLegacyIntegrityUpgrade ? [] : detectedLegacyPlatforms;
+    const replacementPlatforms: string[] = [];
+    if (allowLegacyIntegrityUpgrade) {
+      for (const platform of new Set([
+        ...detectedLegacyPlatforms,
+        ...[...requestedReplacementTargets].filter((target) => target !== SHARED_PLATFORM),
+      ])) {
+        const entry = this.registry.getStore(
+          this.registry.getStoreKey(options.libName, options.commit, platform)
+        );
+        const targetPath = path.join(this.storePath, options.libName, options.commit, platform);
+        const targetExists = await pathExists(targetPath);
+        if (entry && targetExists) {
+          replacementPlatforms.push(platform);
+        } else {
+          debug(
+            `[store-replacement] 替换目标转为缺失内容导入: lib=${options.libName}, ` +
+            `commit=${options.commit}, platform=${platform}, registered=${Boolean(entry)}, ` +
+            `targetExists=${targetExists}, action=import-without-predelete`
+          );
+        }
+      }
+    }
+    const deferShared = sharedIsLegacy && !allowLegacyIntegrityUpgrade;
+    const sharedTargetPath = path.join(this.storePath, options.libName, options.commit, SHARED_PLATFORM);
+    const sharedTargetExists = await pathExists(sharedTargetPath);
+    const replaceShared = allowLegacyIntegrityUpgrade && sharedEntry !== undefined &&
+      sharedTargetExists &&
+      (sharedIsLegacy || requestedReplacementTargets.has(SHARED_PLATFORM));
+    if (deferredLegacyPlatforms.length > 0 || deferShared) {
+      debug(
+        `[store-import] 历史内容更新延期: lib=${options.libName}, commit=${options.commit}, ` +
+        `sourceKind=${options.sourceKind}, platforms=${deferredLegacyPlatforms.join(',') || 'none'}, ` +
+        `shared=${deferShared ? 'v1' : 'current'}, reason=legacy-upgrade-disabled, ` +
+        'action=keep-existing-content-and-registry'
+      );
+    }
+    const needsReplacement = replacementPlatforms.length > 0 || replaceShared;
+    let replacementPlan: PlannedImport | undefined;
+    if (needsReplacement) {
+      replacementPlan = await this.planLibraryImport(
+        options,
+        normalizedPlatforms,
+        true,
+        true
+      );
+    }
+    const deferredLegacySet = new Set(deferredLegacyPlatforms);
+    const platformsToImport: string[] = [];
+    for (const platform of normalizedPlatforms) {
+      const key = this.registry.getStoreKey(options.libName, options.commit, platform);
+      const targetPath = path.join(this.storePath, options.libName, options.commit, platform);
+      const entry = this.registry.getStore(key);
+      const targetExists = await pathExists(targetPath);
+      if (entry && targetExists) continue;
+      if (deferredLegacySet.has(platform)) {
+        debug(
+          `[store-import] 历史平台缺失但更新权限关闭: lib=${options.libName}, ` +
+          `commit=${options.commit}, platform=${platform}, registry=v1, ` +
+          `targetExists=${targetExists}, sourceKind=${options.sourceKind}, ` +
+          'action=keep-registry-and-defer-content'
+        );
+        continue;
+      }
+      platformsToImport.push(platform);
+    }
+
+    if (replacementPlan) {
+      let skippedPlatforms: string[] = [];
+      const importMissingShared = !replaceShared &&
+        requestedReplacementTargets.has(SHARED_PLATFORM) &&
+        !sharedTargetExists;
+      if (platformsToImport.length > 0 || importMissingShared) {
+        const additionPlan = await this.planLibraryImport(
+          options,
+          platformsToImport,
+          false,
+          !replaceShared
+        );
+        // v1 shared 必须由替换事务整目录处理，新增平台事务只导入独立平台目录。
+        const additionTargets = replaceShared
+          ? additionPlan.targets.filter((target) => target.kind !== 'shared-entry')
+          : additionPlan.targets;
+        const hasAdditionShared = !replaceShared &&
+          [...additionPlan.targets, ...additionPlan.skippedTargets].some(
+            (target) => target.kind === 'shared-entry'
+          );
+        const additionRegistryPlatforms = [
+          ...platformsToImport,
+          ...(hasAdditionShared || (!replaceShared &&
+            await this.hasSharedContent(options.libName, options.commit))
+            ? [SHARED_PLATFORM]
+            : []),
+        ];
+        const generalKey = this.registry.getStoreKey(
+          options.libName,
+          options.commit,
+          GENERAL_PLATFORM
+        );
+        const removeStoreKeys = this.registry.getStore(generalKey) ? [generalKey] : [];
+        await this.executePlan(
+          options,
+          additionTargets,
+          additionRegistryPlatforms,
+          removeStoreKeys
+        );
+        skippedPlatforms = additionPlan.skippedTargets
+          .filter((target) => target.kind === 'platform' && target.platform)
+          .map((target) => target.platform!);
+        debug(
+          `[store-replacement] 缺失平台先行导入完成: lib=${options.libName}, ` +
+          `commit=${options.commit}, platforms=${platformsToImport.join(',') || 'none'}, ` +
+          `shared=${importMissingShared ? 'missing-imported' : 'unchanged'}, ` +
+          'action=retain-existing-until-additions-committed'
+        );
+      }
+      await this.replaceRegisteredTargets(
+        options,
+        replacementPlan,
+        replacementPlatforms,
+        replaceShared ? SHARED_PLATFORM : undefined
+      );
+      return {
+        platformPaths: Object.fromEntries(
+          normalizedPlatforms.map((platform) => [
+            platform,
+            path.join(this.storePath, options.libName, options.commit, platform),
+          ])
+        ),
+        sharedPath: path.join(this.storePath, options.libName, options.commit, '_shared'),
+        skippedPlatforms,
+        nestedLibraries,
+      };
+    }
+    const planPlatforms = platformsToImport.length > 0
+      ? platformsToImport
+      : normalizedPlatforms.filter((platform) => !deferredLegacySet.has(platform));
+    const plan = await this.planLibraryImport(
+      options,
+      planPlatforms,
+      false,
+      !deferShared
+    );
     const hasPlannedShared = [...plan.targets, ...plan.skippedTargets].some(
       (target) => target.kind === 'shared-entry'
     );
     const registryPlatforms = [
-      ...normalizedPlatforms,
-      ...(hasPlannedShared || (await this.hasSharedContent(options.libName, options.commit))
+      ...normalizedPlatforms.filter((platform) => !deferredLegacySet.has(platform)),
+      ...(!deferShared && (hasPlannedShared ||
+        (await this.hasSharedContent(options.libName, options.commit)))
         ? [SHARED_PLATFORM]
         : []),
     ];
@@ -329,12 +551,9 @@ export class StoreImportService {
       GENERAL_PLATFORM
     );
     const removeStoreKeys = this.registry.getStore(generalKey) ? [generalKey] : [];
-    const addedTargets = await this.executePlan(
-      options,
-      plan.targets,
-      registryPlatforms,
-      removeStoreKeys
-    );
+    const addedTargets = plan.targets.length > 0 || registryPlatforms.length > 0 || removeStoreKeys.length > 0
+      ? await this.executePlan(options, plan.targets, registryPlatforms, removeStoreKeys)
+      : [];
 
     const platformPaths: Record<string, string> = {};
     for (const target of addedTargets.filter((item) => item.kind === 'platform')) {
@@ -346,37 +565,70 @@ export class StoreImportService {
       skippedPlatforms: plan.skippedTargets
         .filter((target) => target.kind === 'platform' && target.platform)
         .map((target) => target.platform!),
-      nestedLibraries: plan.nestedLibraries,
+      nestedLibraries,
     };
   }
 
   async importGeneral(options: StoreImportOptions): Promise<GeneralImportResult> {
-    assertSafeImportRequest(this.storePath, options);
-    await this.assertImportDestination(options, [], true);
-    const existingConcretePlatforms = this.registry
-      .getLibraryStoreKeys(options.libName, options.commit)
-      .map((key) => this.registry.getStore(key))
-      .filter(
-        (entry): entry is StoreEntry =>
-          entry !== undefined &&
-          entry.platform !== GENERAL_PLATFORM &&
-          entry.platform !== SHARED_PLATFORM
-      );
-    if (existingConcretePlatforms.length > 0) {
-      throw new Error(
-        `Store 已登记平台内容，拒绝转换为 General: ${options.libName}@${options.commit}`
-      );
-    }
+    return this.importGeneralWithAncestry(options, new Set());
+  }
+
+  private async importGeneralWithAncestry(
+    options: StoreImportOptions,
+    ancestry: StoreImportAncestry
+  ): Promise<GeneralImportResult> {
+    await this.validateGeneralImportRequest(options);
+    const nextAncestry = this.extendImportAncestry(options, ancestry);
+    // General 与平台库使用同一套嵌套导入规则，避免命令层按内容类型分别补登记。
+    const nestedLibraries = await this.importNestedDependencies(options, nextAncestry);
+    return this.serializeImport(options, () =>
+      this.importGeneralLocked(options, nestedLibraries)
+    );
+  }
+
+  private async importGeneralLocked(
+    options: StoreImportOptions,
+    nestedLibraries: NestedAbsorbInfo[]
+  ): Promise<GeneralImportResult> {
+    const validation = await this.validateGeneralImportRequest(options);
     const baseDir = path.join(this.storePath, options.libName, options.commit);
     const sharedPath = path.join(baseDir, '_shared');
     const sourceShared = path.join(options.libDir, '_shared');
     const sourcePath = (await pathExists(sourceShared)) ? sourceShared : options.libDir;
     const target: PlannedTarget = { kind: 'general', sourcePath, targetPath: sharedPath };
     let added = true;
+    const {
+      requestedReplacementTargets,
+      generalEntry,
+      reuseLegacyGeneral,
+    } = validation;
+    if (reuseLegacyGeneral) {
+      debug(
+        `[store-import] General 历史内容更新延期: lib=${options.libName}, ` +
+        `commit=${options.commit}, sourceKind=${options.sourceKind}, ` +
+        `target=${sharedPath}, targetUsable=true, ` +
+        'integrityVersion=1, reason=legacy-upgrade-disabled, action=keep-existing-content-and-registry'
+      );
+      return { sharedPath, added: false, nestedLibraries };
+    }
+    const sharedExists = await pathExists(sharedPath);
+    const replaceGeneral = generalEntry !== undefined &&
+      sharedExists &&
+      (classifyIntegrityVersion(generalEntry.integrityVersion) === 'legacy' ||
+        requestedReplacementTargets.has(GENERAL_PLATFORM));
+    if (replaceGeneral) {
+      await this.replaceRegisteredTargets(
+        options,
+        { targets: [target], skippedTargets: [] },
+        [],
+        GENERAL_PLATFORM
+      );
+      return { sharedPath, added: true, nestedLibraries };
+    }
 
     const sharedKey = this.registry.getStoreKey(options.libName, options.commit, SHARED_PLATFORM);
     const removeStoreKeys = this.registry.getStore(sharedKey) ? [sharedKey] : [];
-    if (await pathExists(sharedPath)) {
+    if (sharedExists) {
       await assertSameContent(sourcePath, sharedPath);
       added = false;
       debug(
@@ -388,34 +640,433 @@ export class StoreImportService {
     if (!added) {
       await this.executePlan(options, [], [GENERAL_PLATFORM], removeStoreKeys);
     }
-    return { sharedPath, added };
+    return { sharedPath, added, nestedLibraries };
+  }
+
+  /**
+   * General 父库检查在嵌套处理前和进入本库队列后各执行一次。前一次保证
+   * 被保护或不合法的父库不会产生嵌套写入，后一次确认排队期间状态没有变化。
+   */
+  private async validateGeneralImportRequest(
+    options: StoreImportOptions
+  ): Promise<GeneralImportValidation> {
+    debug(
+      `[store-import] General 导入预检开始: lib=${options.libName}, ` +
+      `commit=${options.commit}, source=${options.libDir}, sourceKind=${options.sourceKind}, ` +
+      `allowLegacyIntegrityUpgrade=${options.allowLegacyIntegrityUpgrade ?? true}, ` +
+      `replaceTargets=${options.replaceIntegrityTargets?.join(',') || 'none'}`
+    );
+    assertSafeImportRequest(this.storePath, options);
+    await this.assertImportDestination(options, [], true);
+    this.assertNoUnknownIntegrityVersions(options.libName, options.commit);
+
+    const existingConcretePlatforms = this.registry
+      .getLibraryStoreKeys(options.libName, options.commit)
+      .map((key) => this.registry.getStore(key))
+      .filter(
+        (entry): entry is StoreEntry =>
+          entry !== undefined &&
+          entry.platform !== GENERAL_PLATFORM &&
+          entry.platform !== SHARED_PLATFORM
+    );
+    if (existingConcretePlatforms.length > 0) {
+      error(
+        `[store-import] General 导入预检失败: lib=${options.libName}, ` +
+        `commit=${options.commit}, registeredPlatforms=${existingConcretePlatforms
+          .map((entry) => entry.platform)
+          .join(',')}, reason=registered-platform-content, action=stop-before-nested-import`
+      );
+      throw new Error(
+        `Store 已登记平台内容，拒绝转换为 General: ${options.libName}@${options.commit}`
+      );
+    }
+
+    const allowLegacyIntegrityUpgrade = options.allowLegacyIntegrityUpgrade ?? true;
+    const requestedReplacementTargets = new Set(
+      (options.replaceIntegrityTargets ?? []).map(normalizePlatformValue)
+    );
+    const invalidReplacementTargets = [...requestedReplacementTargets].filter(
+      (platform) => platform !== GENERAL_PLATFORM
+    );
+    if (invalidReplacementTargets.length > 0) {
+      error(
+        `[store-import] General 导入预检失败: lib=${options.libName}, ` +
+        `commit=${options.commit}, replaceTargets=${[...requestedReplacementTargets].join(',')}, ` +
+        `invalidTargets=${invalidReplacementTargets.join(',')}, ` +
+        'reason=invalid-replacement-target, action=stop-before-nested-import'
+      );
+      throw new Error(
+        `General Store 替换目标不属于本次导入: ${invalidReplacementTargets.join(', ')}`
+      );
+    }
+    if (requestedReplacementTargets.size > 0 && !allowLegacyIntegrityUpgrade) {
+      error(
+        `[store-import] General 导入预检失败: lib=${options.libName}, ` +
+        `commit=${options.commit}, replaceTargets=${[...requestedReplacementTargets].join(',')}, ` +
+        'allowLegacyIntegrityUpgrade=false, reason=replacement-disabled, ' +
+        'action=stop-before-nested-import'
+      );
+      throw new Error('下载更新权限关闭时不能替换 General 完整性目标');
+    }
+
+    const generalEntry = this.registry.getStore(
+      this.registry.getStoreKey(options.libName, options.commit, GENERAL_PLATFORM)
+    );
+    const reuseLegacyGeneral = Boolean(
+      generalEntry &&
+      classifyIntegrityVersion(generalEntry.integrityVersion) === 'legacy' &&
+      !allowLegacyIntegrityUpgrade
+    );
+    if (reuseLegacyGeneral) {
+      const sharedPath = path.join(
+        this.storePath,
+        options.libName,
+        options.commit,
+        SHARED_PLATFORM
+      );
+      if (!(await directoryHasVisibleContent(sharedPath))) {
+        error(
+          `[store-import] General 历史内容不可用: lib=${options.libName}, ` +
+          `commit=${options.commit}, sourceKind=${options.sourceKind}, target=${sharedPath}, ` +
+          'targetUsable=false, reason=legacy-content-missing-or-empty-and-upgrade-disabled, action=stop-before-nested-import'
+        );
+        throw new Error(
+          `Store 历史 General 内容缺失或为空且更新权限关闭: ${options.libName}@${options.commit}`
+        );
+      }
+    }
+
+    debug(
+      `[store-import] General 导入预检通过: lib=${options.libName}, ` +
+      `commit=${options.commit}, registeredGeneral=${generalEntry !== undefined}, ` +
+      `reuseLegacyGeneral=${reuseLegacyGeneral}, ` +
+      `replaceTargets=${[...requestedReplacementTargets].join(',') || 'none'}, output=continue`
+    );
+    return {
+      requestedReplacementTargets,
+      generalEntry,
+      reuseLegacyGeneral,
+    };
+  }
+
+  private async serializeImport<T>(options: StoreImportOptions, operation: () => Promise<T>): Promise<T> {
+    const key = `${options.libName}\0${options.commit}`;
+    const previous = StoreImportService.importQueues.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    const tail = previous.then(() => current);
+    StoreImportService.importQueues.set(key, tail);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (StoreImportService.importQueues.get(key) === tail) {
+        StoreImportService.importQueues.delete(key);
+      }
+    }
+  }
+
+  private extendImportAncestry(
+    options: Pick<StoreImportOptions, 'libName' | 'commit'>,
+    ancestry: StoreImportAncestry
+  ): StoreImportAncestry {
+    const key = `${options.libName}\0${options.commit}`;
+    if (ancestry.has(key)) {
+      const chain = [
+        ...[...ancestry].map((item) => item.replace('\0', '@')),
+        `${options.libName}@${options.commit}`,
+      ];
+      error(
+        `[store-import] 嵌套依赖循环: lib=${options.libName}, commit=${options.commit}, ` +
+        `chain=${chain.join(' -> ')}, action=stop-before-queue`
+      );
+      throw new Error(`Store 嵌套依赖形成循环: ${chain.join(' -> ')}`);
+    }
+    return new Set([...ancestry, key]);
+  }
+
+  /**
+   * 父库预检会在嵌套处理前和进入本库队列后各执行一次：第一次阻止非法输入产生
+   * 来源读取或嵌套写入，第二次确认排队期间 Registry 与 Store 状态没有越过保护边界。
+   */
+  private async validateLibraryImportRequest(
+    options: StoreImportOptions & { platforms: string[] },
+    normalizedPlatforms: string[]
+  ): Promise<Set<string>> {
+    assertSafeImportRequest(this.storePath, options, normalizedPlatforms);
+    await this.assertImportDestination(options, normalizedPlatforms, true);
+    this.assertNoUnknownIntegrityVersions(options.libName, options.commit);
+    const allowLegacyIntegrityUpgrade = options.allowLegacyIntegrityUpgrade ?? true;
+    const requestedReplacementTargets = new Set(
+      (options.replaceIntegrityTargets ?? []).map((target) =>
+        target === SHARED_PLATFORM ? target : normalizePlatformValue(target)
+      )
+    );
+    const invalidReplacementTargets = [...requestedReplacementTargets].filter(
+      (target) => target !== SHARED_PLATFORM && !normalizedPlatforms.includes(target)
+    );
+    if (invalidReplacementTargets.length > 0) {
+      throw new Error(
+        `Store 替换目标不属于本次导入: ${invalidReplacementTargets.join(', ')}`
+      );
+    }
+    if (requestedReplacementTargets.size > 0 && !allowLegacyIntegrityUpgrade) {
+      throw new Error('下载更新权限关闭时不能替换 Store 完整性目标');
+    }
+
+    const generalEntry = this.registry.getStore(
+      this.registry.getStoreKey(options.libName, options.commit, GENERAL_PLATFORM)
+    );
+    if (
+      !allowLegacyIntegrityUpgrade &&
+      generalEntry !== undefined &&
+      classifyIntegrityVersion(generalEntry.integrityVersion) === 'legacy'
+    ) {
+      debug(
+        `[store-import] 历史 General 导入已停止: lib=${options.libName}, ` +
+        `commit=${options.commit}, sourceKind=${options.sourceKind}, ` +
+        'integrityVersion=1, reason=legacy-upgrade-disabled, action=keep-existing-general'
+      );
+      throw new Error(
+        `${options.libName} (${options.commit.slice(0, 7)}) 使用历史 General 缓存，` +
+        '下载关闭时无法转换为平台缓存'
+      );
+    }
+    return requestedReplacementTargets;
+  }
+
+  /**
+   * 在父库进入串行队列前完成嵌套库导入。父库规划阶段随后只读取本地来源并生成
+   * 本库目标，避免父库队列与嵌套库队列之间形成跨任务等待环。
+   */
+  private async importNestedDependencies(
+    options: StoreImportOptions,
+    ancestry: StoreImportAncestry
+  ): Promise<NestedAbsorbInfo[]> {
+    const entries = await fs.readdir(options.libDir, { withFileTypes: true });
+    const dependencies = entries.find(
+      (entry) => entry.isDirectory() && entry.name === 'dependencies'
+    );
+    if (!dependencies) return [];
+
+    const dependenciesPath = path.join(options.libDir, dependencies.name);
+    const dependencyEntries = await fs.readdir(dependenciesPath, { withFileTypes: true });
+    const nestedLibraries: NestedAbsorbInfo[] = [];
+    debug(
+      `[store-import] 嵌套依赖预处理开始: parent=${options.libName}, ` +
+      `commit=${options.commit}, source=${dependenciesPath}, candidates=${dependencyEntries.length}`
+    );
+    for (const dependencyEntry of dependencyEntries) {
+      if (!dependencyEntry.isDirectory()) continue;
+      const dependencySource = path.join(dependenciesPath, dependencyEntry.name);
+      const nestedCommit = await detectLocalCommit(dependencySource);
+      if (!nestedCommit) continue;
+      try {
+        const nested = await this.importLocalLibraryWithAncestry({
+          libDir: dependencySource,
+          libName: dependencyEntry.name,
+          commit: nestedCommit,
+          branch: '',
+          url: '',
+          sourceKind: options.sourceKind,
+          allowLegacyIntegrityUpgrade: options.allowLegacyIntegrityUpgrade,
+        }, ancestry);
+        nestedLibraries.push({
+          libName: dependencyEntry.name,
+          commit: nestedCommit,
+          platforms: nested.platforms,
+          isGeneral: nested.isGeneral,
+          size: nested.size,
+        });
+        nestedLibraries.push(...nested.nestedLibraries);
+      } catch (err) {
+        error(
+          `[store-import] 嵌套导入失败: parent=${options.libName}, ` +
+          `nested=${dependencyEntry.name}, commit=${nestedCommit}, ` +
+          `source=${dependencySource}, message=${(err as Error).message}`
+        );
+        throw err;
+      }
+    }
+    debug(
+      `[store-import] 嵌套依赖预处理完成: parent=${options.libName}, ` +
+      `commit=${options.commit}, imported=${nestedLibraries.length}`
+    );
+    return nestedLibraries;
+  }
+
+  /** 未知版本可能共享同一 _shared，任何导入或替换都必须按整个库版本停止。 */
+  private assertNoUnknownIntegrityVersions(libName: string, commit: string): void {
+    const unknown = findUnknownIntegrityStores(this.registry, libName, commit);
+    if (unknown.length === 0) return;
+    error(
+      `[store-import] 未知完整性版本阻止导入: lib=${libName}, commit=${commit}, ` +
+      `entries=${unknown.map((entry) => `${entry.platform}:v${entry.integrityVersion}`).join(',')}, action=stop`
+    );
+    throw new Error(
+      `Store ${libName}@${commit} 存在未知完整性版本: ` +
+      unknown.map((entry) => `${entry.platform}=v${entry.integrityVersion}`).join(', ')
+    );
   }
 
   async importLocalLibrary(options: StoreImportOptions): Promise<AbsorbLocalResult> {
+    return this.importLocalLibraryWithAncestry(options, new Set());
+  }
+
+  private async importLocalLibraryWithAncestry(
+    options: StoreImportOptions,
+    ancestry: StoreImportAncestry
+  ): Promise<AbsorbLocalResult> {
     assertSafeImportRequest(this.storePath, options);
+    this.assertNoUnknownIntegrityVersions(options.libName, options.commit);
+    debug(
+      `[store-import] 本地嵌套导入开始: lib=${options.libName}, commit=${options.commit}, ` +
+      `source=${options.libDir}, sourceKind=${options.sourceKind}, ` +
+      `allowLegacyIntegrityUpgrade=${options.allowLegacyIntegrityUpgrade ?? true}`
+    );
+    const existingEntries = this.registry
+      .getLibraryStoreKeys(options.libName, options.commit)
+      .map((key) => this.registry.getStore(key))
+      .filter((entry): entry is StoreEntry => entry !== undefined);
+    const existingLegacy = existingEntries.filter(
+      (entry) => classifyIntegrityVersion(entry.integrityVersion) === 'legacy'
+    );
     const entries = await fs.readdir(options.libDir, { withFileTypes: true });
     const platforms = entries
       .filter((entry) => entry.isDirectory() && isPlatformDir(entry.name))
       .map((entry) => normalizePlatformValue(entry.name));
 
-    if (platforms.length === 0) {
-      const result = await this.importGeneral(options);
+    if (
+      options.allowLegacyIntegrityUpgrade === false &&
+      existingLegacy.length > 0 &&
+      platforms.length === 0
+    ) {
+      this.extendImportAncestry(options, ancestry);
+      const isGeneral = existingEntries.some((entry) => entry.platform === GENERAL_PLATFORM);
+      const concretePlatforms = existingEntries
+        .filter(
+          (entry) => entry.platform !== SHARED_PLATFORM && entry.platform !== GENERAL_PLATFORM
+        )
+        .map((entry) => entry.platform);
+      // 复用也会把 Store 内容交给后续链接流程，必须采用与写入相同的物理边界检查。
+      await this.assertImportDestination(options, concretePlatforms, true);
+      const reusableEntries: StoreEntry[] = [];
+      if (isGeneral) {
+        const generalEntry = existingEntries.find(
+          (entry) => entry.platform === GENERAL_PLATFORM
+        );
+        const sharedPath = path.join(
+          this.storePath,
+          options.libName,
+          options.commit,
+          SHARED_PLATFORM
+        );
+        if (generalEntry && await directoryHasVisibleContent(sharedPath)) {
+          reusableEntries.push(generalEntry);
+          debug(
+            `[store-import] 本地嵌套历史 General 可复用: lib=${options.libName}, ` +
+            `commit=${options.commit}, platform=${GENERAL_PLATFORM}, target=${sharedPath}, ` +
+            `targetUsable=true, sourceKind=${options.sourceKind}`
+          );
+        } else {
+          debug(
+            `[store-import] 本地嵌套历史 General 未输出: lib=${options.libName}, ` +
+            `commit=${options.commit}, platform=${GENERAL_PLATFORM}, target=${sharedPath}, ` +
+            `targetUsable=false, sourceKind=${options.sourceKind}, ` +
+            'reason=legacy-content-missing-or-empty-and-upgrade-disabled, action=omit-from-result'
+          );
+        }
+      } else {
+        for (const entry of existingEntries) {
+          if (entry.platform === SHARED_PLATFORM || entry.platform === GENERAL_PLATFORM) continue;
+          const targetPath = path.join(
+            this.storePath,
+            options.libName,
+            options.commit,
+            entry.platform
+          );
+          if (await directoryHasVisibleContent(targetPath)) {
+            reusableEntries.push(entry);
+            debug(
+              `[store-import] 本地嵌套历史平台可复用: lib=${options.libName}, ` +
+              `commit=${options.commit}, platform=${entry.platform}, target=${targetPath}, ` +
+              `targetUsable=true, sourceKind=${options.sourceKind}`
+            );
+            continue;
+          }
+          debug(
+            `[store-import] 本地嵌套历史平台未输出: lib=${options.libName}, ` +
+            `commit=${options.commit}, platform=${entry.platform}, target=${targetPath}, ` +
+            `targetUsable=false, sourceKind=${options.sourceKind}, ` +
+            'reason=legacy-content-missing-or-empty-and-upgrade-disabled, action=omit-from-result'
+          );
+        }
+      }
+      const reusedPlatforms = reusableEntries.map((entry) => entry.platform);
+      const outputIsGeneral = reusedPlatforms.includes(GENERAL_PLATFORM);
+      const outputSize = reusableEntries.reduce((sum, entry) => sum + entry.size, 0);
+      debug(
+        `[store-import] 本地嵌套导入复用历史缓存: lib=${options.libName}, ` +
+        `commit=${options.commit}, sourceKind=${options.sourceKind}, ` +
+        `entries=${existingLegacy.map((entry) => `${entry.platform}:v1`).join(',')}, ` +
+        `sourcePlatforms=none, output=${reusedPlatforms.join(',') || 'none'}, ` +
+        `size=${outputSize}, isGeneral=${outputIsGeneral}, ` +
+        'action=keep-physical-content-and-registry'
+      );
       return {
-        isGeneral: true,
-        platforms: [GENERAL_PLATFORM],
-        size: await getDirSize(result.sharedPath),
+        isGeneral: outputIsGeneral,
+        platforms: reusedPlatforms,
+        size: outputSize,
         nestedLibraries: [],
       };
     }
 
-    const result = await this.importLibrary({ ...options, platforms });
+    if (platforms.length === 0) {
+      const result = await this.importGeneralWithAncestry(options, ancestry);
+      const size = await getDirSize(result.sharedPath);
+      debug(
+        `[store-import] 本地嵌套导入完成: lib=${options.libName}, commit=${options.commit}, ` +
+        `source=${options.libDir}, sourceKind=${options.sourceKind}, platforms=${GENERAL_PLATFORM}, ` +
+        `size=${size}, isGeneral=true, shared=${result.sharedPath}`
+      );
+      return {
+        isGeneral: true,
+        platforms: [GENERAL_PLATFORM],
+        size,
+        nestedLibraries: result.nestedLibraries,
+      };
+    }
+
+    const result = await this.importLibraryWithAncestry({ ...options, platforms }, ancestry);
+    const availablePlatforms: string[] = [];
     let size = 0;
     for (const platform of platforms) {
-      size += await getDirSize(path.join(this.storePath, options.libName, options.commit, platform));
+      const platformPath = path.join(this.storePath, options.libName, options.commit, platform);
+      if (!(await directoryHasVisibleContent(platformPath))) {
+        debug(
+          `[store-import] 本地嵌套平台未输出: lib=${options.libName}, ` +
+          `commit=${options.commit}, platform=${platform}, target=${platformPath}, ` +
+          `targetExists=false, targetType=missing, sourceKind=${options.sourceKind}, ` +
+          'reason=content-missing-after-import, action=omit-from-result'
+        );
+        continue;
+      }
+      availablePlatforms.push(platform);
+      const existing = existingLegacy.find((entry) => entry.platform === platform);
+      size += existing && options.allowLegacyIntegrityUpgrade === false
+        ? existing.size
+        : await getDirSize(platformPath);
     }
+    debug(
+      `[store-import] 本地嵌套导入完成: lib=${options.libName}, commit=${options.commit}, ` +
+      `source=${options.libDir}, sourceKind=${options.sourceKind}, ` +
+      `platforms=${availablePlatforms.join(',') || 'none'}, size=${size}, isGeneral=false, ` +
+      `nestedLibraries=${result.nestedLibraries.length}`
+    );
     return {
       isGeneral: false,
-      platforms,
+      platforms: availablePlatforms,
       size,
       nestedLibraries: result.nestedLibraries,
     };
@@ -427,12 +1078,13 @@ export class StoreImportService {
     options: StoreImportServiceOptions = {}
   ): Promise<number> {
     const service = new StoreImportService(registry, storePath, options);
+    const replacementRecovered = await service.recoverLegacyReplacements();
     const inspection = await StoreImportJournal.inspectPending(options.journalDir);
     if (inspection.corruptedFiles.length > 0) {
       throw new Error(`Store 导入日志损坏: ${inspection.corruptedFiles.join(', ')}`);
     }
 
-    let recovered = 0;
+    let recovered = replacementRecovered;
     for (const journal of inspection.journals) {
       const data = journal.getData();
       const [recordedRoot, currentRoot] = await Promise.all([
@@ -448,6 +1100,12 @@ export class StoreImportService {
         );
       }
       await service.assertJournalLayout(data, recordedRoot);
+      service.assertRecoveryIntegrityVersion(
+        data.libName,
+        data.commit,
+        data.id,
+        'store-import'
+      );
       debug(
         `[store-import] 恢复开始: transaction=${data.id}, phase=${data.phase}, lib=${data.libName}, commit=${data.commit}, source=${data.sourcePath}, store=${recordedRoot.logicalPath}, physicalStore=${recordedRoot.physicalPath}, staging=${data.stagingRoot}`
       );
@@ -471,12 +1129,15 @@ export class StoreImportService {
         assertJournalEntriesMatchDisk(promotedData, entries);
       }
       if (promotedData.phase === 'promoted') {
-        const library = service.buildLibraryInfo(
-          promotedData.libName,
-          promotedData.commit,
-          promotedData.branch,
-          promotedData.url,
-          entries
+        const library = registry.previewLibraryFromStores(
+          {
+            libName: promotedData.libName,
+            commit: promotedData.commit,
+            branch: promotedData.branch,
+            url: promotedData.url,
+          },
+          entries,
+          promotedData.removeStoreKeys
         );
         await registry.mergeImportedStoresAtomically(
           entries,
@@ -489,12 +1150,15 @@ export class StoreImportService {
         await service.assertRegistryMatchesDisk(
           promotedData,
           entries,
-          service.buildLibraryInfo(
-            promotedData.libName,
-            promotedData.commit,
-            promotedData.branch,
-            promotedData.url,
-            entries
+          registry.previewLibraryFromStores(
+            {
+              libName: promotedData.libName,
+              commit: promotedData.commit,
+              branch: promotedData.branch,
+              url: promotedData.url,
+            },
+            entries,
+            promotedData.removeStoreKeys
           )
         );
       }
@@ -506,13 +1170,14 @@ export class StoreImportService {
 
   private async planLibraryImport(
     options: StoreImportOptions,
-    platforms: string[]
+    platforms: string[],
+    allowExisting = false,
+    includeShared = true
   ): Promise<PlannedImport> {
     const baseDir = path.join(this.storePath, options.libName, options.commit);
     const sharedDir = path.join(baseDir, '_shared');
     const targets: PlannedTarget[] = [];
     const skippedTargets: PlannedTarget[] = [];
-    const nestedLibraries: NestedAbsorbInfo[] = [];
     const entries = await fs.readdir(options.libDir, { withFileTypes: true });
 
     for (const entry of entries) {
@@ -530,6 +1195,8 @@ export class StoreImportService {
         continue;
       }
 
+      if (!includeShared) continue;
+
       if (entry.isDirectory() && entry.name === 'dependencies') {
         const dependencyEntries = await fs.readdir(sourcePath, { withFileTypes: true });
         for (const dependencyEntry of dependencyEntries) {
@@ -537,30 +1204,7 @@ export class StoreImportService {
           if (dependencyEntry.isDirectory()) {
             const nestedCommit = await detectLocalCommit(dependencySource);
             if (nestedCommit) {
-              try {
-                const nested = await this.importLocalLibrary({
-                  libDir: dependencySource,
-                  libName: dependencyEntry.name,
-                  commit: nestedCommit,
-                  branch: '',
-                  url: '',
-                  sourceKind: options.sourceKind,
-                });
-                nestedLibraries.push({
-                  libName: dependencyEntry.name,
-                  commit: nestedCommit,
-                  platforms: nested.platforms,
-                  isGeneral: nested.isGeneral,
-                  size: nested.size,
-                });
-                nestedLibraries.push(...nested.nestedLibraries);
-                continue;
-              } catch (err) {
-                error(
-                  `[store-import] 嵌套导入失败: parent=${options.libName}, nested=${dependencyEntry.name}, commit=${nestedCommit}, source=${dependencySource}, message=${(err as Error).message}`
-                );
-                throw err;
-              }
+              continue;
             }
             warn(
               `[store-import] 嵌套目录无法识别 commit，作为共享内容保留: parent=${options.libName}, nested=${dependencyEntry.name}, source=${dependencySource}`
@@ -585,6 +1229,10 @@ export class StoreImportService {
     const newTargets: PlannedTarget[] = [];
     for (const target of targets) {
       if (await pathExists(target.targetPath)) {
+        if (allowExisting) {
+          newTargets.push(target);
+          continue;
+        }
         await assertSameContent(target.sourcePath, target.targetPath);
         skippedTargets.push(target);
         debug(
@@ -594,7 +1242,555 @@ export class StoreImportService {
         newTargets.push(target);
       }
     }
-    return { targets: newTargets, skippedTargets, nestedLibraries };
+    return { targets: newTargets, skippedTargets };
+  }
+
+  /**
+   * 已登记内容更新使用独立的可回滚替换事务。所有新内容完成暂存与 v2 验证后，
+   * 才备份旧目标并逐项提升；普通首次导入的前向恢复语义保持不变。
+   */
+  private async replaceRegisteredTargets(
+    options: StoreImportOptions,
+    plan: PlannedImport,
+    platforms: string[],
+    sharedPlatform?: typeof SHARED_PLATFORM | typeof GENERAL_PLATFORM
+  ): Promise<void> {
+    const id = crypto.randomBytes(8).toString('hex');
+    const commitRoot = path.join(this.storePath, options.libName, options.commit);
+    const stagingRoot = path.join(commitRoot, `.tanmi-dock-replacement-${id}`);
+    const selected: Array<{
+      platform: string;
+      sourcePath: string;
+      targetPath: string;
+      sharedEntries?: PlannedTarget[];
+    }> = [];
+
+    for (const platform of platforms) {
+      const target = plan.targets.find(
+        (item) => item.kind === 'platform' && item.platform === platform
+      );
+      if (!target) throw new Error(`下载结果缺少待升级平台: ${platform}`);
+      selected.push({ platform, sourcePath: target.sourcePath, targetPath: target.targetPath });
+    }
+    if (sharedPlatform === GENERAL_PLATFORM) {
+      const general = plan.targets.find((item) => item.kind === 'general');
+      if (!general) throw new Error('下载结果缺少待升级 General 内容');
+      selected.push({
+        platform: GENERAL_PLATFORM,
+        sourcePath: general.sourcePath,
+        targetPath: general.targetPath,
+      });
+    } else if (sharedPlatform === SHARED_PLATFORM) {
+      selected.push({
+        platform: SHARED_PLATFORM,
+        sourcePath: options.libDir,
+        targetPath: path.join(commitRoot, '_shared'),
+        sharedEntries: plan.targets.filter((item) => item.kind === 'shared-entry'),
+      });
+    }
+    if (selected.length === 0) return;
+
+    const journalTargets: StoreReplacementTarget[] = [];
+    for (let index = 0; index < selected.length; index++) {
+      const item = selected[index];
+      const oldEntry = this.registry.getStore(
+        this.registry.getStoreKey(options.libName, options.commit, item.platform)
+      );
+      if (!oldEntry || classifyIntegrityVersion(oldEntry.integrityVersion) === 'unknown') {
+        throw new Error(`Store 替换目标不是可识别的已登记内容: ${item.platform}`);
+      }
+      const oldIntegrity = await getDirectoryIntegrity(item.targetPath);
+      journalTargets.push({
+        platform: item.platform,
+        sourcePath: path.resolve(item.sourcePath),
+        stagingPath: path.join(stagingRoot, `${index}-${item.platform}`),
+        targetPath: item.targetPath,
+        backupPath: path.join(commitRoot, `.tanmi-dock-replacement-${id}-${index}-backup`),
+        state: 'planned',
+        oldIntegrity,
+        oldEntry: structuredClone(oldEntry),
+      });
+      debug(
+        `[store-replacement] 旧目标快照完成: transaction=${id}, platform=${item.platform}, ` +
+        `target=${item.targetPath}, fileCount=${oldIntegrity.fileCount}, ` +
+        `nodeCount=${oldIntegrity.nodeCount}, hash=${oldIntegrity.contentHash}`
+      );
+    }
+    const journal = await StoreReplacementJournal.create(
+      {
+        id,
+        libName: options.libName,
+        commit: options.commit,
+        storePath: path.resolve(this.storePath),
+        stagingRoot,
+        targets: journalTargets,
+        oldLibrary: structuredClone(
+          this.registry.getLibrary(
+            this.registry.getLibraryKey(options.libName, options.commit)
+          ) ?? null
+        ),
+      },
+      this.options.journalDir ? path.join(this.options.journalDir, 'replacements') : undefined
+    );
+    debug(
+      `[store-replacement] 替换开始: transaction=${id}, lib=${options.libName}, commit=${options.commit}, ` +
+      `platforms=${selected.map((item) => item.platform).join(',')}, source=${options.libDir}, staging=${stagingRoot}`
+    );
+
+    try {
+      await fs.mkdir(stagingRoot, { recursive: true });
+      for (let index = 0; index < selected.length; index++) {
+        const target = journalTargets[index];
+        const selectedTarget = selected[index];
+        if (selectedTarget.sharedEntries) {
+          await fs.mkdir(target.stagingPath, { recursive: true });
+          for (const sharedEntry of selectedTarget.sharedEntries) {
+            const relative = path.relative(selectedTarget.targetPath, sharedEntry.targetPath);
+            const destination = path.join(target.stagingPath, relative);
+            await this.copyReplacementSource(sharedEntry.sourcePath, destination);
+          }
+        } else {
+          await this.copyReplacementSource(target.sourcePath, target.stagingPath);
+        }
+        const integrity = await getDirectoryIntegrity(target.stagingPath);
+        const newEntry: StoreEntry = {
+          ...target.oldEntry,
+          ...integrity,
+        };
+        await journal.updateTarget(index, { state: 'staged', integrity, newEntry });
+        debug(
+          `[store-replacement] 暂存验证完成: transaction=${id}, platform=${target.platform}, ` +
+          `source=${target.sourcePath}, staging=${target.stagingPath}, size=${integrity.size}, ` +
+          `fileCount=${integrity.fileCount}, nodeCount=${integrity.nodeCount}, hash=${integrity.contentHash}`
+        );
+      }
+      await journal.updatePhase('staged');
+      await journal.updatePhase('replacing');
+
+      for (let index = 0; index < journalTargets.length; index++) {
+        const target = journal.getData().targets[index];
+        if (!(await this.replacementTargetMatchesOld(target))) {
+          throw new Error(`Store 替换前旧目标发生变化: ${target.platform}`);
+        }
+        await fs.rename(target.targetPath, target.backupPath);
+        await journal.updateTarget(index, { state: 'backed-up' });
+        debug(
+          `[store-replacement] 旧目标已备份: transaction=${id}, platform=${target.platform}, ` +
+          `target=${target.targetPath}, backup=${target.backupPath}`
+        );
+        await fs.rename(target.stagingPath, target.targetPath);
+        const actual = await getDirectoryIntegrity(target.targetPath);
+        if (
+          actual.integrityVersion !== target.integrity?.integrityVersion ||
+          actual.nodeCount !== target.integrity?.nodeCount ||
+          actual.fileCount !== target.integrity?.fileCount ||
+          actual.contentHash !== target.integrity?.contentHash
+        ) throw new Error(`Store 替换提升验证失败: ${target.platform}`);
+        await journal.updateTarget(index, { state: 'promoted' });
+        debug(
+          `[store-replacement] 新目标提升完成: transaction=${id}, platform=${target.platform}, ` +
+          `target=${target.targetPath}, hash=${actual.contentHash}`
+        );
+      }
+      const newEntries = journal.getData().targets.map((target) => target.newEntry!);
+      const library = this.registry.previewLibraryFromStores(
+        {
+          libName: options.libName,
+          commit: options.commit,
+          branch: options.branch ?? '',
+          url: options.url ?? '',
+        },
+        newEntries
+      );
+      if (!library) {
+        throw new Error(`Store 替换后无法生成库级登记: ${options.libName}@${options.commit}`);
+      }
+      await journal.updateNewLibrary(library);
+      await journal.updatePhase('promoted');
+      await this.registry.mergeImportedStoresAtomically(
+        newEntries,
+        [library]
+      );
+      debug(
+        `[store-replacement] Registry 保存返回: transaction=${id}, entries=${newEntries.length}, ` +
+        `librarySize=${library?.size ?? 'unchanged'}, result=success`
+      );
+      await journal.updatePhase('registry-saved');
+      await this.finalizeReplacement(journal);
+      debug(
+        `[store-replacement] 替换完成: transaction=${id}, lib=${options.libName}, commit=${options.commit}, ` +
+        `platforms=${selected.map((item) => item.platform).join(',')}, output=v2`
+      );
+    } catch (err) {
+      error(
+        `[store-replacement] 替换失败: transaction=${id}, lib=${options.libName}, commit=${options.commit}, ` +
+        `phase=${journal.getData().phase}, message=${(err as Error).message}`
+      );
+      if (await this.replacementCommitted(journal.getData())) {
+        warn(
+          `[store-replacement] Registry 与磁盘已提交 v2: transaction=${id}, ` +
+          `message=${(err as Error).message}, action=finish-cleanup`
+        );
+        try {
+          await this.finalizeReplacement(journal);
+          debug(
+            `[store-replacement] 提交后清理重试完成: transaction=${id}, output=v2-committed`
+          );
+          return;
+        } catch (cleanupErr) {
+          error(
+            `[store-replacement] 提交后清理仍未完成: transaction=${id}, ` +
+            `message=${(cleanupErr as Error).message}, action=keep-v2-and-journal`
+          );
+          throw cleanupErr;
+        }
+      }
+      warn(
+        `[store-replacement] Registry 或磁盘尚未提交 v2: transaction=${id}, action=restore-old`
+      );
+      await this.rollbackReplacement(journal);
+      throw err;
+    }
+  }
+
+  private async copyReplacementSource(sourcePath: string, targetPath: string): Promise<void> {
+    const sourceIntegrity = await inspectPath(sourcePath);
+    const stat = await fs.lstat(sourcePath);
+    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    if (stat.isDirectory()) {
+      const total = await getDirSize(sourcePath);
+      await copyDirWithProgress(sourcePath, targetPath, total, undefined, { preserveSymlinks: true });
+      const result = await verifyCopiedDirectory(sourcePath, targetPath, { preserveSymlinks: true });
+      if (!result.valid) throw new Error(`Store 替换暂存复制验证失败: ${sourcePath}`);
+    } else if (stat.isSymbolicLink()) {
+      await fs.symlink(await fs.readlink(sourcePath), targetPath);
+    } else if (stat.isFile()) {
+      await fs.copyFile(sourcePath, targetPath);
+    } else {
+      throw new Error(`Store 替换不支持的来源节点: ${sourcePath}`);
+    }
+    const targetIntegrity = await inspectPath(targetPath);
+    if (!storeImportContentsEqual(sourceIntegrity, targetIntegrity)) {
+      throw new Error(`Store 替换暂存内容与来源不一致: ${sourcePath}`);
+    }
+  }
+
+  private async recoverLegacyReplacements(): Promise<number> {
+    const journalDir = this.options.journalDir
+      ? path.join(this.options.journalDir, 'replacements')
+      : undefined;
+    const inspection = await StoreReplacementJournal.inspect(journalDir);
+    if (inspection.corruptedFiles.length > 0) {
+      throw new Error(`Store 替换日志损坏: ${inspection.corruptedFiles.join(', ')}`);
+    }
+    for (const journal of inspection.journals) {
+      const data = journal.getData();
+      const [recordedRoot, currentRoot] = await Promise.all([
+        resolvePhysicalStoreRoot(data.storePath),
+        resolvePhysicalStoreRoot(this.storePath),
+      ]);
+      if (!pathsEqual(recordedRoot.physicalPath, currentRoot.physicalPath)) {
+        error(
+          `[store-replacement] 恢复目标验证失败: transaction=${data.id}, ` +
+          `recorded=${recordedRoot.physicalPath}, current=${currentRoot.physicalPath}, action=stop`
+        );
+        throw new Error(
+          `Store 替换日志目标不一致: transaction=${data.id}, ` +
+          `recorded=${recordedRoot.physicalPath}, current=${currentRoot.physicalPath}`
+        );
+      }
+      this.assertRecoveryIntegrityVersion(
+        data.libName,
+        data.commit,
+        data.id,
+        'store-replacement'
+      );
+      debug(
+        `[store-replacement] 中断恢复开始: transaction=${data.id}, phase=${data.phase}, ` +
+        `lib=${data.libName}, commit=${data.commit}, targets=${data.targets.length}, ` +
+        `store=${currentRoot.physicalPath}`
+      );
+      await this.assertReplacementRecoveryLayout(data, recordedRoot);
+      if (await this.replacementCommitted(data)) {
+        await this.finalizeReplacement(journal);
+      } else {
+        await this.rollbackReplacement(journal);
+      }
+    }
+    return inspection.journals.length;
+  }
+
+  /** 恢复日志中的删除和重命名目标必须仍由原 Store 的实体目录承载。 */
+  private async assertReplacementRecoveryLayout(
+    data: StoreReplacementJournalData,
+    root: PhysicalStoreRoot
+  ): Promise<void> {
+    const commitRoot = path.join(data.storePath, data.libName, data.commit);
+    await assertSafeWritablePath(root, commitRoot, true, 'replacement-recovery-commit');
+    await assertSafeWritablePath(root, data.stagingRoot, true, 'replacement-recovery-staging');
+    for (const target of data.targets) {
+      await assertSafeWritablePath(
+        root,
+        target.targetPath,
+        true,
+        `replacement-recovery-target-${target.platform}`
+      );
+      await assertSafeWritablePath(
+        root,
+        target.backupPath,
+        true,
+        `replacement-recovery-backup-${target.platform}`
+      );
+    }
+  }
+
+  /** 中断恢复绕过正常导入入口，因此必须重新保护整个库版本的未来完整性记录。 */
+  private assertRecoveryIntegrityVersion(
+    libName: string,
+    commit: string,
+    transactionId: string,
+    logScope: 'store-import' | 'store-replacement'
+  ): void {
+    const unknown = findUnknownIntegrityStores(this.registry, libName, commit);
+    if (unknown.length === 0) return;
+    error(
+      `[${logScope}] 未知完整性版本阻止恢复: transaction=${transactionId}, ` +
+      `lib=${libName}, commit=${commit}, entries=${unknown
+        .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+        .join(',')}, action=keep-content-registry-and-journal`
+    );
+    throw new Error(
+      `Store 恢复目标包含未知完整性版本，整个库版本已保留: ` +
+      `${libName}/${commit}; entries=${unknown
+        .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+        .join(',')}`
+    );
+  }
+
+  private async replacementCommitted(data: StoreReplacementJournalData): Promise<boolean> {
+    if (!data.newLibrary) return false;
+    for (const target of data.targets) {
+      if (!target.newEntry) return false;
+      const current = this.registry.getStore(
+        this.registry.getStoreKey(data.libName, data.commit, target.platform)
+      );
+      if (
+        !current ||
+        classifyIntegrityVersion(current.integrityVersion) !== 'current' ||
+        current.size !== target.newEntry.size ||
+        current.contentHash !== target.newEntry.contentHash ||
+        current.fileCount !== target.newEntry.fileCount ||
+        current.nodeCount !== target.newEntry.nodeCount
+      ) return false;
+      try {
+        const actual = await getDirectoryIntegrity(target.targetPath);
+        if (
+          actual.contentHash !== target.newEntry.contentHash ||
+          actual.nodeCount !== target.newEntry.nodeCount ||
+          actual.fileCount !== target.newEntry.fileCount
+        ) return false;
+      } catch {
+        return false;
+      }
+    }
+    const currentLibrary = this.registry.getLibrary(
+      this.registry.getLibraryKey(data.libName, data.commit)
+    );
+    return currentLibrary !== undefined &&
+      this.replacementLibraryMatches(currentLibrary, data.newLibrary);
+  }
+
+  private async rollbackReplacement(journal: StoreReplacementJournal): Promise<void> {
+    const data = journal.getData();
+    const modifiedStates = new Set(['backed-up', 'promoted', 'restoring', 'restored']);
+    for (const target of data.targets) {
+      const current = this.registry.getStore(
+        this.registry.getStoreKey(data.libName, data.commit, target.platform)
+      );
+      const matchesOld = current !== undefined &&
+        this.replacementEntryMatches(current, target.oldEntry);
+      const matchesNew = current !== undefined && target.newEntry !== undefined &&
+        this.replacementEntryMatches(current, target.newEntry);
+      if (!matchesOld && !matchesNew) {
+        error(
+          `[store-replacement] Registry 恢复前验证失败: transaction=${data.id}, ` +
+          `platform=${target.platform}, currentVersion=${current?.integrityVersion ?? 'missing'}, ` +
+          `currentHash=${current?.contentHash ?? 'missing'}, action=stop`
+        );
+        throw new Error(
+          `Store 替换无法恢复，当前登记与事务快照不一致: ` +
+          `transaction=${data.id}, platform=${target.platform}`
+        );
+      }
+    }
+    const currentLibrary = this.registry.getLibrary(
+      this.registry.getLibraryKey(data.libName, data.commit)
+    );
+    const libraryMatchesOld = data.oldLibrary === null
+      ? currentLibrary === undefined
+      : currentLibrary !== undefined &&
+        this.replacementLibraryMatches(currentLibrary, data.oldLibrary);
+    const libraryMatchesNew = data.newLibrary !== undefined &&
+      currentLibrary !== undefined &&
+      this.replacementLibraryMatches(currentLibrary, data.newLibrary);
+    if (!libraryMatchesOld && !libraryMatchesNew) {
+      error(
+        `[store-replacement] 库级登记恢复前验证失败: transaction=${data.id}, ` +
+        `currentSize=${currentLibrary?.size ?? 'missing'}, oldSize=${data.oldLibrary?.size ?? 'missing'}, ` +
+        `newSize=${data.newLibrary?.size ?? 'missing'}, action=stop`
+      );
+      throw new Error(`Store 替换无法恢复，库级登记与事务快照不一致: transaction=${data.id}`);
+    }
+    for (const target of data.targets) {
+      if (!modifiedStates.has(target.state) || (await pathExists(target.backupPath))) continue;
+      if (!(await this.replacementTargetMatchesOld(target))) {
+        throw new Error(
+          `Store 替换无法恢复，旧目标备份缺失且正式目录不匹配: ` +
+          `transaction=${data.id}, platform=${target.platform}`
+        );
+      }
+      debug(
+        `[store-replacement] 识别已恢复目标: transaction=${data.id}, platform=${target.platform}, ` +
+        `state=${target.state}, target=${target.targetPath}, action=continue-rollback`
+      );
+    }
+    for (let index = data.targets.length - 1; index >= 0; index--) {
+      const target = data.targets[index];
+      if (await pathExists(target.backupPath)) {
+        await journal.updateTarget(index, { state: 'restoring' });
+        await fs.rm(target.targetPath, { recursive: true, force: true });
+        await fs.rename(target.backupPath, target.targetPath);
+        if (!(await this.replacementTargetMatchesOld(target))) {
+          throw new Error(
+            `Store 替换恢复后验证失败: transaction=${data.id}, platform=${target.platform}`
+          );
+        }
+        await journal.updateTarget(index, { state: 'restored' });
+        debug(
+          `[store-replacement] 旧目标恢复完成: transaction=${data.id}, platform=${target.platform}, ` +
+          `backup=${target.backupPath}, target=${target.targetPath}, state=restored`
+        );
+      } else if (modifiedStates.has(target.state) && target.state !== 'restored') {
+        await journal.updateTarget(index, { state: 'restored' });
+      }
+    }
+    debug(
+      `[store-replacement] 正在恢复 Registry: transaction=${data.id}, ` +
+      `entries=${data.targets.length}, output=previous-snapshot`
+    );
+    await this.registry.restoreStoreReplacementAtomically(
+      data.targets.map((target) => target.oldEntry),
+      data.oldLibrary
+    );
+    for (const target of data.targets) {
+      const restored = this.registry.getStore(
+        this.registry.getStoreKey(data.libName, data.commit, target.platform)
+      );
+      if (!restored || !this.replacementEntryMatches(restored, target.oldEntry)) {
+        error(
+          `[store-replacement] Registry 恢复后验证失败: transaction=${data.id}, ` +
+          `platform=${target.platform}, expectedHash=${target.oldEntry.contentHash ?? 'missing'}, ` +
+          `actualHash=${restored?.contentHash ?? 'missing'}, action=keep-journal`
+        );
+        throw new Error(
+          `Store 替换恢复后平台登记与旧快照不一致: ` +
+          `transaction=${data.id}, platform=${target.platform}`
+        );
+      }
+    }
+    const restoredLibrary = this.registry.getLibrary(
+      this.registry.getLibraryKey(data.libName, data.commit)
+    );
+    const libraryRestored = data.oldLibrary === null
+      ? restoredLibrary === undefined
+      : restoredLibrary !== undefined &&
+        this.replacementLibraryMatches(restoredLibrary, data.oldLibrary);
+    if (!libraryRestored) {
+      error(
+        `[store-replacement] 库级登记恢复后验证失败: transaction=${data.id}, ` +
+        `expected=${data.oldLibrary ? 'present' : 'missing'}, ` +
+        `actual=${restoredLibrary ? 'present' : 'missing'}, action=keep-journal`
+      );
+      throw new Error(
+        `Store 替换恢复后库级登记与旧快照不一致: transaction=${data.id}`
+      );
+    }
+    debug(
+      `[store-replacement] Registry 旧快照核验完成: transaction=${data.id}, ` +
+      `entries=${data.targets.length}, library=${data.oldLibrary ? 'restored' : 'removed'}, ` +
+      'action=complete-rollback'
+    );
+    await fs.rm(data.stagingRoot, { recursive: true, force: true });
+    await journal.complete();
+    warn(
+      `[store-replacement] 回滚完成: transaction=${data.id}, lib=${data.libName}, commit=${data.commit}, output=previous-snapshot-restored`
+    );
+  }
+
+  private async replacementTargetMatchesOld(target: StoreReplacementTarget): Promise<boolean> {
+    try {
+      const actual = await getDirectoryIntegrity(target.targetPath);
+      const matches =
+        actual.integrityVersion === target.oldIntegrity.integrityVersion &&
+        actual.fileCount === target.oldIntegrity.fileCount &&
+        actual.nodeCount === target.oldIntegrity.nodeCount &&
+        actual.contentHash === target.oldIntegrity.contentHash;
+      debug(
+        `[store-replacement] 旧目标核验: platform=${target.platform}, target=${target.targetPath}, ` +
+        `expectedHash=${target.oldIntegrity.contentHash}, actualHash=${actual.contentHash}, result=${matches ? 'match' : 'mismatch'}`
+      );
+      return matches;
+    } catch (err) {
+      debug(
+        `[store-replacement] 旧目标核验失败: platform=${target.platform}, target=${target.targetPath}, ` +
+        `message=${(err as Error).message}, result=unavailable`
+      );
+      return false;
+    }
+  }
+
+  private replacementEntryMatches(left: StoreEntry, right: StoreEntry): boolean {
+    return left.libName === right.libName &&
+      left.commit === right.commit &&
+      left.platform === right.platform &&
+      left.branch === right.branch &&
+      left.url === right.url &&
+      left.size === right.size &&
+      left.fileCount === right.fileCount &&
+      left.nodeCount === right.nodeCount &&
+      left.contentHash === right.contentHash &&
+      left.integrityVersion === right.integrityVersion &&
+      left.createdAt === right.createdAt &&
+      left.lastAccess === right.lastAccess &&
+      left.unlinkedAt === right.unlinkedAt &&
+      left.usedBy.length === right.usedBy.length &&
+      left.usedBy.every((project, index) => project === right.usedBy[index]);
+  }
+
+  private replacementLibraryMatches(left: LibraryInfo, right: LibraryInfo): boolean {
+    return left.libName === right.libName &&
+      left.commit === right.commit &&
+      left.branch === right.branch &&
+      left.url === right.url &&
+      left.size === right.size &&
+      left.isGeneral === right.isGeneral &&
+      left.createdAt === right.createdAt &&
+      left.lastAccess === right.lastAccess &&
+      sameStringMembers(left.platforms, right.platforms) &&
+      sameStringMembers(left.referencedBy, right.referencedBy) &&
+      sameStringMembers(left.unavailablePlatforms ?? [], right.unavailablePlatforms ?? []);
+  }
+
+  private async finalizeReplacement(journal: StoreReplacementJournal): Promise<void> {
+    const data = journal.getData();
+    for (const target of data.targets) {
+      await fs.rm(target.backupPath, { recursive: true, force: true });
+    }
+    await fs.rm(data.stagingRoot, { recursive: true, force: true });
+    await journal.complete();
+    debug(
+      `[store-replacement] 备份清理完成: transaction=${data.id}, targets=${data.targets.length}, output=committed`
+    );
   }
 
   private async assertImportDestination(
@@ -686,12 +1882,15 @@ export class StoreImportService {
     const entries = await this.buildEntriesFromJournal(promotedTargets);
     await journal.markPromoted(entries);
     try {
-      const library = this.buildLibraryInfo(
-        options.libName,
-        options.commit,
-        options.branch ?? '',
-        options.url ?? '',
-        entries
+      const library = this.registry.previewLibraryFromStores(
+        {
+          libName: options.libName,
+          commit: options.commit,
+          branch: options.branch ?? '',
+          url: options.url ?? '',
+        },
+        entries,
+        removeStoreKeys
       );
       await this.registry.mergeImportedStoresAtomically(
         entries,
@@ -969,48 +2168,6 @@ export class StoreImportService {
       data.url,
       data.registryPlatforms
     );
-  }
-
-  private buildLibraryInfo(
-    libName: string,
-    commit: string,
-    branch: string,
-    url: string,
-    importedEntries: StoreEntry[]
-  ): LibraryInfo | null {
-    const stores = new Map<string, StoreEntry>();
-    for (const key of this.registry.getLibraryStoreKeys(libName, commit)) {
-      const entry = this.registry.getStore(key);
-      if (entry) stores.set(entry.platform, entry);
-    }
-    for (const entry of importedEntries) stores.set(entry.platform, entry);
-
-    const concretePlatforms = [...stores.keys()].filter(
-      (platform) => platform !== GENERAL_PLATFORM && platform !== SHARED_PLATFORM
-    );
-    const isGeneral = concretePlatforms.length === 0 && stores.has(GENERAL_PLATFORM);
-    const platforms = isGeneral ? [GENERAL_PLATFORM] : concretePlatforms;
-    if (platforms.length === 0) return null;
-
-    let size = platforms.reduce((total, platform) => total + (stores.get(platform)?.size ?? 0), 0);
-    if (!isGeneral) {
-      size += stores.get(SHARED_PLATFORM)?.size ?? stores.get(GENERAL_PLATFORM)?.size ?? 0;
-    }
-    const existing = this.registry.getLibrary(this.registry.getLibraryKey(libName, commit));
-    const now = new Date().toISOString();
-    return {
-      libName,
-      commit,
-      branch: existing?.branch || branch,
-      url: existing?.url || url,
-      platforms,
-      size,
-      isGeneral,
-      referencedBy: [],
-      createdAt: existing?.createdAt ?? now,
-      lastAccess: now,
-      unavailablePlatforms: existing?.unavailablePlatforms,
-    };
   }
 
   private async buildStoreEntries(

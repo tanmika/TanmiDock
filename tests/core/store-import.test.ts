@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -7,6 +8,12 @@ import {
   storeImportContentsEqual,
 } from '../../src/core/store-import.js';
 import { StoreImportJournal } from '../../src/core/store-import-journal.js';
+import { StoreReplacementJournal } from '../../src/core/store-replacement-journal.js';
+import { getDirectoryIntegrity } from '../../src/utils/fs-utils.js';
+import {
+  deriveLibraryInfoFromStores,
+  type LibraryInfoMetadata,
+} from '../../src/core/registry.js';
 import type RegistryManager from '../../src/core/registry.js';
 import type { LibraryInfo, StoreEntry } from '../../src/types/index.js';
 
@@ -36,6 +43,26 @@ class TestRegistry {
     return [...this.stores.keys()].filter((key) => key.startsWith(prefix));
   }
 
+  previewLibraryFromStores(
+    metadata: LibraryInfoMetadata,
+    importedEntries: StoreEntry[] = [],
+    removeStoreKeys: string[] = []
+  ): LibraryInfo | null {
+    const stores = new Map(this.stores);
+    for (const key of removeStoreKeys) stores.delete(key);
+    for (const entry of importedEntries) {
+      stores.set(this.getStoreKey(entry.libName, entry.commit, entry.platform), entry);
+    }
+    return deriveLibraryInfoFromStores(
+      stores.values(),
+      {
+        ...metadata,
+        lastAccess: metadata.lastAccess ?? new Date().toISOString(),
+      },
+      this.libraries.get(this.getLibraryKey(metadata.libName, metadata.commit))
+    );
+  }
+
   async mergeImportedStoresAtomically(
     entries: StoreEntry[],
     libraries: LibraryInfo[],
@@ -62,6 +89,22 @@ class TestRegistry {
     for (const library of libraries) {
       this.libraries.set(this.getLibraryKey(library.libName, library.commit), library);
     }
+  }
+
+  async restoreStoreReplacementAtomically(
+    entries: StoreEntry[],
+    library: LibraryInfo | null
+  ): Promise<void> {
+    for (const entry of entries) {
+      this.stores.set(
+        this.getStoreKey(entry.libName, entry.commit, entry.platform),
+        structuredClone(entry)
+      );
+    }
+    const { libName, commit } = entries[0];
+    const libraryKey = this.getLibraryKey(libName, commit);
+    if (library) this.libraries.set(libraryKey, structuredClone(library));
+    else this.libraries.delete(libraryKey);
   }
 }
 
@@ -103,6 +146,165 @@ async function writePlatform(sourcePath: string, content = 'library-data'): Prom
   await fs.writeFile(path.join(platformPath, 'lib.a'), content, 'utf-8');
 }
 
+async function writeGeneralWithNestedPlatform(context: TestContext): Promise<string> {
+  await fs.writeFile(path.join(context.sourcePath, 'general.txt'), 'parent-general');
+  const nestedCommit = 'bbbbbbbb';
+  const nestedSource = path.join(context.sourcePath, 'dependencies', 'nestedLib');
+  await fs.mkdir(path.join(nestedSource, '.git'), { recursive: true });
+  await fs.writeFile(path.join(nestedSource, '.git', 'commit_hash'), nestedCommit);
+  await writePlatform(nestedSource, 'nested-platform');
+  return nestedCommit;
+}
+
+async function expectNestedImportAbsent(
+  context: TestContext,
+  nestedCommit: string
+): Promise<void> {
+  expect(
+    [...context.registry.stores.keys()].some((key) =>
+      key.startsWith(`nestedLib:${nestedCommit}:`)
+    )
+  ).toBe(false);
+  expect(context.registry.libraries.has(`nestedLib:${nestedCommit}`)).toBe(false);
+  await expect(
+    fs.access(path.join(context.storePath, 'nestedLib', nestedCommit))
+  ).rejects.toThrow();
+}
+
+async function seedLegacyEntry(
+  context: TestContext,
+  platform: string,
+  content: string,
+  metadata: Partial<StoreEntry> = {}
+): Promise<void> {
+  const contentPath = path.join(
+    context.storePath,
+    'libA',
+    'commitA',
+    platform === 'general' || platform === '_shared' ? '_shared' : platform
+  );
+  await fs.mkdir(contentPath, { recursive: true });
+  await fs.writeFile(path.join(contentPath, 'old.txt'), content);
+  context.registry.stores.set(`libA:commitA:${platform}`, {
+    libName: 'libA',
+    commit: 'commitA',
+    platform,
+    branch: 'legacy-branch',
+    url: 'https://legacy.test/libA.git',
+    size: 1,
+    fileCount: 1,
+    contentHash: 'legacy-v1-hash',
+    usedBy: ['project-a'],
+    createdAt: '2025-01-01T00:00:00.000Z',
+    lastAccess: '2025-01-02T00:00:00.000Z',
+    ...metadata,
+  });
+}
+
+async function upgradeSeedToV2(context: TestContext, platform: string): Promise<void> {
+  const contentPath = path.join(
+    context.storePath,
+    'libA',
+    'commitA',
+    platform === 'general' || platform === '_shared' ? '_shared' : platform
+  );
+  const integrity = await getDirectoryIntegrity(contentPath);
+  const key = `libA:commitA:${platform}`;
+  context.registry.stores.set(key, {
+    ...context.registry.stores.get(key)!,
+    ...integrity,
+  });
+}
+
+function createLibrarySnapshot(
+  size: number,
+  overrides: Partial<LibraryInfo> = {}
+): LibraryInfo {
+  return {
+    libName: 'libA',
+    commit: 'commitA',
+    branch: 'legacy-branch',
+    url: 'https://legacy.test/libA.git',
+    platforms: ['macOS'],
+    size,
+    isGeneral: false,
+    referencedBy: [],
+    createdAt: '2025-01-01T00:00:00.000Z',
+    lastAccess: '2025-01-02T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+async function createPromotedReplacement(
+  context: TestContext,
+  oldLibrary: LibraryInfo | null,
+  newLibraryOverrides: Partial<LibraryInfo> = {}
+): Promise<{
+  journal: StoreReplacementJournal;
+  oldEntry: StoreEntry;
+  newEntry: StoreEntry;
+  newLibrary: LibraryInfo;
+  targetPath: string;
+  backupPath: string;
+  journalPath: string;
+}> {
+  await seedLegacyEntry(context, 'macOS', 'old-content');
+  if (oldLibrary) context.registry.libraries.set('libA:commitA', structuredClone(oldLibrary));
+  const oldEntry = structuredClone(context.registry.stores.get('libA:commitA:macOS')!);
+  const id = crypto.randomBytes(8).toString('hex');
+  const commitRoot = path.join(context.storePath, 'libA', 'commitA');
+  const targetPath = path.join(commitRoot, 'macOS');
+  const stagingRoot = path.join(commitRoot, `.tanmi-dock-replacement-${id}`);
+  const stagingPath = path.join(stagingRoot, '0-macOS');
+  const backupPath = path.join(commitRoot, `.tanmi-dock-replacement-${id}-0-backup`);
+  await fs.mkdir(stagingPath, { recursive: true });
+  await fs.writeFile(path.join(stagingPath, 'new.txt'), 'new-content');
+  const integrity = await getDirectoryIntegrity(stagingPath);
+  const newEntry = { ...oldEntry, ...integrity };
+  const newLibrary = createLibrarySnapshot(integrity.size, {
+    referencedBy: [...(oldLibrary?.referencedBy ?? [])],
+    createdAt: oldLibrary?.createdAt ?? '2025-01-01T00:00:00.000Z',
+    lastAccess: '2026-01-01T00:00:00.000Z',
+    ...newLibraryOverrides,
+  });
+  const journal = await StoreReplacementJournal.create({
+    id,
+    libName: 'libA',
+    commit: 'commitA',
+    storePath: context.storePath,
+    stagingRoot,
+    oldLibrary: structuredClone(oldLibrary),
+    targets: [{
+      platform: 'macOS',
+      sourcePath: context.sourcePath,
+      stagingPath,
+      targetPath,
+      backupPath,
+      state: 'planned',
+      oldIntegrity: await getDirectoryIntegrity(targetPath),
+      oldEntry,
+    }],
+  }, path.join(context.journalDir, 'replacements'));
+  await journal.updateTarget(0, { state: 'staged', integrity, newEntry });
+  await journal.updatePhase('staged');
+  await journal.updatePhase('replacing');
+  await fs.rename(targetPath, backupPath);
+  await journal.updateTarget(0, { state: 'backed-up' });
+  await fs.rename(stagingPath, targetPath);
+  await journal.updateTarget(0, { state: 'promoted' });
+  await journal.updateNewLibrary(newLibrary);
+  await journal.updatePhase('promoted');
+  return {
+    journal,
+    oldEntry,
+    newEntry,
+    newLibrary,
+    targetPath,
+    backupPath,
+    journalPath: path.join(context.journalDir, 'replacements', `${id}.json`),
+  };
+}
+
 async function createPromotedRecoveryJournal(
   context: TestContext,
   content = 'library-data'
@@ -129,6 +331,1401 @@ afterEach(async () => {
 });
 
 describe('StoreImportService', () => {
+  it('按使用替换当前平台并保留其他平台与登记元数据', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-mac');
+    await seedLegacyEntry(context, 'iOS', 'old-ios');
+    await writePlatform(context.sourcePath, 'new-mac');
+
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'download',
+    });
+
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', 'macOS', 'lib.a'), 'utf8')
+    ).resolves.toBe('new-mac');
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', 'iOS', 'old.txt'), 'utf8')
+    ).resolves.toBe('old-ios');
+    expect(context.registry.stores.get('libA:commitA:macOS')).toMatchObject({
+      integrityVersion: 2,
+      usedBy: ['project-a'],
+      createdAt: '2025-01-01T00:00:00.000Z',
+      branch: 'legacy-branch',
+    });
+    expect(context.registry.stores.get('libA:commitA:iOS')?.integrityVersion).toBeUndefined();
+    expect(context.registry.libraries.get('libA:commitA')?.size).toBe(
+      context.registry.stores.get('libA:commitA:macOS')!.size +
+      context.registry.stores.get('libA:commitA:iOS')!.size
+    );
+  });
+
+  it('显式 v1 记录按历史记录升级为 v2', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-mac', { integrityVersion: 1 });
+    await writePlatform(context.sourcePath, 'new-mac');
+
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'download',
+    });
+
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBe(2);
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', 'macOS', 'lib.a'), 'utf8')
+    ).resolves.toBe('new-mac');
+  });
+
+  it('关闭 v1 更新权限时保留历史平台和 shared，仅导入缺失平台', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-mac');
+    await seedLegacyEntry(context, '_shared', 'old-shared');
+    await writePlatform(context.sourcePath, 'new-mac');
+    const iosPath = path.join(context.sourcePath, 'iOS');
+    await fs.mkdir(iosPath, { recursive: true });
+    await fs.writeFile(path.join(iosPath, 'lib.a'), 'new-ios');
+    await fs.writeFile(path.join(context.sourcePath, 'common.txt'), 'new-shared');
+
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS', 'iOS'],
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    });
+
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', 'macOS', 'old.txt'), 'utf8')
+    ).resolves.toBe('old-mac');
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', '_shared', 'old.txt'), 'utf8')
+    ).resolves.toBe('old-shared');
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', 'iOS', 'lib.a'), 'utf8')
+    ).resolves.toBe('new-ios');
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBeUndefined();
+    expect(context.registry.stores.get('libA:commitA:_shared')?.integrityVersion).toBeUndefined();
+    expect(context.registry.stores.get('libA:commitA:iOS')?.integrityVersion).toBe(2);
+  });
+
+  it('关闭 v1 更新权限时历史平台目录缺失也不提升新内容', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-mac');
+    const targetPath = path.join(context.storePath, 'libA', 'commitA', 'macOS');
+    await fs.rm(targetPath, { recursive: true, force: true });
+    await writePlatform(context.sourcePath, 'new-mac');
+
+    const result = await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    });
+
+    await expect(fs.access(targetPath)).rejects.toThrow();
+    expect(result.platformPaths).toEqual({});
+    expect(context.registry.stores.get('libA:commitA:macOS')).toMatchObject({
+      contentHash: 'legacy-v1-hash',
+      usedBy: ['project-a'],
+    });
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBeUndefined();
+  });
+
+  it('关闭 v1 更新权限时复用历史 General 内容', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'general', 'old-general');
+    await fs.writeFile(path.join(context.sourcePath, 'new.txt'), 'new-general');
+
+    const result = await context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    });
+
+    expect(result.added).toBe(false);
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', '_shared', 'old.txt'), 'utf8')
+    ).resolves.toBe('old-general');
+    await expect(
+      fs.access(path.join(context.storePath, 'libA', 'commitA', '_shared', 'new.txt'))
+    ).rejects.toThrow();
+    expect(context.registry.stores.get('libA:commitA:general')?.integrityVersion).toBeUndefined();
+  });
+
+  it('关闭 v1 更新权限时拒绝把缺失的历史 General 内容报告为可用', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'general', 'old-general');
+    const sharedPath = path.join(context.storePath, 'libA', 'commitA', '_shared');
+    await fs.rm(sharedPath, { recursive: true, force: true });
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    })).rejects.toThrow('历史 General 内容缺失或为空且更新权限关闭');
+
+    expect(context.registry.stores.get('libA:commitA:general')?.integrityVersion).toBeUndefined();
+    await expect(fs.access(sharedPath)).rejects.toThrow();
+  });
+
+  it.each([
+    ['空目录', false],
+    ['仅含隐藏文件的目录', true],
+  ] as const)('关闭 v1 更新权限时拒绝把%s General 内容报告为可用', async (_label, hidden) => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'general', 'old-general');
+    const sharedPath = path.join(context.storePath, 'libA', 'commitA', '_shared');
+    await fs.rm(path.join(sharedPath, 'old.txt'));
+    if (hidden) await fs.writeFile(path.join(sharedPath, '.DS_Store'), 'hidden');
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    })).rejects.toThrow('历史 General 内容缺失或为空');
+
+    expect(context.registry.stores.get('libA:commitA:general')?.integrityVersion).toBeUndefined();
+  });
+
+  it('显式 v1 General 记录按历史记录升级为 v2', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'general', 'old-general', { integrityVersion: 1 });
+    await fs.writeFile(path.join(context.sourcePath, 'new.txt'), 'new-general');
+
+    await context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'download',
+    });
+
+    expect(context.registry.stores.get('libA:commitA:general')?.integrityVersion).toBe(2);
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', '_shared', 'new.txt'), 'utf8')
+    ).resolves.toBe('new-general');
+  });
+
+  it('完整替换 shared 内容且不保留旧文件', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, '_shared', 'obsolete');
+    await writePlatform(context.sourcePath, 'platform');
+    await fs.writeFile(path.join(context.sourcePath, 'common.txt'), 'fresh');
+
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'download',
+    });
+
+    const sharedPath = path.join(context.storePath, 'libA', 'commitA', '_shared');
+    await expect(fs.readFile(path.join(sharedPath, 'common.txt'), 'utf8')).resolves.toBe('fresh');
+    await expect(fs.access(path.join(sharedPath, 'old.txt'))).rejects.toThrow();
+    expect(context.registry.stores.get('libA:commitA:_shared')?.integrityVersion).toBe(2);
+    const commitEntries = await fs.readdir(path.dirname(sharedPath));
+    expect(commitEntries.some((entry) => entry.includes('replacement') || entry.includes('backup')))
+      .toBe(false);
+  });
+
+  it('其他平台使用未知完整性版本时保护整个版本及 shared 内容', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-mac');
+    await seedLegacyEntry(context, 'iOS', 'old-ios', { integrityVersion: 99 });
+    await seedLegacyEntry(context, '_shared', 'old-shared');
+    await writePlatform(context.sourcePath, 'new-mac');
+    await fs.writeFile(path.join(context.sourcePath, 'common.txt'), 'new-shared');
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'download',
+    })).rejects.toThrow('iOS=v99');
+
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', '_shared', 'old.txt'), 'utf8')
+    ).resolves.toBe('old-shared');
+    expect(context.registry.stores.get('libA:commitA:_shared')?.integrityVersion).toBeUndefined();
+  });
+
+  it('Registry 保存失败时恢复旧内容和旧完整性记录', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    await writePlatform(context.sourcePath, 'new-content');
+    context.registry.failMerges = 1;
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'download',
+    })).rejects.toThrow('simulated registry failure');
+
+    const platformPath = path.join(context.storePath, 'libA', 'commitA', 'macOS');
+    await expect(fs.readFile(path.join(platformPath, 'old.txt'), 'utf8')).resolves.toBe('old-content');
+    await expect(fs.access(path.join(platformPath, 'lib.a'))).rejects.toThrow();
+    expect(context.registry.stores.get('libA:commitA:macOS')).toMatchObject({
+      contentHash: 'legacy-v1-hash',
+      usedBy: ['project-a'],
+    });
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBeUndefined();
+  });
+
+  it('v2 当前平台与 shared 替换失败时恢复原内容并保留其他平台', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-mac');
+    await seedLegacyEntry(context, 'iOS', 'old-ios');
+    await seedLegacyEntry(context, '_shared', 'old-shared');
+    await upgradeSeedToV2(context, 'macOS');
+    await upgradeSeedToV2(context, 'iOS');
+    await upgradeSeedToV2(context, '_shared');
+    context.registry.libraries.set('libA:commitA', createLibrarySnapshot(3, {
+      platforms: ['macOS', 'iOS'],
+    }));
+    const macEntryBefore = structuredClone(context.registry.stores.get('libA:commitA:macOS'));
+    const iOSEntryBefore = structuredClone(context.registry.stores.get('libA:commitA:iOS'));
+    const sharedEntryBefore = structuredClone(context.registry.stores.get('libA:commitA:_shared'));
+    await writePlatform(context.sourcePath, 'new-mac');
+    await fs.writeFile(path.join(context.sourcePath, 'common.txt'), 'new-shared');
+    context.registry.failMerges = 1;
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'download',
+      replaceIntegrityTargets: ['macOS', '_shared'],
+    })).rejects.toThrow('simulated registry failure');
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', 'commitA', 'macOS', 'old.txt'),
+      'utf8'
+    )).resolves.toBe('old-mac');
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', 'commitA', '_shared', 'old.txt'),
+      'utf8'
+    )).resolves.toBe('old-shared');
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', 'commitA', 'iOS', 'old.txt'),
+      'utf8'
+    )).resolves.toBe('old-ios');
+    expect(context.registry.stores.get('libA:commitA:macOS')).toEqual(macEntryBefore);
+    expect(context.registry.stores.get('libA:commitA:iOS')).toEqual(iOSEntryBefore);
+    expect(context.registry.stores.get('libA:commitA:_shared')).toEqual(sharedEntryBefore);
+  });
+
+  it('同批缺失平台登记失败时尚未替换原有 v1 平台', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    await writePlatform(context.sourcePath, 'new-mac');
+    await fs.mkdir(path.join(context.sourcePath, 'iOS'), { recursive: true });
+    await fs.writeFile(path.join(context.sourcePath, 'iOS', 'lib.a'), 'new-ios');
+    const originalMerge = context.registry.mergeImportedStoresAtomically.bind(context.registry);
+    vi.spyOn(context.registry, 'mergeImportedStoresAtomically').mockImplementation(
+      async (entries, libraries, removeStoreKeys) => {
+        if (entries.some((entry) => entry.platform === 'iOS')) {
+          throw new Error('simulated missing platform registry failure');
+        }
+        return originalMerge(entries, libraries, removeStoreKeys);
+      }
+    );
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS', 'iOS'],
+      sourceKind: 'download',
+    })).rejects.toThrow('simulated missing platform registry failure');
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', 'commitA', 'macOS', 'old.txt'),
+      'utf8'
+    )).resolves.toBe('old-content');
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBeUndefined();
+  });
+
+  it('替换暂存内容与下载来源不一致时保留旧缓存', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    await writePlatform(context.sourcePath, 'new-content');
+    const originalCopyFile = fs.copyFile.bind(fs);
+    vi.spyOn(fs, 'copyFile').mockImplementation(async (source, target, mode) => {
+      if (
+        String(source).endsWith(path.join('macOS', 'lib.a')) &&
+        String(target).includes('.tanmi-dock-replacement-')
+      ) {
+        await fs.writeFile(target, 'bad-content');
+        return;
+      }
+      return originalCopyFile(source, target, mode);
+    });
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'download',
+    })).rejects.toThrow('暂存内容与来源不一致');
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', 'commitA', 'macOS', 'old.txt'),
+      'utf8'
+    )).resolves.toBe('old-content');
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBeUndefined();
+  });
+
+  it('替换前旧目标发生变化时停止并保留变化后的旧目录', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    await writePlatform(context.sourcePath, 'new-content');
+    const oldFile = path.join(context.storePath, 'libA', 'commitA', 'macOS', 'old.txt');
+    const originalUpdatePhase = StoreReplacementJournal.prototype.updatePhase;
+    vi.spyOn(StoreReplacementJournal.prototype, 'updatePhase').mockImplementation(
+      async function (this: StoreReplacementJournal, phase) {
+        await originalUpdatePhase.call(this, phase);
+        if (phase === 'replacing') await fs.writeFile(oldFile, 'changed-old');
+      }
+    );
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'download',
+    })).rejects.toThrow('替换前旧目标发生变化');
+
+    await expect(fs.readFile(oldFile, 'utf8')).resolves.toBe('changed-old');
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', 'commitA', 'macOS', 'lib.a')
+    )).rejects.toThrow();
+  });
+
+  it('Registry 已提交后日志阶段保存失败时保留 v2 并完成清理', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    await writePlatform(context.sourcePath, 'new-content');
+    const originalUpdatePhase = StoreReplacementJournal.prototype.updatePhase;
+    vi.spyOn(StoreReplacementJournal.prototype, 'updatePhase').mockImplementation(
+      async function (this: StoreReplacementJournal, phase) {
+        if (phase === 'registry-saved') throw new Error('simulated phase save failure');
+        return originalUpdatePhase.call(this, phase);
+      }
+    );
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'download',
+    })).resolves.toBeDefined();
+
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBe(2);
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', 'macOS', 'lib.a'), 'utf8')
+    ).resolves.toBe('new-content');
+    await expect(fs.readdir(path.join(context.journalDir, 'replacements')))
+      .rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('Registry 已提交后首次备份清理失败时重试清理且不回滚', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    await writePlatform(context.sourcePath, 'new-content');
+    const originalRm = fs.rm.bind(fs);
+    let backupFailureInjected = false;
+    vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+      if (!backupFailureInjected && String(target).includes('-backup')) {
+        backupFailureInjected = true;
+        throw new Error('simulated backup cleanup failure');
+      }
+      return originalRm(target, options);
+    });
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'download',
+    })).resolves.toBeDefined();
+
+    expect(backupFailureInjected).toBe(true);
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBe(2);
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', 'macOS', 'lib.a'), 'utf8')
+    ).resolves.toBe('new-content');
+  });
+
+  it('同一库版本的重复升级在进程内串行执行', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    await writePlatform(context.sourcePath, 'new-content');
+    const options = {
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'local' as const,
+    };
+
+    await expect(Promise.all([
+      context.service.importLibrary(options),
+      context.service.importLibrary(options),
+    ])).resolves.toHaveLength(2);
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBe(2);
+  });
+
+  it('交叉嵌套的并行导入不会形成跨库等待环', async () => {
+    const context = await createContext();
+    const sourceA = context.sourcePath;
+    const sourceB = path.join(context.root, 'source', 'libB');
+    const commitA = 'aaaaaaaa';
+    const commitB = 'bbbbbbbb';
+    await Promise.all([
+      writePlatform(sourceA, 'content-a'),
+      writePlatform(sourceB, 'content-b'),
+    ]);
+
+    const nestedB = path.join(sourceA, 'dependencies', 'libB');
+    const nestedA = path.join(sourceB, 'dependencies', 'libA');
+    await Promise.all([
+      fs.mkdir(path.join(nestedB, '.git'), { recursive: true }),
+      fs.mkdir(path.join(nestedA, '.git'), { recursive: true }),
+      writePlatform(nestedB, 'content-b'),
+      writePlatform(nestedA, 'content-a'),
+    ]);
+    await Promise.all([
+      fs.writeFile(path.join(nestedB, '.git', 'commit_hash'), commitB),
+      fs.writeFile(path.join(nestedA, '.git', 'commit_hash'), commitA),
+    ]);
+
+    const [resultA, resultB] = await Promise.all([
+      context.service.importLibrary({
+        libDir: sourceA,
+        libName: 'libA',
+        commit: commitA,
+        platforms: ['macOS'],
+        sourceKind: 'local',
+      }),
+      context.service.importLibrary({
+        libDir: sourceB,
+        libName: 'libB',
+        commit: commitB,
+        platforms: ['macOS'],
+        sourceKind: 'local',
+      }),
+    ]);
+
+    expect(resultA.nestedLibraries).toContainEqual(
+      expect.objectContaining({ libName: 'libB', commit: commitB })
+    );
+    expect(resultB.nestedLibraries).toContainEqual(
+      expect.objectContaining({ libName: 'libA', commit: commitA })
+    );
+    expect(context.registry.stores.get(`libA:${commitA}:macOS`)?.integrityVersion).toBe(2);
+    expect(context.registry.stores.get(`libB:${commitB}:macOS`)?.integrityVersion).toBe(2);
+  });
+
+  it('General 导入与平台导入使用相同的嵌套依赖处理和结果返回', async () => {
+    const context = await createContext();
+    const nestedCommit = await writeGeneralWithNestedPlatform(context);
+
+    const result = await context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+    });
+
+    expect(result.nestedLibraries).toEqual([{
+      libName: 'nestedLib',
+      commit: nestedCommit,
+      platforms: ['macOS'],
+      isGeneral: false,
+      size: expect.any(Number),
+    }]);
+    expect(context.registry.stores.get('libA:commitA:general')?.integrityVersion).toBe(2);
+    expect(context.registry.stores.get(`nestedLib:${nestedCommit}:macOS`)?.integrityVersion).toBe(2);
+  });
+
+  it('General 父库存在未知完整性版本时在嵌套导入前停止', async () => {
+    const context = await createContext();
+    const nestedCommit = await writeGeneralWithNestedPlatform(context);
+    await seedLegacyEntry(context, 'general', 'protected-parent', { integrityVersion: 99 });
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+    })).rejects.toThrow('general=v99');
+
+    await expectNestedImportAbsent(context, nestedCommit);
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', '_shared', 'old.txt'), 'utf8')
+    ).resolves.toBe('protected-parent');
+  });
+
+  it('General 父库已有平台登记时在嵌套导入前停止', async () => {
+    const context = await createContext();
+    const nestedCommit = await writeGeneralWithNestedPlatform(context);
+    await seedLegacyEntry(context, 'macOS', 'platform-parent', { integrityVersion: 2 });
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+    })).rejects.toThrow('Store 已登记平台内容');
+
+    await expectNestedImportAbsent(context, nestedCommit);
+  });
+
+  it('General 父库替换目标不合法时在嵌套导入前停止', async () => {
+    const context = await createContext();
+    const nestedCommit = await writeGeneralWithNestedPlatform(context);
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      replaceIntegrityTargets: ['macOS'],
+    })).rejects.toThrow('General Store 替换目标不属于本次导入');
+
+    await expectNestedImportAbsent(context, nestedCommit);
+  });
+
+  it('General 父库关闭更新权限仍请求替换时在嵌套导入前停止', async () => {
+    const context = await createContext();
+    const nestedCommit = await writeGeneralWithNestedPlatform(context);
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+      replaceIntegrityTargets: ['general'],
+    })).rejects.toThrow('下载更新权限关闭时不能替换 General 完整性目标');
+
+    await expectNestedImportAbsent(context, nestedCommit);
+  });
+
+  it('General 父库历史内容不可用且更新关闭时在嵌套导入前停止', async () => {
+    const context = await createContext();
+    const nestedCommit = await writeGeneralWithNestedPlatform(context);
+    await seedLegacyEntry(context, 'general', 'legacy-parent');
+    await fs.rm(path.join(context.storePath, 'libA', 'commitA', '_shared'), {
+      recursive: true,
+      force: true,
+    });
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    })).rejects.toThrow('历史 General 内容缺失或为空');
+
+    await expectNestedImportAbsent(context, nestedCommit);
+  });
+
+  it('General 嵌套导入期间父库状态变化时由队列内预检停止父库写入', async () => {
+    const context = await createContext();
+    const nestedCommit = await writeGeneralWithNestedPlatform(context);
+    const mergeImportedStores = context.registry.mergeImportedStoresAtomically.bind(
+      context.registry
+    );
+    vi.spyOn(context.registry, 'mergeImportedStoresAtomically').mockImplementation(
+      async (entries, libraries, removeStoreKeys) => {
+        await mergeImportedStores(entries, libraries, removeStoreKeys);
+        const nestedEntry = entries.find(
+          (entry) => entry.libName === 'nestedLib' && entry.commit === nestedCommit
+        );
+        if (nestedEntry) {
+          context.registry.stores.set('libA:commitA:macOS', {
+            ...structuredClone(nestedEntry),
+            libName: 'libA',
+            commit: 'commitA',
+            platform: 'macOS',
+          });
+        }
+      }
+    );
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+    })).rejects.toThrow('Store 已登记平台内容');
+
+    expect(context.registry.stores.get(`nestedLib:${nestedCommit}:macOS`)).toBeDefined();
+    expect(context.registry.libraries.get(`nestedLib:${nestedCommit}`)).toBeDefined();
+    expect(context.registry.stores.has('libA:commitA:general')).toBe(false);
+    expect(context.registry.libraries.has('libA:commitA')).toBe(false);
+    await expect(
+      fs.access(path.join(context.storePath, 'libA', 'commitA', '_shared'))
+    ).rejects.toThrow();
+  });
+
+  it('嵌套依赖声明父库同一版本时在进入串行队列前停止', async () => {
+    const context = await createContext();
+    await writePlatform(context.sourcePath, 'parent-content');
+    const nested = path.join(context.sourcePath, 'dependencies', 'libA');
+    await fs.mkdir(path.join(nested, '.git'), { recursive: true });
+    await fs.writeFile(path.join(nested, '.git', 'commit_hash'), 'aaaaaaaa');
+    await fs.mkdir(path.join(nested, 'macOS'), { recursive: true });
+    await fs.writeFile(path.join(nested, 'macOS', 'lib.a'), 'nested-content');
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'aaaaaaaa',
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    })).rejects.toThrow('Store 嵌套依赖形成循环');
+
+    expect(context.registry.stores.size).toBe(0);
+  });
+
+  it('关闭 v1 更新权限时复用分支仍会识别嵌套循环', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-parent');
+    const commit = 'aaaaaaaa';
+    const legacyEntry = context.registry.stores.get('libA:commitA:macOS')!;
+    context.registry.stores.delete('libA:commitA:macOS');
+    context.registry.stores.set(`libA:${commit}:macOS`, { ...legacyEntry, commit });
+    await fs.rename(
+      path.join(context.storePath, 'libA', 'commitA'),
+      path.join(context.storePath, 'libA', commit)
+    );
+    await writePlatform(context.sourcePath, 'parent-content');
+    const nested = path.join(context.sourcePath, 'dependencies', 'libA');
+    await fs.mkdir(path.join(nested, '.git'), { recursive: true });
+    await fs.writeFile(path.join(nested, '.git', 'commit_hash'), commit);
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    })).rejects.toThrow('Store 嵌套依赖形成循环');
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, 'macOS', 'old.txt'),
+      'utf8'
+    )).resolves.toBe('old-parent');
+    expect(context.registry.stores.get(`libA:${commit}:macOS`)?.integrityVersion).toBeUndefined();
+  });
+
+  it('关闭 v1 更新权限时递归导入复用已有嵌套缓存', async () => {
+    const context = await createContext();
+    await writePlatform(context.sourcePath, 'parent-content');
+    const nestedSource = path.join(context.sourcePath, 'dependencies', 'nestedLib');
+    await fs.mkdir(path.join(nestedSource, '.git'), { recursive: true });
+    const nestedCommit = 'bbbbbbbb';
+    await fs.writeFile(path.join(nestedSource, '.git', 'commit_hash'), nestedCommit);
+    await fs.mkdir(path.join(nestedSource, 'macOS'), { recursive: true });
+    await fs.writeFile(path.join(nestedSource, 'macOS', 'lib.a'), 'new-nested');
+    const nestedStorePath = path.join(
+      context.storePath,
+      'nestedLib',
+      nestedCommit,
+      'macOS'
+    );
+    await fs.mkdir(nestedStorePath, { recursive: true });
+    await fs.writeFile(path.join(nestedStorePath, 'old.txt'), 'old-nested');
+    context.registry.stores.set(`nestedLib:${nestedCommit}:macOS`, {
+      libName: 'nestedLib',
+      commit: nestedCommit,
+      platform: 'macOS',
+      branch: 'main',
+      url: '',
+      size: 1,
+      fileCount: 1,
+      contentHash: 'legacy-v1-hash',
+      usedBy: [],
+      createdAt: '2025-01-01T00:00:00.000Z',
+      lastAccess: '2025-01-02T00:00:00.000Z',
+    });
+
+    const result = await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    });
+
+    expect(result.nestedLibraries).toEqual([{
+      libName: 'nestedLib',
+      commit: nestedCommit,
+      platforms: ['macOS'],
+      isGeneral: false,
+      size: 1,
+    }]);
+    await expect(fs.readFile(path.join(nestedStorePath, 'old.txt'), 'utf8'))
+      .resolves.toBe('old-nested');
+    await expect(fs.access(path.join(nestedStorePath, 'lib.a'))).rejects.toThrow();
+    expect(context.registry.stores.get(`nestedLib:${nestedCommit}:macOS`)?.integrityVersion)
+      .toBeUndefined();
+  });
+
+  it('关闭 v1 更新权限时本地复用不报告物理缺失的平台', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-mac', { size: 11 });
+    await fs.rm(
+      path.join(context.storePath, 'libA', 'commitA', 'macOS'),
+      { recursive: true, force: true }
+    );
+
+    const result = await context.service.importLocalLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    });
+
+    expect(result).toMatchObject({ isGeneral: false, platforms: [], size: 0 });
+    expect(context.registry.stores.get('libA:commitA:macOS')).toMatchObject({
+      size: 11,
+      contentHash: 'legacy-v1-hash',
+    });
+  });
+
+  it('关闭 v1 更新权限时本地复用不报告物理缺失的 General', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'general', 'old-general', { size: 13 });
+    await fs.rm(
+      path.join(context.storePath, 'libA', 'commitA', '_shared'),
+      { recursive: true, force: true }
+    );
+
+    const result = await context.service.importLocalLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    });
+
+    expect(result).toMatchObject({ isGeneral: false, platforms: [], size: 0 });
+    expect(context.registry.stores.get('libA:commitA:general')).toMatchObject({
+      size: 13,
+      contentHash: 'legacy-v1-hash',
+    });
+  });
+
+  it.each([
+    ['macOS', false],
+    ['macOS', true],
+    ['general', false],
+    ['general', true],
+  ] as const)('关闭 v1 更新权限时本地复用不报告空内容: platform=%s, hidden=%s', async (platform, hidden) => {
+    const context = await createContext();
+    await seedLegacyEntry(context, platform, 'old-content', { size: 19 });
+    const contentPath = path.join(
+      context.storePath,
+      'libA',
+      'commitA',
+      platform === 'general' ? '_shared' : platform
+    );
+    await fs.rm(path.join(contentPath, 'old.txt'));
+    if (hidden) await fs.writeFile(path.join(contentPath, '.DS_Store'), 'hidden');
+
+    const result = await context.service.importLocalLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    });
+
+    expect(result).toMatchObject({ isGeneral: false, platforms: [], size: 0 });
+    expect(context.registry.stores.get(`libA:commitA:${platform}`)).toMatchObject({
+      size: 19,
+      contentHash: 'legacy-v1-hash',
+    });
+  });
+
+  it.each([
+    ['悬空符号链接', 'dangling'],
+    ['指向 Store 外部的符号链接', 'external'],
+    ['普通文件', 'file'],
+  ] as const)('关闭 v1 更新权限时拒绝复用%s平台目标', async (_label, targetKind) => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-mac', { size: 11 });
+    const targetPath = path.join(context.storePath, 'libA', 'commitA', 'macOS');
+    await fs.rm(targetPath, { recursive: true, force: true });
+
+    if (targetKind === 'file') {
+      await fs.writeFile(targetPath, 'not-a-directory');
+    } else {
+      const linkTarget = targetKind === 'dangling'
+        ? path.join(context.root, 'missing-target')
+        : path.join(context.root, 'outside-target');
+      if (targetKind === 'external') {
+        await fs.mkdir(linkTarget, { recursive: true });
+        await fs.writeFile(path.join(linkTarget, 'outside.txt'), 'outside');
+      }
+      await fs.symlink(linkTarget, targetPath);
+    }
+
+    await expect(context.service.importLocalLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    })).rejects.toThrow(/Store 写入父级(包含符号链接|不是目录)/);
+
+    expect(context.registry.stores.get('libA:commitA:macOS')).toMatchObject({
+      size: 11,
+      contentHash: 'legacy-v1-hash',
+    });
+    if (targetKind === 'external') {
+      await expect(fs.readFile(path.join(context.root, 'outside-target', 'outside.txt'), 'utf8'))
+        .resolves.toBe('outside');
+    }
+  });
+
+  it('关闭 v1 更新权限时平台库返回容量不重复计算 shared', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-mac', { size: 17 });
+    await seedLegacyEntry(context, '_shared', 'old-shared', { size: 23 });
+
+    const result = await context.service.importLocalLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    });
+
+    expect(result).toMatchObject({ isGeneral: false, platforms: ['macOS'], size: 17 });
+  });
+
+  it('关闭 v1 更新权限时本地导入保留历史平台并导入新增平台', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-mac');
+    await writePlatform(context.sourcePath, 'new-mac');
+    await fs.mkdir(path.join(context.sourcePath, 'iOS'), { recursive: true });
+    await fs.writeFile(path.join(context.sourcePath, 'iOS', 'lib.a'), 'new-ios');
+
+    const result = await context.service.importLocalLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    });
+
+    expect([...result.platforms].sort()).toEqual(['iOS', 'macOS']);
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', 'commitA', 'macOS', 'old.txt'),
+      'utf8'
+    )).resolves.toBe('old-mac');
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', 'commitA', 'macOS', 'lib.a')
+    )).rejects.toThrow();
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', 'commitA', 'iOS', 'lib.a'),
+      'utf8'
+    )).resolves.toBe('new-ios');
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBeUndefined();
+    expect(context.registry.stores.get('libA:commitA:iOS')?.integrityVersion).toBe(2);
+  });
+
+  it('本地导入在 v1 与未知版本并存时保护整个库版本', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-mac');
+    await seedLegacyEntry(context, 'iOS', 'future-ios', { integrityVersion: 99 });
+    await writePlatform(context.sourcePath, 'new-mac');
+
+    await expect(context.service.importLocalLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'local',
+      allowLegacyIntegrityUpgrade: false,
+    })).rejects.toThrow('iOS=v99');
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', 'commitA', 'macOS', 'old.txt'),
+      'utf8'
+    )).resolves.toBe('old-mac');
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBeUndefined();
+    expect(context.registry.stores.get('libA:commitA:iOS')?.integrityVersion).toBe(99);
+  });
+
+  it('替换日志拒绝跳阶段和与阶段不一致的目标状态', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    const id = '1111222233334444';
+    const commitRoot = path.join(context.storePath, 'libA', 'commitA');
+    const targetPath = path.join(commitRoot, 'macOS');
+    const stagingRoot = path.join(commitRoot, `.tanmi-dock-replacement-${id}`);
+    const oldEntry = structuredClone(context.registry.stores.get('libA:commitA:macOS')!);
+    const journal = await StoreReplacementJournal.create({
+      id,
+      libName: 'libA',
+      commit: 'commitA',
+      storePath: context.storePath,
+      stagingRoot,
+      oldLibrary: structuredClone(context.registry.libraries.get('libA:commitA') ?? null),
+      targets: [{
+        platform: 'macOS',
+        sourcePath: context.sourcePath,
+        stagingPath: path.join(stagingRoot, '0-macOS'),
+        targetPath,
+        backupPath: path.join(commitRoot, `.tanmi-dock-replacement-${id}-0-backup`),
+        state: 'planned',
+        oldIntegrity: await getDirectoryIntegrity(targetPath),
+        oldEntry,
+      }],
+    }, path.join(context.journalDir, 'replacements'));
+
+    await expect(journal.updatePhase('promoted')).rejects.toThrow('阶段跳转不合法');
+    await expect(journal.updateTarget(0, { state: 'promoted' }))
+      .rejects.toThrow('状态跳转不合法');
+    expect(journal.getData()).toMatchObject({
+      phase: 'staging',
+      targets: [{ state: 'planned' }],
+    });
+  });
+
+  it('中断发生在提升后、Registry 保存前时恢复旧目录和旧登记', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    const oldEntry = structuredClone(context.registry.stores.get('libA:commitA:macOS')!);
+    const id = '1234567890abcdef';
+    const commitRoot = path.join(context.storePath, 'libA', 'commitA');
+    const targetPath = path.join(commitRoot, 'macOS');
+    const stagingRoot = path.join(commitRoot, `.tanmi-dock-replacement-${id}`);
+    const stagingPath = path.join(stagingRoot, '0-macOS');
+    const backupPath = path.join(commitRoot, `.tanmi-dock-replacement-${id}-0-backup`);
+    const oldIntegrity = await getDirectoryIntegrity(targetPath);
+    await fs.mkdir(stagingPath, { recursive: true });
+    await fs.writeFile(path.join(stagingPath, 'new.txt'), 'new-content');
+    const integrity = await getDirectoryIntegrity(stagingPath);
+    const newEntry = { ...oldEntry, ...integrity };
+    const journal = await StoreReplacementJournal.create({
+      id,
+      libName: 'libA',
+      commit: 'commitA',
+      storePath: context.storePath,
+      stagingRoot,
+      oldLibrary: structuredClone(context.registry.libraries.get('libA:commitA') ?? null),
+      targets: [{
+        platform: 'macOS',
+        sourcePath: context.sourcePath,
+        stagingPath,
+        targetPath,
+        backupPath,
+        state: 'planned',
+        oldIntegrity,
+        oldEntry,
+      }],
+    }, path.join(context.journalDir, 'replacements'));
+    await journal.updateTarget(0, { state: 'staged', integrity, newEntry });
+    await journal.updatePhase('staged');
+    await journal.updatePhase('replacing');
+    await fs.rename(targetPath, backupPath);
+    await journal.updateTarget(0, { state: 'backed-up' });
+    await fs.rename(stagingPath, targetPath);
+    await journal.updateTarget(0, { state: 'promoted' });
+    await journal.updateNewLibrary(createLibrarySnapshot(newEntry.size));
+    await journal.updatePhase('promoted');
+
+    await expect(StoreImportService.recoverPending(
+      context.registry as unknown as RegistryManager,
+      context.storePath,
+      { journalDir: context.journalDir }
+    )).resolves.toBe(1);
+
+    await expect(fs.readFile(path.join(targetPath, 'old.txt'), 'utf8')).resolves.toBe('old-content');
+    await expect(fs.access(path.join(targetPath, 'new.txt'))).rejects.toThrow();
+    expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBeUndefined();
+  });
+
+  it('Registry 保存后目标异常时同时恢复旧目录、平台登记和库级容量', async () => {
+    const context = await createContext();
+    const oldLibrary = createLibrarySnapshot(131, {
+      referencedBy: ['project-a'],
+      lastAccess: '2025-01-02T00:00:00.000Z',
+    });
+    const replacement = await createPromotedReplacement(context, oldLibrary);
+    context.registry.stores.set('libA:commitA:macOS', structuredClone(replacement.newEntry));
+    context.registry.libraries.set('libA:commitA', structuredClone(replacement.newLibrary));
+    await replacement.journal.updatePhase('registry-saved');
+    await fs.writeFile(path.join(replacement.targetPath, 'unexpected.txt'), 'changed-after-save');
+
+    await expect(StoreImportService.recoverPending(
+      context.registry as unknown as RegistryManager,
+      context.storePath,
+      { journalDir: context.journalDir }
+    )).resolves.toBe(1);
+
+    await expect(fs.readFile(path.join(replacement.targetPath, 'old.txt'), 'utf8'))
+      .resolves.toBe('old-content');
+    expect(context.registry.stores.get('libA:commitA:macOS')).toMatchObject(
+      replacement.oldEntry
+    );
+    expect(context.registry.libraries.get('libA:commitA')).toEqual(oldLibrary);
+    await expect(fs.access(replacement.journalPath)).rejects.toThrow();
+  });
+
+  it('替换回滚会恢复旧平台登记并保持旧库级登记缺失', async () => {
+    const context = await createContext();
+    const replacement = await createPromotedReplacement(context, null);
+    context.registry.stores.set('libA:commitA:macOS', structuredClone(replacement.newEntry));
+    context.registry.libraries.set('libA:commitA', structuredClone(replacement.newLibrary));
+    await replacement.journal.updatePhase('registry-saved');
+    await fs.writeFile(path.join(replacement.targetPath, 'unexpected.txt'), 'changed-after-save');
+
+    await expect(StoreImportService.recoverPending(
+      context.registry as unknown as RegistryManager,
+      context.storePath,
+      { journalDir: context.journalDir }
+    )).resolves.toBe(1);
+
+    expect(context.registry.stores.get('libA:commitA:macOS')).toEqual(replacement.oldEntry);
+    expect(context.registry.libraries.get('libA:commitA')).toBeUndefined();
+    await expect(fs.access(replacement.journalPath)).rejects.toThrow();
+  });
+
+  it('Registry 已提交多平台登记时忽略平台集合顺序并完成备份清理', async () => {
+    const context = await createContext();
+    const oldLibrary = createLibrarySnapshot(131);
+    const replacement = await createPromotedReplacement(context, oldLibrary, {
+      platforms: ['macOS', 'iOS'],
+    });
+    context.registry.stores.set('libA:commitA:macOS', structuredClone(replacement.newEntry));
+    context.registry.libraries.set('libA:commitA', {
+      ...structuredClone(replacement.newLibrary),
+      platforms: ['iOS', 'macOS'],
+    });
+    await replacement.journal.updatePhase('registry-saved');
+
+    await expect(StoreImportService.recoverPending(
+      context.registry as unknown as RegistryManager,
+      context.storePath,
+      { journalDir: context.journalDir }
+    )).resolves.toBe(1);
+
+    await expect(fs.readFile(path.join(replacement.targetPath, 'new.txt'), 'utf8'))
+      .resolves.toBe('new-content');
+    await expect(fs.access(replacement.backupPath)).rejects.toThrow();
+    await expect(fs.access(replacement.journalPath)).rejects.toThrow();
+  });
+
+  it('替换恢复前拒绝被符号链接替换的 commit 目录', async () => {
+    const context = await createContext();
+    const replacement = await createPromotedReplacement(
+      context,
+      createLibrarySnapshot(131)
+    );
+    const commitRoot = path.dirname(replacement.targetPath);
+    const preservedCommit = path.join(context.root, 'preserved-commit');
+    const externalTarget = path.join(context.root, 'external-target');
+    await fs.rename(commitRoot, preservedCommit);
+    await fs.mkdir(externalTarget, { recursive: true });
+    const marker = path.join(externalTarget, 'marker.txt');
+    await fs.writeFile(marker, 'must remain');
+    await fs.symlink(externalTarget, commitRoot, 'dir');
+
+    await expect(StoreImportService.recoverPending(
+      context.registry as unknown as RegistryManager,
+      context.storePath,
+      { journalDir: context.journalDir }
+    )).rejects.toThrow('Store 写入父级包含符号链接');
+
+    await expect(fs.readFile(marker, 'utf8')).resolves.toBe('must remain');
+    await expect(fs.access(replacement.journalPath)).resolves.toBeUndefined();
+    await expect(fs.access(path.join(preservedCommit, path.basename(replacement.backupPath))))
+      .resolves.toBeUndefined();
+  });
+
+  it('库级容量被外部修改时不把替换事务误判为已完成', async () => {
+    const context = await createContext();
+    const oldLibrary = createLibrarySnapshot(131);
+    const replacement = await createPromotedReplacement(context, oldLibrary);
+    context.registry.stores.set('libA:commitA:macOS', structuredClone(replacement.newEntry));
+    context.registry.libraries.set('libA:commitA', {
+      ...structuredClone(replacement.newLibrary),
+      size: replacement.newLibrary.size + 4096,
+    });
+    await replacement.journal.updatePhase('registry-saved');
+
+    await expect(StoreImportService.recoverPending(
+      context.registry as unknown as RegistryManager,
+      context.storePath,
+      { journalDir: context.journalDir }
+    )).rejects.toThrow('库级登记与事务快照不一致');
+
+    await expect(fs.readFile(path.join(replacement.targetPath, 'new.txt'), 'utf8'))
+      .resolves.toBe('new-content');
+    await expect(fs.readFile(path.join(replacement.backupPath, 'old.txt'), 'utf8'))
+      .resolves.toBe('old-content');
+    await expect(fs.access(replacement.journalPath)).resolves.toBeUndefined();
+    expect(context.registry.libraries.get('libA:commitA')?.size)
+      .toBe(replacement.newLibrary.size + 4096);
+  });
+
+  it('替换恢复前发现 Registry 与新旧快照均不一致时保留现场', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    const oldEntry = structuredClone(context.registry.stores.get('libA:commitA:macOS')!);
+    const id = '234567890abcdef1';
+    const commitRoot = path.join(context.storePath, 'libA', 'commitA');
+    const targetPath = path.join(commitRoot, 'macOS');
+    const stagingRoot = path.join(commitRoot, `.tanmi-dock-replacement-${id}`);
+    const stagingPath = path.join(stagingRoot, '0-macOS');
+    const backupPath = path.join(commitRoot, `.tanmi-dock-replacement-${id}-0-backup`);
+    const journalPath = path.join(context.journalDir, 'replacements', `${id}.json`);
+    const oldIntegrity = await getDirectoryIntegrity(targetPath);
+    await fs.mkdir(stagingPath, { recursive: true });
+    await fs.writeFile(path.join(stagingPath, 'new.txt'), 'new-content');
+    const integrity = await getDirectoryIntegrity(stagingPath);
+    const newEntry = { ...oldEntry, ...integrity };
+    const journal = await StoreReplacementJournal.create({
+      id,
+      libName: 'libA',
+      commit: 'commitA',
+      storePath: context.storePath,
+      stagingRoot,
+      oldLibrary: structuredClone(context.registry.libraries.get('libA:commitA') ?? null),
+      targets: [{
+        platform: 'macOS',
+        sourcePath: context.sourcePath,
+        stagingPath,
+        targetPath,
+        backupPath,
+        state: 'planned',
+        oldIntegrity,
+        oldEntry,
+      }],
+    }, path.join(context.journalDir, 'replacements'));
+    await journal.updateTarget(0, { state: 'staged', integrity, newEntry });
+    await journal.updatePhase('staged');
+    await journal.updatePhase('replacing');
+    await fs.rename(targetPath, backupPath);
+    await journal.updateTarget(0, { state: 'backed-up' });
+    await fs.rename(stagingPath, targetPath);
+    await journal.updateTarget(0, { state: 'promoted' });
+    await journal.updateNewLibrary(createLibrarySnapshot(newEntry.size));
+    await journal.updatePhase('promoted');
+    context.registry.stores.set('libA:commitA:macOS', {
+      ...oldEntry,
+      integrityVersion: 2,
+      contentHash: 'external-registry-change',
+    });
+
+    await expect(StoreImportService.recoverPending(
+      context.registry as unknown as RegistryManager,
+      context.storePath,
+      { journalDir: context.journalDir }
+    )).rejects.toThrow('当前登记与事务快照不一致');
+
+    await expect(fs.readFile(path.join(targetPath, 'new.txt'), 'utf8')).resolves.toBe('new-content');
+    await expect(fs.readFile(path.join(backupPath, 'old.txt'), 'utf8')).resolves.toBe('old-content');
+    await expect(fs.access(journalPath)).resolves.toBeUndefined();
+    expect(context.registry.stores.get('libA:commitA:macOS')).toMatchObject({
+      integrityVersion: 2,
+      contentHash: 'external-registry-change',
+    });
+  });
+
+  it('替换恢复发现同版本其他平台为未知完整性版本时保留现场', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    const oldEntry = structuredClone(context.registry.stores.get('libA:commitA:macOS')!);
+    const id = '34567890abcdef12';
+    const commitRoot = path.join(context.storePath, 'libA', 'commitA');
+    const targetPath = path.join(commitRoot, 'macOS');
+    const stagingRoot = path.join(commitRoot, `.tanmi-dock-replacement-${id}`);
+    const stagingPath = path.join(stagingRoot, '0-macOS');
+    const backupPath = path.join(commitRoot, `.tanmi-dock-replacement-${id}-0-backup`);
+    const journalPath = path.join(context.journalDir, 'replacements', `${id}.json`);
+    const oldIntegrity = await getDirectoryIntegrity(targetPath);
+    await fs.mkdir(stagingPath, { recursive: true });
+    await fs.writeFile(path.join(stagingPath, 'new.txt'), 'new-content');
+    const integrity = await getDirectoryIntegrity(stagingPath);
+    const newEntry = { ...oldEntry, ...integrity };
+    const journal = await StoreReplacementJournal.create({
+      id,
+      libName: 'libA',
+      commit: 'commitA',
+      storePath: context.storePath,
+      stagingRoot,
+      oldLibrary: structuredClone(context.registry.libraries.get('libA:commitA') ?? null),
+      targets: [{
+        platform: 'macOS',
+        sourcePath: context.sourcePath,
+        stagingPath,
+        targetPath,
+        backupPath,
+        state: 'planned',
+        oldIntegrity,
+        oldEntry,
+      }],
+    }, path.join(context.journalDir, 'replacements'));
+    await journal.updateTarget(0, { state: 'staged', integrity, newEntry });
+    await journal.updatePhase('staged');
+    await journal.updatePhase('replacing');
+    await fs.rename(targetPath, backupPath);
+    await journal.updateTarget(0, { state: 'backed-up' });
+    await fs.rename(stagingPath, targetPath);
+    await journal.updateTarget(0, { state: 'promoted' });
+    await journal.updateNewLibrary(createLibrarySnapshot(newEntry.size));
+    await journal.updatePhase('promoted');
+    await seedLegacyEntry(context, 'iOS', 'future-ios', { integrityVersion: 99 });
+
+    await expect(StoreImportService.recoverPending(
+      context.registry as unknown as RegistryManager,
+      context.storePath,
+      { journalDir: context.journalDir }
+    )).rejects.toThrow('未知完整性版本');
+
+    await expect(fs.readFile(path.join(targetPath, 'new.txt'), 'utf8')).resolves.toBe('new-content');
+    await expect(fs.readFile(path.join(backupPath, 'old.txt'), 'utf8')).resolves.toBe('old-content');
+    await expect(fs.access(journalPath)).resolves.toBeUndefined();
+    expect(context.registry.stores.get('libA:commitA:iOS')?.integrityVersion).toBe(99);
+    expect(context.registry.stores.get('libA:commitA:macOS')).toMatchObject(oldEntry);
+  });
+
+  it('回滚在目录恢复后再次中断时继续恢复 Registry', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    const oldEntry = structuredClone(context.registry.stores.get('libA:commitA:macOS')!);
+    const id = 'abcdef1234567890';
+    const commitRoot = path.join(context.storePath, 'libA', 'commitA');
+    const targetPath = path.join(commitRoot, 'macOS');
+    const stagingRoot = path.join(commitRoot, `.tanmi-dock-replacement-${id}`);
+    const stagingPath = path.join(stagingRoot, '0-macOS');
+    const backupPath = path.join(commitRoot, `.tanmi-dock-replacement-${id}-0-backup`);
+    const oldIntegrity = await getDirectoryIntegrity(targetPath);
+    await fs.mkdir(stagingPath, { recursive: true });
+    await fs.writeFile(path.join(stagingPath, 'new.txt'), 'new-content');
+    const integrity = await getDirectoryIntegrity(stagingPath);
+    const newEntry = { ...oldEntry, ...integrity };
+    const journal = await StoreReplacementJournal.create({
+      id,
+      libName: 'libA',
+      commit: 'commitA',
+      storePath: context.storePath,
+      stagingRoot,
+      oldLibrary: structuredClone(context.registry.libraries.get('libA:commitA') ?? null),
+      targets: [{
+        platform: 'macOS',
+        sourcePath: context.sourcePath,
+        stagingPath,
+        targetPath,
+        backupPath,
+        state: 'planned',
+        oldIntegrity,
+        oldEntry,
+      }],
+    }, path.join(context.journalDir, 'replacements'));
+    await journal.updateTarget(0, { state: 'staged', integrity, newEntry });
+    await journal.updatePhase('staged');
+    await journal.updatePhase('replacing');
+    await fs.rename(targetPath, backupPath);
+    await journal.updateTarget(0, { state: 'backed-up' });
+    await fs.rename(stagingPath, targetPath);
+    await journal.updateTarget(0, { state: 'promoted' });
+    await journal.updateNewLibrary(createLibrarySnapshot(newEntry.size));
+    await journal.updatePhase('promoted');
+
+    // 模拟回滚已经恢复目录，但还没更新日志状态和 Registry 时进程退出。
+    await fs.rm(targetPath, { recursive: true, force: true });
+    await fs.rename(backupPath, targetPath);
+    context.registry.stores.set('libA:commitA:macOS', newEntry);
+
+    await expect(StoreImportService.recoverPending(
+      context.registry as unknown as RegistryManager,
+      context.storePath,
+      { journalDir: context.journalDir }
+    )).resolves.toBe(1);
+
+    await expect(fs.readFile(path.join(targetPath, 'old.txt'), 'utf8')).resolves.toBe('old-content');
+    expect(context.registry.stores.get('libA:commitA:macOS')).toMatchObject(oldEntry);
+    await expect(fs.access(path.join(context.journalDir, 'replacements', `${id}.json`)))
+      .rejects.toThrow();
+  });
+
+  it('替换日志属于其他 Store 时停止恢复且保留原内容和日志', async () => {
+    const recorded = await createContext();
+    const current = await createContext();
+    await seedLegacyEntry(recorded, 'macOS', 'recorded-store-content');
+    const oldEntry = structuredClone(recorded.registry.stores.get('libA:commitA:macOS')!);
+    const id = 'fedcba0987654321';
+    const commitRoot = path.join(recorded.storePath, 'libA', 'commitA');
+    const targetPath = path.join(commitRoot, 'macOS');
+    const stagingRoot = path.join(commitRoot, `.tanmi-dock-replacement-${id}`);
+    const journalPath = path.join(recorded.journalDir, 'replacements', `${id}.json`);
+    await StoreReplacementJournal.create({
+      id,
+      libName: 'libA',
+      commit: 'commitA',
+      storePath: recorded.storePath,
+      stagingRoot,
+      oldLibrary: structuredClone(recorded.registry.libraries.get('libA:commitA') ?? null),
+      targets: [{
+        platform: 'macOS',
+        sourcePath: recorded.sourcePath,
+        stagingPath: path.join(stagingRoot, '0-macOS'),
+        targetPath,
+        backupPath: path.join(commitRoot, `.tanmi-dock-replacement-${id}-0-backup`),
+        state: 'planned',
+        oldIntegrity: await getDirectoryIntegrity(targetPath),
+        oldEntry,
+      }],
+    }, path.join(recorded.journalDir, 'replacements'));
+
+    await expect(StoreImportService.recoverPending(
+      current.registry as unknown as RegistryManager,
+      current.storePath,
+      { journalDir: recorded.journalDir }
+    )).rejects.toThrow('Store 替换日志目标不一致');
+
+    await expect(fs.readFile(path.join(targetPath, 'old.txt'), 'utf8'))
+      .resolves.toBe('recorded-store-content');
+    await expect(fs.access(journalPath)).resolves.toBeUndefined();
+    expect(current.registry.stores.size).toBe(0);
+  });
+
   it('跨文件系统目录分配容量不同但内容相同时通过验证', () => {
     expect(
       storeImportContentsEqual(
@@ -296,6 +1893,30 @@ describe('StoreImportService', () => {
     expect(context.registry.stores.has('libA:commitA:macOS')).toBe(true);
     expect(context.registry.libraries.has('libA:commitA')).toBe(true);
     expect(await StoreImportJournal.listPending(context.journalDir)).toEqual([]);
+  });
+
+  it('普通导入恢复发现同版本其他平台为未知完整性版本时保留现场', async () => {
+    const context = await createContext();
+    const journalPath = await createPromotedRecoveryJournal(context, 'new-mac');
+    await seedLegacyEntry(context, 'iOS', 'future-ios', { integrityVersion: 99 });
+    const targetPath = path.join(context.storePath, 'libA', 'commitA', 'macOS');
+
+    await expect(
+      StoreImportService.recoverPending(
+        context.registry as unknown as RegistryManager,
+        context.storePath,
+        { journalDir: context.journalDir }
+      )
+    ).rejects.toThrow('未知完整性版本');
+
+    await expect(fs.readFile(path.join(targetPath, 'lib.a'), 'utf8')).resolves.toBe('new-mac');
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', 'commitA', 'iOS', 'old.txt'),
+      'utf8'
+    )).resolves.toBe('future-ios');
+    await expect(fs.access(journalPath)).resolves.toBeUndefined();
+    expect(context.registry.stores.get('libA:commitA:iOS')?.integrityVersion).toBe(99);
+    expect(context.registry.stores.has('libA:commitA:macOS')).toBe(false);
   });
 
   it.each([

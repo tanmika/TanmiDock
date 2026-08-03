@@ -6,10 +6,21 @@ import fs from 'fs/promises';
 import path from 'path';
 import * as config from './config.js';
 import { withFileLock } from '../utils/lock.js';
-import { copyDir, getDirSize, copyDirWithProgress, removeDir, countFiles, hashDirectory, getDirectoryIntegrity } from '../utils/fs-utils.js';
+import {
+  CURRENT_INTEGRITY_VERSION,
+  copyDir,
+  getDirSize,
+  copyDirWithProgress,
+  removeDir,
+  countFiles,
+  hashDirectoryV1,
+  getDirectoryContentIdentity,
+  getDirectoryIntegrity,
+} from '../utils/fs-utils.js';
 import { KNOWN_PLATFORM_VALUES, GENERAL_PLATFORM, isPlatformDir, normalizePlatformValue } from './platform.js';
 import * as logger from '../utils/logger.js';
 import { detectLocalCommit } from '../utils/git.js';
+import { classifyIntegrityVersion } from './store-integrity.js';
 
 /**
  * Store 版本类型
@@ -930,7 +941,8 @@ export async function isGeneralLib(libName: string, commit: string): Promise<boo
 }
 
 /**
- * 采集平台目录的完整性信息（size + fileCount + contentHash）
+ * 采集平台目录的内容身份与空间占用快照。
+ * size 是文件系统实际分配空间，仅服务空间统计；fileCount 和 contentHash 用于内容完整性判断。
  * @param libName 库名
  * @param commit commit hash
  * @param platform 平台名
@@ -938,14 +950,28 @@ export async function isGeneralLib(libName: string, commit: string): Promise<boo
  */
 export async function captureIntegrity(
   libName: string, commit: string, platform: string
-): Promise<{ size: number; fileCount: number; contentHash: string }> {
+): Promise<{
+  size: number;
+  fileCount: number;
+  nodeCount: number;
+  contentHash: string;
+  integrityVersion: typeof CURRENT_INTEGRITY_VERSION;
+}> {
   const storePath = await getStorePath();
   const platformPath = getStoreContentPath(storePath, libName, commit, platform);
-  return getDirectoryIntegrity(platformPath);
+  const integrity = await getDirectoryIntegrity(platformPath);
+  logger.debug(
+    `[store-integrity] 采集完成: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+    `path=${platformPath}, allocatedSize=${integrity.size}, fileCount=${integrity.fileCount}, ` +
+    `nodeCount=${integrity.nodeCount}, integrityVersion=${integrity.integrityVersion}, ` +
+    `contentHash=${integrity.contentHash}`
+  );
+  return integrity;
 }
 
 /**
- * 快速校验：仅比较 size 和 fileCount
+ * 快速校验：比较文件数量，同时采集当前空间占用供诊断。
+ * 相同内容在不同文件系统或复制方式下可能占用不同空间，因此 size 不参与完整性判断。
  * @param libName 库名
  * @param commit commit hash
  * @param platform 平台名
@@ -956,32 +982,60 @@ export async function quickVerify(
   libName: string, commit: string, platform: string,
   expected: { size: number; fileCount?: number }
 ): Promise<{ valid: boolean; reason?: string; actual?: { fileCount: number; size: number } }> {
-  if (expected.fileCount == null) {
-    return { valid: true };
+  let platformPath = 'unresolved';
+  try {
+    const storePath = await getStorePath();
+    platformPath = getStoreContentPath(storePath, libName, commit, platform);
+    logger.debug(
+      `[store-integrity] 快速检查开始: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+      `path=${platformPath}, registeredSize=${expected.size}, ` +
+      `registeredFileCount=${expected.fileCount ?? 'missing'}`
+    );
+
+    if (expected.fileCount == null) {
+      logger.debug(
+        `[store-integrity] 快速检查结束: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+        `path=${platformPath}, result=valid, reason=file-count-not-registered, action=defer-to-caller`
+      );
+      return { valid: true };
+    }
+
+    const [actualFileCount, actualSize] = await Promise.all([
+      countFiles(platformPath),
+      getDirSize(platformPath),
+    ]);
+
+    const actual = { fileCount: actualFileCount, size: actualSize };
+    logger.debug(
+      `[store-integrity] 快速检查测量: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+      `path=${platformPath}, actualSize=${actualSize}, actualFileCount=${actualFileCount}`
+    );
+
+    if (actualFileCount !== expected.fileCount) {
+      const reason = `fileCount mismatch: expected ${expected.fileCount}, got ${actualFileCount}`;
+      logger.debug(
+        `[store-integrity] 快速检查结束: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+        `path=${platformPath}, result=invalid, reason=${reason}, action=report-corruption`
+      );
+      return { valid: false, reason, actual };
+    }
+    logger.debug(
+      `[store-integrity] 快速检查结束: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+      `path=${platformPath}, result=valid, reason=file-count-match, action=keep`
+    );
+    return { valid: true, actual };
+  } catch (err) {
+    logger.error(
+      `[store-integrity] 快速检查异常: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+      `path=${platformPath}, registeredSize=${expected.size}, ` +
+      `registeredFileCount=${expected.fileCount}, error=${(err as Error).message}, action=propagate`
+    );
+    throw err;
   }
-
-  const storePath = await getStorePath();
-  const platformPath = getStoreContentPath(storePath, libName, commit, platform);
-
-  const [actualFileCount, actualSize] = await Promise.all([
-    countFiles(platformPath),
-    getDirSize(platformPath),
-  ]);
-
-  const actual = { fileCount: actualFileCount, size: actualSize };
-
-  if (actualFileCount !== expected.fileCount) {
-    return { valid: false, reason: `fileCount mismatch: expected ${expected.fileCount}, got ${actualFileCount}`, actual };
-  }
-  if (actualSize !== expected.size) {
-    return { valid: false, reason: `size mismatch: expected ${expected.size}, got ${actualSize}`, actual };
-  }
-
-  return { valid: true, actual };
 }
 
 /**
- * 完整校验：比较 size、fileCount 和 contentHash
+ * 完整校验：比较文件数量和内容哈希，size 仅作为空间占用快照返回。
  * @param libName 库名
  * @param commit commit hash
  * @param platform 平台名
@@ -990,30 +1044,128 @@ export async function quickVerify(
  */
 export async function fullVerify(
   libName: string, commit: string, platform: string,
-  expected: { size: number; fileCount?: number; contentHash?: string }
-): Promise<{ valid: boolean; reason?: string; actual?: { fileCount: number; size: number; contentHash?: string } }> {
-  // 先做快速校验
-  const quickResult = await quickVerify(libName, commit, platform, expected);
-  if (!quickResult.valid) {
-    return quickResult;
+  expected: {
+    size: number;
+    fileCount?: number;
+    nodeCount?: number;
+    contentHash?: string;
+    integrityVersion?: number;
   }
+): Promise<{
+  valid: boolean;
+  reason?: string;
+  actual?: { fileCount: number; nodeCount?: number; size: number; contentHash?: string };
+}> {
+  let platformPath = 'unresolved';
+  try {
+    const storePath = await getStorePath();
+    platformPath = getStoreContentPath(storePath, libName, commit, platform);
+    logger.debug(
+      `[store-integrity] 完整检查开始: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+      `path=${platformPath}, registeredSize=${expected.size}, ` +
+      `registeredFileCount=${expected.fileCount ?? 'missing'}, ` +
+      `registeredNodeCount=${expected.nodeCount ?? 'missing'}, ` +
+      `integrityVersion=${expected.integrityVersion ?? 1}, ` +
+      `registeredHash=${expected.contentHash ?? 'missing'}`
+    );
 
-  // 如果没有 contentHash，直接通过
-  if (expected.contentHash == null) {
-    return { valid: true, actual: quickResult.actual };
+    const integrityVersion = expected.integrityVersion ?? 1;
+    const integrityState = classifyIntegrityVersion(expected.integrityVersion);
+    if (integrityState === 'unknown') {
+      throw new Error(`不支持的完整性版本: ${integrityVersion}`);
+    }
+
+    if (expected.fileCount == null && expected.contentHash == null) {
+      logger.debug(
+        `[store-integrity] 完整检查结束: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+        `path=${platformPath}, result=valid, reason=integrity-not-registered, action=defer-to-caller`
+      );
+      return { valid: true };
+    }
+
+    const [actualSize, identity] = await Promise.all([
+      getDirSize(platformPath),
+      integrityState === 'current'
+        ? getDirectoryContentIdentity(platformPath)
+        : Promise.resolve(undefined),
+    ]);
+    const actualFileCount = identity?.fileCount ?? (await countFiles(platformPath));
+    const quickActual = {
+      fileCount: actualFileCount,
+      ...(identity ? { nodeCount: identity.nodeCount } : {}),
+      size: actualSize,
+    };
+    logger.debug(
+      `[store-integrity] 完整检查测量: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+      `path=${platformPath}, actualSize=${actualSize}, actualFileCount=${actualFileCount}, ` +
+      `actualNodeCount=${identity?.nodeCount ?? 'not-applicable'}, ` +
+      'actualHash=pending'
+    );
+
+    if (expected.fileCount != null && actualFileCount !== expected.fileCount) {
+      const reason = `fileCount mismatch: expected ${expected.fileCount}, got ${actualFileCount}`;
+      logger.debug(
+        `[store-integrity] 完整检查结束: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+        `path=${platformPath}, result=invalid, reason=${reason}, action=report-corruption`
+      );
+      return { valid: false, reason, actual: quickActual };
+    }
+
+    if (expected.contentHash == null) {
+      logger.debug(
+        `[store-integrity] 完整检查结束: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+        `path=${platformPath}, result=valid, reason=content-hash-not-registered, action=defer-to-caller`
+      );
+      return { valid: true, actual: quickActual };
+    }
+
+    if (
+      integrityState === 'current' &&
+      (expected.nodeCount == null || identity?.nodeCount !== expected.nodeCount)
+    ) {
+      const reason = expected.nodeCount == null
+        ? 'nodeCount missing for integrity v2'
+        : `nodeCount mismatch: expected ${expected.nodeCount}, got ${identity?.nodeCount ?? 'unknown'}`;
+      logger.debug(
+        `[store-integrity] 完整检查结束: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+        `path=${platformPath}, result=invalid, reason=${reason}, action=report-corruption`
+      );
+      return { valid: false, reason, actual: quickActual };
+    }
+
+    const actualHash = identity?.contentHash ?? (await hashDirectoryV1(platformPath));
+    const actual = { ...quickActual, contentHash: actualHash };
+    logger.debug(
+      `[store-integrity] 完整检查测量: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+      `path=${platformPath}, actualSize=${actualSize}, actualFileCount=${actualFileCount}, ` +
+      `actualHash=${actualHash}`
+    );
+
+    if (actualHash !== expected.contentHash) {
+      const reason = `contentHash mismatch: expected ${expected.contentHash}, got ${actualHash}`;
+      logger.debug(
+        `[store-integrity] 完整检查结束: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+        `path=${platformPath}, result=invalid, reason=${reason}, action=report-corruption`
+      );
+      return { valid: false, reason, actual };
+    }
+
+    logger.debug(
+      `[store-integrity] 完整检查结束: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+      `path=${platformPath}, result=valid, reason=content-identity-match, action=keep`
+    );
+    return { valid: true, actual };
+  } catch (err) {
+    logger.error(
+      `[store-integrity] 完整检查异常: lib=${libName}, commit=${commit}, platform=${platform}, ` +
+      `path=${platformPath}, registeredSize=${expected.size}, ` +
+      `registeredFileCount=${expected.fileCount ?? 'missing'}, ` +
+      `registeredNodeCount=${expected.nodeCount ?? 'missing'}, ` +
+      `integrityVersion=${expected.integrityVersion ?? 1}, ` +
+      `registeredHash=${expected.contentHash ?? 'missing'}, error=${(err as Error).message}, action=propagate`
+    );
+    throw err;
   }
-
-  const storePath = await getStorePath();
-  const platformPath = getStoreContentPath(storePath, libName, commit, platform);
-  const actualHash = await hashDirectory(platformPath);
-
-  const actual = { ...quickResult.actual!, contentHash: actualHash };
-
-  if (actualHash !== expected.contentHash) {
-    return { valid: false, reason: `contentHash mismatch: expected ${expected.contentHash}, got ${actualHash}`, actual };
-  }
-
-  return { valid: true, actual };
 }
 
 export default {

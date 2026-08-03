@@ -3,6 +3,7 @@
  */
 import fs from 'fs/promises';
 import path from 'path';
+import { clearLine, cursorTo } from 'node:readline';
 import { Command } from 'commander';
 import { checkCodepacEnvironment } from '../core/codepac.js';
 import type { CodepacEnvironmentCheck } from '../core/codepac.js';
@@ -27,6 +28,11 @@ import type {
   StoreSpaceTotals,
 } from '../core/space/types.js';
 import { withGlobalLock } from '../utils/global-lock.js';
+import {
+  classifyIntegrityVersion,
+  getUnknownIntegrityCommitKeys,
+  hasUnknownIntegrityVersion,
+} from '../core/store-integrity.js';
 import {
   info,
   warn,
@@ -88,6 +94,19 @@ interface IntegrityIssue {
     expected: { fileCount?: number; size?: number; contentHash?: string };
     actual: { fileCount: number; size: number; contentHash?: string };
   }[];
+  /** 历史 v1 内容身份；仅报告，实际使用时由 td link 更新。 */
+  legacyIntegrityStores: {
+    libName: string;
+    commit: string;
+    platform: string;
+  }[];
+  /** 未识别的完整性版本；禁止自动校验、删除或替换。 */
+  unknownIntegrityStores: {
+    libName: string;
+    commit: string;
+    platform: string;
+    integrityVersion: number;
+  }[];
 }
 
 interface CheckResult {
@@ -140,14 +159,15 @@ function createSpaceProgressRenderer(label: string): {
   update: (progress: SpaceSnapshotProgress) => void;
   close: () => void;
 } {
-  let lineWidth = 0;
+  let hasLiveLine = false;
   let lastReported = -1;
 
   const close = (): void => {
-    if (lineWidth > 0 && process.stdout.isTTY) {
-      process.stdout.write(`\r${' '.repeat(lineWidth)}\r`);
+    if (hasLiveLine && process.stdout.isTTY) {
+      clearLine(process.stdout, 0);
+      cursorTo(process.stdout, 0);
     }
-    lineWidth = 0;
+    hasLiveLine = false;
   };
 
   return {
@@ -160,9 +180,10 @@ function createSpaceProgressRenderer(label: string): {
         ? `${label}: 正在汇总 Store 总占用...`
         : `${label}: ${progress.completedCommits}/${progress.totalCommits} 个版本`;
       if (process.stdout.isTTY) {
-        const padded = message.padEnd(Math.max(lineWidth, message.length));
-        lineWidth = padded.length;
-        process.stdout.write(`\r${padded}`);
+        clearLine(process.stdout, 0);
+        cursorTo(process.stdout, 0);
+        process.stdout.write(message);
+        hasLiveLine = true;
         return;
       }
 
@@ -273,7 +294,8 @@ async function runCheckInternal(options: CheckOptions): Promise<void> {
 
   const hasIntegrityIssues = result.summary.integrityIssues > 0;
   const hasReportedIssues = hasIntegrityIssues || result.summary.spaceIssues > 0;
-  const hasRepairableIssues = hasIntegrityIssues || hasSpaceCalibrationChoice(result.space);
+  const hasRepairableIssues =
+    integrityRepairCount(result.integrity) > 0 || hasSpaceCalibrationChoice(result.space);
   const hasEnvErrors = result.summary.envErrors > 0;
 
   // dry-run 模式
@@ -463,7 +485,8 @@ async function collectAllIssues(options: CollectOptions = {}): Promise<CheckResu
     integrity.danglingLinks.length +
     integrity.orphanLibraries.length +
     integrity.staleReferences.length +
-    integrity.corruptedStores.length;
+    integrity.corruptedStores.length +
+    integrity.unknownIntegrityStores.length;
 
   const reclaimableSize = space.totals?.reclaimable.bytes
     ?? integrity.orphanLibraries.reduce((sum, lib) => sum + lib.size, 0);
@@ -575,6 +598,8 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
     missingLibraries: [],
     staleReferences: [],
     corruptedStores: [],
+    legacyIntegrityStores: [],
+    unknownIntegrityStores: [],
   };
 
   // 尝试加载 registry
@@ -592,8 +617,27 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
 
   const projects = registry.listProjects();
   const staleProjectHashes = new Set(await registry.findStaleProjects());
+  const stores = registry.listStores();
+  const unknownIntegrityCommits = getUnknownIntegrityCommitKeys(stores);
+  for (const entry of stores) {
+    if (!hasUnknownIntegrityVersion(entry)) continue;
+    result.unknownIntegrityStores.push({
+      libName: entry.libName,
+      commit: entry.commit,
+      platform: entry.platform,
+      integrityVersion: entry.integrityVersion,
+    });
+    unknownIntegrityCommits.add(commitKey(entry.libName, entry.commit));
+    warn(
+      `[check-integrity] 未知完整性版本: lib=${entry.libName}, commit=${entry.commit}, ` +
+      `platform=${entry.platform}, integrityVersion=${entry.integrityVersion}, ` +
+      'action=protect-entire-commit'
+    );
+  }
   debug(
-    `[check] 数据一致性检查开始: store=${storePath}, projects=${projects.length}, integrity=${options?.integrity ?? false}, readOnly=${options?.readOnly ?? false}`
+    `[check] 数据一致性检查开始: store=${storePath}, projects=${projects.length}, ` +
+    `stores=${stores.length}, unknownIntegrityStores=${result.unknownIntegrityStores.length}, ` +
+    `integrity=${options?.integrity ?? false}, readOnly=${options?.readOnly ?? false}`
   );
 
   // 1. 检查项目和链接
@@ -697,6 +741,14 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
 
         const libKey = registry.getLibraryKey(libName, commit);
         const libInfo = registry.getLibrary(libKey);
+
+        if (unknownIntegrityCommits.has(commitKey(libName, commit))) {
+          warn(
+            `[check] Store 自动处理已停止: lib=${libName}, commit=${commit}, ` +
+            'reason=unknown-integrity-version, action=protect-entire-commit'
+          );
+          continue;
+        }
 
         if (!libInfo) {
           const size = await getDirSizeRecursive(commitPath);
@@ -811,14 +863,35 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
 
   // 4. --integrity 模式：校验 StoreEntry 文件完整性
   if (options?.integrity) {
-    const stores = registry.listStores();
     for (const entry of stores) {
-      if (entry.fileCount != null && entry.contentHash) {
+      if (unknownIntegrityCommits.has(commitKey(entry.libName, entry.commit))) {
+        continue;
+      }
+      const integrityVersion = entry.integrityVersion ?? 1;
+      const integrityState = classifyIntegrityVersion(entry.integrityVersion);
+      if (integrityState === 'legacy') {
+        result.legacyIntegrityStores.push({
+          libName: entry.libName,
+          commit: entry.commit,
+          platform: entry.platform,
+        });
+        debug(
+          `[check-integrity] 历史记录识别: lib=${entry.libName}, commit=${entry.commit}, ` +
+          `platform=${entry.platform}, integrityVersion=1, action=upgrade-on-use`
+        );
+        continue;
+      }
+      if (integrityState === 'unknown') {
+        continue;
+      }
+      if (entry.fileCount != null && entry.nodeCount != null && entry.contentHash) {
         // 有 fileCount 的做 fullVerify
         const expectedData = {
           size: entry.size,
           fileCount: entry.fileCount,
+          nodeCount: entry.nodeCount,
           contentHash: entry.contentHash,
+          integrityVersion,
         };
         const verifyResult = await store.fullVerify(entry.libName, entry.commit, entry.platform, expectedData);
         if (!verifyResult.valid) {
@@ -837,7 +910,7 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
           commit: entry.commit,
           platform: entry.platform,
           kind: 'missing_integrity_record',
-          reason: 'missing integrity record',
+          reason: 'incomplete integrity v2 record',
           expected: { size: entry.size },
           actual: { fileCount: 0, size: 0 },
         });
@@ -846,7 +919,7 @@ async function checkIntegrity(options?: { integrity?: boolean; readOnly?: boolea
   }
 
   debug(
-    `[check] 数据一致性检查完成: invalidProjects=${result.invalidProjects.length}, danglingLinks=${result.danglingLinks.length}, orphanLibraries=${result.orphanLibraries.length}, uncachedDependencies=${result.missingLibraries.length}, staleReferences=${result.staleReferences.length}, corruptedStores=${result.corruptedStores.length}`
+    `[check] 数据一致性检查完成: invalidProjects=${result.invalidProjects.length}, danglingLinks=${result.danglingLinks.length}, orphanLibraries=${result.orphanLibraries.length}, uncachedDependencies=${result.missingLibraries.length}, staleReferences=${result.staleReferences.length}, corruptedStores=${result.corruptedStores.length}, legacyIntegrityStores=${result.legacyIntegrityStores.length}, unknownIntegrityStores=${result.unknownIntegrityStores.length}`
   );
   return result;
 }
@@ -924,6 +997,22 @@ function renderReport(result: CheckResult): void {
       : `${integ.corruptedStores.length} 个损坏的 Store 条目`,
     false
   );
+  if (integ.legacyIntegrityStores.length > 0) {
+    renderCheck(
+      '历史完整性记录',
+      true,
+      `${integ.legacyIntegrityStores.length} 个，使用时更新`,
+      true
+    );
+  }
+  if (integ.unknownIntegrityStores.length > 0) {
+    renderCheck(
+      '未知完整性版本',
+      false,
+      `${integ.unknownIntegrityStores.length} 个，需升级客户端或人工核查`,
+      false
+    );
+  }
 
   blank();
   info('空间一致性');
@@ -932,13 +1021,18 @@ function renderReport(result: CheckResult): void {
     renderCheck('空间审计', false, result.space.error, false);
   } else if (result.space.totals) {
     const totals = result.space.totals;
+    const onlyUnregistered =
+      result.space.issues.length > 0 &&
+      result.space.issues.every((issue) => issue.kind === 'unregistered');
     renderCheck(
       '空间审计',
       result.space.issues.length === 0,
       result.space.issues.length === 0
         ? `实际占用 ${formatSize(totals.physical.bytes)}，登记容量一致`
-        : `${result.space.issues.length} 个差异，实际 ${formatSize(totals.physical.bytes)}，登记 ${formatSize(totals.registered.bytes)}`,
-      false
+        : onlyUnregistered
+          ? `${result.space.issues.length} 个未登记平台待处理，实际 ${formatSize(totals.physical.bytes)}，登记 ${formatSize(totals.registered.bytes)}`
+          : `${result.space.issues.length} 个差异，实际 ${formatSize(totals.physical.bytes)}，登记 ${formatSize(totals.registered.bytes)}`,
+      onlyUnregistered
     );
     for (const issue of result.space.issues.slice(0, 20)) {
       debug(
@@ -1062,6 +1156,52 @@ function hasSpaceCalibrationChoice(space: CheckResult['space']): boolean {
   );
 }
 
+type UnregisteredAction = 'keep' | 'delete-unreferenced';
+
+async function chooseUnregisteredAction(
+  space: CheckResult['space'],
+  calibrateSpace: boolean,
+  source: 'fix-all' | 'selective'
+): Promise<UnregisteredAction | null> {
+  const plan = space.calibrationPlan;
+  if (
+    !calibrateSpace ||
+    !plan ||
+    plan.unregistered.totalCount === 0 ||
+    plan.unregistered.deletableCount === 0
+  ) {
+    return 'keep';
+  }
+
+  blank();
+  const action = await selectWithCancel({
+    message: '未登记平台如何处理?',
+    choices: [
+      {
+        name: '暂不处理',
+        value: 'keep' as const,
+        description: `保留全部 ${plan.unregistered.totalCount} 项内容`,
+      },
+      {
+        name: '删除无项目引用的内容',
+        value: 'delete-unreferenced' as const,
+        description: `删除 ${plan.unregistered.deletableCount} 项，保留 ${plan.unregistered.protectedCount} 项`,
+      },
+    ],
+  });
+  if (action === PROMPT_CANCELLED) {
+    info('已取消');
+    debug(`[check] 未登记平台处理取消: source=${source}`);
+    return null;
+  }
+  debug(
+    `[check] 未登记平台处理选择: source=${source}, action=${action}, ` +
+    `total=${plan.unregistered.totalCount}, deletable=${plan.unregistered.deletableCount}, ` +
+    `protected=${plan.unregistered.protectedCount}`
+  );
+  return action;
+}
+
 function renderUncachedDependencyHint(issues: IntegrityIssue): void {
   if (issues.missingLibraries.length === 0) return;
   blank();
@@ -1099,10 +1239,18 @@ async function interactiveCheck(result: CheckResult, options: CheckOptions): Pro
       return;
     }
 
+    const calibrateSpace = hasSpaceCalibrationChoice(result.space);
+    const unregisteredAction = await chooseUnregisteredAction(
+      result.space,
+      calibrateSpace,
+      'fix-all'
+    );
+    if (unregisteredAction == null) return;
+
     await fixAllIssues(result.integrity, result.space, {
       force: true,
-      calibrateSpace: hasSpaceCalibrationChoice(result.space),
-      deleteUnregistered: false,
+      calibrateSpace,
+      deleteUnregistered: unregisteredAction === 'delete-unreferenced',
       verifyStoreIntegrity: options.integrity,
     });
     renderUncachedDependencyHint(result.integrity);
@@ -1161,6 +1309,24 @@ async function selectiveFix(
     });
   }
 
+  if (issues.legacyIntegrityStores.length > 0) {
+    info(`历史完整性记录 (${issues.legacyIntegrityStores.length}，使用时更新):`);
+    for (const item of issues.legacyIntegrityStores) {
+      hint(`  - ${item.libName}/${item.commit.slice(0, 7)}/${item.platform}`);
+    }
+    blank();
+  }
+
+  if (issues.unknownIntegrityStores.length > 0) {
+    info(`未知完整性版本 (${issues.unknownIntegrityStores.length}，已停止自动处理):`);
+    for (const item of issues.unknownIntegrityStores) {
+      hint(
+        `  - ${item.libName}/${item.commit.slice(0, 7)}/${item.platform}: v${item.integrityVersion}`
+      );
+    }
+    blank();
+  }
+
   if (hasSpaceCalibrationChoice(result.space)) {
     choices.push({
       name: `校准 ${result.space.issues.length} 个空间差异`,
@@ -1208,39 +1374,18 @@ async function selectiveFix(
     corruptedStores: selected.includes('corruptedStores')
       ? issues.corruptedStores
       : [],
+    legacyIntegrityStores: [],
+    unknownIntegrityStores: [],
   };
 
   const calibrateSpace = selected.includes('spaceCalibration');
-  let deleteUnregistered = false;
-  const spacePlan = result.space.calibrationPlan;
-  if (
-    calibrateSpace &&
-    spacePlan &&
-    spacePlan.unregistered.totalCount > 0 &&
-    spacePlan.unregistered.deletableCount > 0
-  ) {
-    blank();
-    const unregisteredAction = await selectWithCancel({
-      message: '未登记平台如何处理?',
-      choices: [
-        {
-          name: '暂不处理',
-          value: 'keep' as const,
-          description: `保留全部 ${spacePlan.unregistered.totalCount} 项内容`,
-        },
-        {
-          name: '删除无项目引用的内容',
-          value: 'delete-unreferenced' as const,
-          description: `删除 ${spacePlan.unregistered.deletableCount} 项，保留 ${spacePlan.unregistered.protectedCount} 项`,
-        },
-      ],
-    });
-    if (unregisteredAction === PROMPT_CANCELLED) {
-      info('已取消');
-      return;
-    }
-    deleteUnregistered = unregisteredAction === 'delete-unreferenced';
-  }
+  const unregisteredAction = await chooseUnregisteredAction(
+    result.space,
+    calibrateSpace,
+    'selective'
+  );
+  if (unregisteredAction == null) return;
+  const deleteUnregistered = unregisteredAction === 'delete-unreferenced';
 
   debug(
     `[check] 选择性修复输入: selected=${selected.join(',')}, calibrateSpace=${calibrateSpace}, unregisteredAction=${deleteUnregistered ? 'delete-unreferenced' : 'keep'}`
@@ -1276,6 +1421,9 @@ function showSpaceDetails(space: CheckResult['space']): void {
   info(`  未登记平台    ${plan.unregistered.totalCount} 项，合计 ${formatSize(plan.unregistered.totalBytes)}`);
   if (plan.unregistered.protectedCount > 0) {
     info(`  引用保护        ${plan.unregistered.protectedCount} 项`);
+  }
+  if (plan.protectedIntegrity.length > 0) {
+    warn(`  版本保护        ${plan.protectedIntegrity.length} 个库版本使用未知完整性版本`);
   }
   const otherIssues = space.issues.filter((issue) =>
     !['changed', 'missing', 'duplicate-record', 'unregistered'].includes(issue.kind)
@@ -1422,6 +1570,8 @@ async function revalidateIntegritySelection(
       current.corruptedStores,
       (issue) => JSON.stringify([issue.libName, issue.commit, issue.platform, issue.kind ?? 'integrity'])
     ),
+    legacyIntegrityStores: [],
+    unknownIntegrityStores: [],
   };
   debug(
     `[check] 锁内重新检查完成: selected=${integrityRepairCount(selected)}, retained=${integrityRepairCount(revalidated)}, currentUncachedDependencies=${current.missingLibraries.length}, invalidProjects=${revalidated.invalidProjects.length}, danglingLinks=${revalidated.danglingLinks.length}, orphanLibraries=${revalidated.orphanLibraries.length}, staleReferences=${revalidated.staleReferences.length}, corruptedStores=${revalidated.corruptedStores.length}`
@@ -1546,7 +1696,7 @@ async function applySpaceCalibration(
     (issue) => issue.kind === 'reference-mismatch'
   );
   debug(
-    `[check] 空间校准计划: plan=${plan.id}, snapshot=${snapshot.id}, metadataActions=${plan.actions.length}, changed=${plan.summary.changedCount}, missing=${plan.summary.missingCount}, duplicates=${plan.summary.duplicateSharedCount}, unregistered=${plan.unregistered.totalCount}, deletable=${plan.unregistered.deletableCount}, protected=${plan.unregistered.protectedCount}, willDelete=${willDelete}`
+    `[check] 空间校准计划: plan=${plan.id}, snapshot=${snapshot.id}, metadataActions=${plan.actions.length}, changed=${plan.summary.changedCount}, missing=${plan.summary.missingCount}, duplicates=${plan.summary.duplicateSharedCount}, unregistered=${plan.unregistered.totalCount}, deletable=${plan.unregistered.deletableCount}, protected=${plan.unregistered.protectedCount}, protectedIntegrity=${plan.protectedIntegrity.length}, willDelete=${willDelete}`
   );
 
   if (plan.actions.length === 0 && !willDelete) {
@@ -1621,6 +1771,15 @@ function commitKey(libName: string, commit: string): string {
   return JSON.stringify([libName, commit]);
 }
 
+function parseLibraryKey(libKey: string): { libName: string; commit: string } | null {
+  const colonIndex = libKey.lastIndexOf(':');
+  if (colonIndex === -1) return null;
+  return {
+    libName: libKey.slice(0, colonIndex),
+    commit: libKey.slice(colonIndex + 1),
+  };
+}
+
 function buildCorruptedSelections(
   corrupted: IntegrityIssue['corruptedStores'],
   includeShared: boolean
@@ -1685,6 +1844,7 @@ function resolvedIssueCount(
 interface IntegrityRepairResult {
   fixed: number;
   failed: number;
+  protected: number;
 }
 
 async function applyAllIssueFixes(issues: IntegrityIssue): Promise<IntegrityRepairResult> {
@@ -1695,17 +1855,53 @@ async function applyAllIssueFixes(issues: IntegrityIssue): Promise<IntegrityRepa
   const spaceService = new SpaceService(registry, storePath);
   const executor = spaceService.createCleanupExecutor();
   const recovered = await executor.recoverPending();
-  debug(
-    `[check] 修复开始: invalidProjects=${issues.invalidProjects.length}, danglingLinks=${issues.danglingLinks.length}, orphanLibraries=${issues.orphanLibraries.length}, staleReferences=${issues.staleReferences.length}, corruptedStores=${issues.corruptedStores.length}, recovered=${recovered}`
+  const currentStores = registry.listStores();
+  const unknownIntegrityCommits = getUnknownIntegrityCommitKeys(currentStores);
+  const protectedOrphans = issues.orphanLibraries.filter((item) =>
+    unknownIntegrityCommits.has(commitKey(item.libName, item.commit))
   );
+  const protectedCorruptions = issues.corruptedStores.filter((item) =>
+    unknownIntegrityCommits.has(commitKey(item.libName, item.commit))
+  );
+  const repairableOrphans = issues.orphanLibraries.filter((item) =>
+    !unknownIntegrityCommits.has(commitKey(item.libName, item.commit))
+  );
+  const repairableCorruptions = issues.corruptedStores.filter((item) =>
+    !unknownIntegrityCommits.has(commitKey(item.libName, item.commit))
+  );
+  debug(
+    `[check] 修复开始: invalidProjects=${issues.invalidProjects.length}, danglingLinks=${issues.danglingLinks.length}, ` +
+    `orphanLibraries=${issues.orphanLibraries.length}, staleReferences=${issues.staleReferences.length}, ` +
+    `corruptedStores=${issues.corruptedStores.length}, protectedUnknown=${protectedOrphans.length + protectedCorruptions.length}, recovered=${recovered}`
+  );
+  for (const item of [...protectedOrphans, ...protectedCorruptions]) {
+    warn(
+      `[check] Store 修复已停止: lib=${item.libName}, commit=${item.commit}, ` +
+      `platform=${'platform' in item ? item.platform ?? 'all' : 'all'}, ` +
+      'reason=unknown-integrity-version, action=protect-entire-commit'
+    );
+  }
 
   let fixed = 0;
   let failed = 0;
+  let protectedCount = protectedOrphans.length + protectedCorruptions.length;
 
   // 1. 清理无效项目
   for (const p of issues.invalidProjects) {
     try {
-      registry.removeProject(p.hash);
+      const protectedReferences = currentStores.filter((entry) =>
+        unknownIntegrityCommits.has(commitKey(entry.libName, entry.commit)) &&
+        entry.usedBy.includes(p.hash)
+      );
+      registry.removeProject(p.hash, { preserveStoreCommits: unknownIntegrityCommits });
+      if (protectedReferences.length > 0) {
+        warn(
+          `[check] 无效项目登记清理保留未知版本引用: project=${p.hash}, path=${p.path}, ` +
+          `entries=${protectedReferences
+            .map((entry) => `${entry.libName}/${entry.commit}/${entry.platform}:v${entry.integrityVersion}`)
+            .join(',')}, action=keep-store-registry`
+        );
+      }
       success(`清理项目: ${p.path}`);
       fixed++;
     } catch (err) {
@@ -1743,7 +1939,7 @@ async function applyAllIssueFixes(issues: IntegrityIssue): Promise<IntegrityRepa
 
   // 3. 删除孤立库。显式修复允许清理该版本中的未登记内容。
   const orphanSelections = [...new Map(
-    issues.orphanLibraries.map((lib) => [
+    repairableOrphans.map((lib) => [
       commitKey(lib.libName, lib.commit),
       { id: { libName: lib.libName, commit: lib.commit }, platforms: 'all' as const },
     ])
@@ -1754,7 +1950,7 @@ async function applyAllIssueFixes(issues: IntegrityIssue): Promise<IntegrityRepa
       allowUnknownContent: true,
       category: 'orphan-library',
     });
-    fixed += resolvedIssueCount(result, issues.orphanLibraries);
+    fixed += resolvedIssueCount(result, repairableOrphans);
     for (const group of result?.succeeded ?? []) {
       success(`[ok] 删除孤立库: ${group.id.libName}/${group.id.commit.slice(0, 7)}`);
     }
@@ -1770,17 +1966,24 @@ async function applyAllIssueFixes(issues: IntegrityIssue): Promise<IntegrityRepa
   // 4. 移除失效引用
   for (const ref of issues.staleReferences) {
     try {
-      // 移除 StoreEntry 引用（该库的所有平台）
-      // 使用 lastIndexOf 安全解析 libKey，处理 libName 可能包含冒号的情况
-      const colonIndex = ref.libKey.lastIndexOf(':');
-      if (colonIndex === -1) {
+      const parsed = parseLibraryKey(ref.libKey);
+      if (!parsed) {
         error(`[err] 无效的 libKey: ${ref.libKey}`);
         failed++;
         continue;
       }
-      const libName = ref.libKey.slice(0, colonIndex);
-      const commit = ref.libKey.slice(colonIndex + 1);
-      const storeKeys = registry.getLibraryStoreKeys(libName, commit);
+      if (unknownIntegrityCommits.has(commitKey(parsed.libName, parsed.commit))) {
+        protectedCount++;
+        warn(
+          `[check] 失效引用修复已停止: lib=${parsed.libName}, commit=${parsed.commit}, ` +
+          `project=${ref.projectHash}, path=${ref.projectPath}, ` +
+          'reason=unknown-integrity-version, action=keep-store-registry'
+        );
+        continue;
+      }
+
+      // 移除 StoreEntry 引用（该库的所有平台）。
+      const storeKeys = registry.getLibraryStoreKeys(parsed.libName, parsed.commit);
       for (const storeKey of storeKeys) {
         registry.removeStoreReference(storeKey, ref.projectHash);
       }
@@ -1793,21 +1996,21 @@ async function applyAllIssueFixes(issues: IntegrityIssue): Promise<IntegrityRepa
   }
 
   // 5. 清理损坏的 Store 条目。共享冲突整版本处理，其他问题按平台处理。
-  const orphanKeys = new Set(issues.orphanLibraries.map((item) => commitKey(item.libName, item.commit)));
-  const sharedCorruptions = issues.corruptedStores.filter(
+  const orphanKeys = new Set(repairableOrphans.map((item) => commitKey(item.libName, item.commit)));
+  const sharedCorruptions = repairableCorruptions.filter(
     (item) => (item.kind === 'shared_platform_conflict' || item.platform === SHARED_PLATFORM)
       && !orphanKeys.has(commitKey(item.libName, item.commit))
   );
   const sharedCorruptionKeys = new Set(
     sharedCorruptions.map((item) => commitKey(item.libName, item.commit))
   );
-  const platformCorruptions = issues.corruptedStores.filter(
+  const platformCorruptions = repairableCorruptions.filter(
     (item) => !orphanKeys.has(commitKey(item.libName, item.commit))
       && !sharedCorruptionKeys.has(commitKey(item.libName, item.commit))
   );
   for (const cleanup of [
     {
-      items: issues.corruptedStores.filter(
+      items: repairableCorruptions.filter(
         (item) => sharedCorruptionKeys.has(commitKey(item.libName, item.commit))
       ),
       selections: buildCorruptedSelections(sharedCorruptions, true),
@@ -1851,8 +2054,11 @@ async function applyAllIssueFixes(issues: IntegrityIssue): Promise<IntegrityRepa
   } else {
     success(`修复完成: ${fixed} 个问题已解决`);
   }
-  debug(`[check] 修复完成: fixed=${fixed}, failed=${failed}`);
-  return { fixed, failed };
+  if (protectedCount > 0) {
+    warn(`未知完整性版本保护: 保留 ${protectedCount} 项相关登记或缓存`);
+  }
+  debug(`[check] 修复完成: fixed=${fixed}, failed=${failed}, protected=${protectedCount}`);
+  return { fixed, failed, protected: protectedCount };
 }
 
 // ============ 工具函数 ============
@@ -1915,6 +2121,12 @@ export async function interactiveCheckForTest(
   await interactiveCheck(result, options);
 }
 
+export async function applyAllIssueFixesForTest(
+  issues: IntegrityIssue
+): Promise<IntegrityRepairResult> {
+  return applyAllIssueFixes(issues);
+}
+
 /**
  * 修复问题（兼容旧 repair 命令）
  */
@@ -1968,9 +2180,13 @@ export async function checkStoreIntegrity(): Promise<IntegrityIssue['corruptedSt
   }
 
   const stores = registry.listStores();
+  const unknownIntegrityCommits = getUnknownIntegrityCommitKeys(stores);
   const scannedCommits = new Set<string>();
   for (const entry of stores) {
     const commitKey = `${entry.libName}:${entry.commit}`;
+    if (unknownIntegrityCommits.has(JSON.stringify([entry.libName, entry.commit]))) {
+      continue;
+    }
     if (!scannedCommits.has(commitKey)) {
       scannedCommits.add(commitKey);
       const storePath = await store.getStorePath();
@@ -1990,11 +2206,15 @@ export async function checkStoreIntegrity(): Promise<IntegrityIssue['corruptedSt
       }
     }
 
-    if (entry.fileCount != null && entry.contentHash) {
+    const integrityVersion = entry.integrityVersion ?? 1;
+    if (classifyIntegrityVersion(entry.integrityVersion) !== 'current') continue;
+    if (entry.fileCount != null && entry.nodeCount != null && entry.contentHash) {
       const expectedData = {
         size: entry.size,
         fileCount: entry.fileCount,
+        nodeCount: entry.nodeCount,
         contentHash: entry.contentHash,
+        integrityVersion,
       };
       const verifyResult = await store.fullVerify(entry.libName, entry.commit, entry.platform, expectedData);
       if (!verifyResult.valid) {
@@ -2013,7 +2233,7 @@ export async function checkStoreIntegrity(): Promise<IntegrityIssue['corruptedSt
         commit: entry.commit,
         platform: entry.platform,
         kind: 'missing_integrity_record',
-        reason: 'missing integrity record',
+        reason: 'incomplete integrity v2 record',
         expected: { size: entry.size },
         actual: { fileCount: 0, size: 0 },
       });
@@ -2047,14 +2267,30 @@ async function applyCorruptedStoreFixes(
   const spaceService = new SpaceService(registry, storePath);
   const executor = spaceService.createCleanupExecutor();
   const recovered = await executor.recoverPending();
-  debug(`[check] 兼容修复入口开始: corruptedStores=${corrupted.length}, recovered=${recovered}`);
-  const sharedCorruptions = corrupted.filter(
+  const unknownIntegrityCommits = getUnknownIntegrityCommitKeys(registry.listStores());
+  const protectedCorruptions = corrupted.filter((item) =>
+    unknownIntegrityCommits.has(commitKey(item.libName, item.commit))
+  );
+  const repairableCorruptions = corrupted.filter((item) =>
+    !unknownIntegrityCommits.has(commitKey(item.libName, item.commit))
+  );
+  debug(
+    `[check] 兼容修复入口开始: corruptedStores=${corrupted.length}, ` +
+    `protectedUnknown=${protectedCorruptions.length}, recovered=${recovered}`
+  );
+  for (const item of protectedCorruptions) {
+    warn(
+      `[check] Store 修复已停止: lib=${item.libName}, commit=${item.commit}, ` +
+      `platform=${item.platform}, reason=unknown-integrity-version, action=protect-entire-commit`
+    );
+  }
+  const sharedCorruptions = repairableCorruptions.filter(
     (item) => item.kind === 'shared_platform_conflict' || item.platform === SHARED_PLATFORM
   );
   const sharedCorruptionKeys = new Set(
     sharedCorruptions.map((item) => commitKey(item.libName, item.commit))
   );
-  const platformCorruptions = corrupted.filter(
+  const platformCorruptions = repairableCorruptions.filter(
     (item) => !sharedCorruptionKeys.has(commitKey(item.libName, item.commit))
   );
   for (const cleanup of [

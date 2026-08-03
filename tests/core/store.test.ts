@@ -47,7 +47,13 @@ vi.mock('../../src/utils/fs-utils.js', async (importOriginal) => {
     getDirSize: vi.fn().mockResolvedValue(0),
     countFiles: vi.fn().mockResolvedValue(0),
     hashDirectory: vi.fn().mockResolvedValue('mock-hash'),
-    getDirectoryIntegrity: vi.fn().mockResolvedValue({ size: 0, fileCount: 0, contentHash: 'mock-hash' }),
+    hashDirectoryV1: vi.fn().mockResolvedValue('mock-hash'),
+    getDirectoryContentIdentity: vi.fn().mockResolvedValue({
+      integrityVersion: 2, fileCount: 0, nodeCount: 0, contentHash: 'mock-hash',
+    }),
+    getDirectoryIntegrity: vi.fn().mockResolvedValue({
+      size: 0, fileCount: 0, nodeCount: 0, contentHash: 'mock-hash', integrityVersion: 2,
+    }),
   };
 });
 
@@ -64,11 +70,17 @@ describe('store', () => {
     copyFile: ReturnType<typeof vi.fn>;
   };
   let configMock: { getStorePath: ReturnType<typeof vi.fn> };
-  let loggerMock: { warn: ReturnType<typeof vi.fn> };
+  let loggerMock: {
+    warn: ReturnType<typeof vi.fn>;
+    debug: ReturnType<typeof vi.fn>;
+    error: ReturnType<typeof vi.fn>;
+  };
   let fsUtilsMock: {
     getDirSize: ReturnType<typeof vi.fn>;
     countFiles: ReturnType<typeof vi.fn>;
     hashDirectory: ReturnType<typeof vi.fn>;
+    hashDirectoryV1: ReturnType<typeof vi.fn>;
+    getDirectoryContentIdentity: ReturnType<typeof vi.fn>;
     getDirectoryIntegrity: ReturnType<typeof vi.fn>;
   };
 
@@ -85,13 +97,21 @@ describe('store', () => {
     const logger = await import('../../src/utils/logger.js');
     loggerMock = logger as typeof loggerMock;
     loggerMock.warn.mockReset();
+    loggerMock.debug.mockReset();
+    loggerMock.error.mockReset();
 
     const fsUtils = await import('../../src/utils/fs-utils.js');
     fsUtilsMock = fsUtils as unknown as typeof fsUtilsMock;
     fsUtilsMock.getDirSize.mockReset().mockResolvedValue(0);
     fsUtilsMock.countFiles.mockReset().mockResolvedValue(0);
     fsUtilsMock.hashDirectory.mockReset().mockResolvedValue('mock-hash');
-    fsUtilsMock.getDirectoryIntegrity.mockReset().mockResolvedValue({ size: 0, fileCount: 0, contentHash: 'mock-hash' });
+    fsUtilsMock.hashDirectoryV1.mockReset().mockResolvedValue('mock-hash');
+    fsUtilsMock.getDirectoryContentIdentity.mockReset().mockResolvedValue({
+      integrityVersion: 2, fileCount: 0, nodeCount: 0, contentHash: 'mock-hash',
+    });
+    fsUtilsMock.getDirectoryIntegrity.mockReset().mockResolvedValue({
+      size: 0, fileCount: 0, nodeCount: 0, contentHash: 'mock-hash', integrityVersion: 2,
+    });
   });
 
   afterEach(() => {
@@ -956,15 +976,22 @@ describe('store', () => {
     it('should call getDirectoryIntegrity with platform path', async () => {
       configMock.getStorePath.mockResolvedValue('/store');
       fsUtilsMock.getDirectoryIntegrity.mockResolvedValue({
-        size: 2048, fileCount: 15, contentHash: 'abc123',
+        size: 2048, fileCount: 15, nodeCount: 18, contentHash: 'abc123', integrityVersion: 2,
       });
 
       const { captureIntegrity } = await import('../../src/core/store.js');
       const result = await captureIntegrity('mylib', 'abc123', 'macOS');
 
-      expect(result).toEqual({ size: 2048, fileCount: 15, contentHash: 'abc123' });
+      expect(result).toEqual({
+        size: 2048, fileCount: 15, nodeCount: 18, contentHash: 'abc123', integrityVersion: 2,
+      });
       expect(fsUtilsMock.getDirectoryIntegrity).toHaveBeenCalledWith(
         path.join('/store', 'mylib', 'abc123', 'macOS')
+      );
+      expect(loggerMock.debug).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'lib=mylib, commit=abc123, platform=macOS, path=/store/mylib/abc123/macOS, allocatedSize=2048, fileCount=15, nodeCount=18, integrityVersion=2, contentHash=abc123'
+        )
       );
     });
   });
@@ -977,6 +1004,8 @@ describe('store', () => {
       const result = await quickVerify('mylib', 'abc123', 'macOS', { size: 1024 });
 
       expect(result).toEqual({ valid: true });
+      expect(fsUtilsMock.countFiles).not.toHaveBeenCalled();
+      expect(fsUtilsMock.getDirSize).not.toHaveBeenCalled();
     });
 
     it('should return valid:true when counts match', async () => {
@@ -1003,7 +1032,7 @@ describe('store', () => {
       expect(result.reason).toContain('fileCount mismatch');
     });
 
-    it('should return valid:false when size mismatches', async () => {
+    it('should return valid:true when only allocated size differs', async () => {
       configMock.getStorePath.mockResolvedValue('/store');
       fsUtilsMock.countFiles.mockResolvedValue(10);
       fsUtilsMock.getDirSize.mockResolvedValue(2048);
@@ -1011,8 +1040,48 @@ describe('store', () => {
       const { quickVerify } = await import('../../src/core/store.js');
       const result = await quickVerify('mylib', 'abc123', 'macOS', { size: 1024, fileCount: 10 });
 
-      expect(result.valid).toBe(false);
-      expect(result.reason).toContain('size mismatch');
+      expect(result.valid).toBe(true);
+      expect(result.actual).toEqual({ fileCount: 10, size: 2048 });
+      expect(
+        loggerMock.debug.mock.calls.some(([message]) =>
+          String(message).includes(
+            '快速检查开始: lib=mylib, commit=abc123, platform=macOS, path=/store/mylib/abc123/macOS, registeredSize=1024, registeredFileCount=10'
+          )
+        )
+      ).toBe(true);
+      expect(
+        loggerMock.debug.mock.calls.some(([message]) =>
+          String(message).includes(
+            'actualSize=2048, actualFileCount=10'
+          )
+        )
+      ).toBe(true);
+      expect(
+        loggerMock.debug.mock.calls.some(([message]) =>
+          String(message).includes('result=valid, reason=file-count-match, action=keep')
+        )
+      ).toBe(true);
+    });
+
+    it('should log the library context and rethrow the original measurement error', async () => {
+      configMock.getStorePath.mockResolvedValue('/store');
+      const measurementError = new Error('permission denied');
+      fsUtilsMock.countFiles.mockRejectedValue(measurementError);
+      fsUtilsMock.getDirSize.mockResolvedValue(1024);
+
+      const { quickVerify } = await import('../../src/core/store.js');
+      await expect(
+        quickVerify('mylib', 'abc123', 'macOS', { size: 1024, fileCount: 10 })
+      ).rejects.toBe(measurementError);
+
+      expect(loggerMock.error).toHaveBeenCalledWith(
+        expect.stringContaining(
+          '快速检查异常: lib=mylib, commit=abc123, platform=macOS, path=/store/mylib/abc123/macOS'
+        )
+      );
+      expect(loggerMock.error).toHaveBeenCalledWith(
+        expect.stringContaining('error=permission denied, action=propagate')
+      );
     });
 
     it('should return valid:false when Store directory does not exist (fileCount=0)', async () => {
@@ -1059,7 +1128,7 @@ describe('store', () => {
       configMock.getStorePath.mockResolvedValue('/store');
       fsUtilsMock.countFiles.mockResolvedValue(10);
       fsUtilsMock.getDirSize.mockResolvedValue(1024);
-      fsUtilsMock.hashDirectory.mockResolvedValue('abc123def456');
+      fsUtilsMock.hashDirectoryV1.mockResolvedValue('abc123def456');
 
       const { fullVerify } = await import('../../src/core/store.js');
       const result = await fullVerify('mylib', 'abc123', 'macOS', {
@@ -1072,11 +1141,28 @@ describe('store', () => {
       expect(result.actual).toEqual({ fileCount: 10, size: 1024, contentHash: 'abc123def456' });
     });
 
+    it('should return valid:true when content identity matches but allocated size differs', async () => {
+      configMock.getStorePath.mockResolvedValue('/store');
+      fsUtilsMock.countFiles.mockResolvedValue(10);
+      fsUtilsMock.getDirSize.mockResolvedValue(4096);
+      fsUtilsMock.hashDirectoryV1.mockResolvedValue('abc123def456');
+
+      const { fullVerify } = await import('../../src/core/store.js');
+      const result = await fullVerify('mylib', 'abc123', 'macOS', {
+        size: 1024,
+        fileCount: 10,
+        contentHash: 'abc123def456',
+      });
+
+      expect(result.valid).toBe(true);
+      expect(result.actual).toEqual({ fileCount: 10, size: 4096, contentHash: 'abc123def456' });
+    });
+
     it('should return valid:false when contentHash mismatches', async () => {
       configMock.getStorePath.mockResolvedValue('/store');
       fsUtilsMock.countFiles.mockResolvedValue(10);
       fsUtilsMock.getDirSize.mockResolvedValue(1024);
-      fsUtilsMock.hashDirectory.mockResolvedValue('different-hash');
+      fsUtilsMock.hashDirectoryV1.mockResolvedValue('different-hash');
 
       const { fullVerify } = await import('../../src/core/store.js');
       const result = await fullVerify('mylib', 'abc123', 'macOS', {
@@ -1087,6 +1173,50 @@ describe('store', () => {
 
       expect(result.valid).toBe(false);
       expect(result.reason).toContain('contentHash mismatch');
+      expect(
+        loggerMock.debug.mock.calls.some(([message]) =>
+          String(message).includes(
+            '完整检查开始: lib=mylib, commit=abc123, platform=macOS, path=/store/mylib/abc123/macOS, registeredSize=1024, registeredFileCount=10'
+          )
+        )
+      ).toBe(true);
+      expect(
+        loggerMock.debug.mock.calls.some(([message]) =>
+          String(message).includes('actualHash=different-hash')
+        )
+      ).toBe(true);
+      expect(
+        loggerMock.debug.mock.calls.some(([message]) =>
+          String(message).includes('result=invalid') &&
+          String(message).includes('action=report-corruption')
+        )
+      ).toBe(true);
+    });
+
+    it('should log the library context and rethrow the original hash error', async () => {
+      configMock.getStorePath.mockResolvedValue('/store');
+      fsUtilsMock.countFiles.mockResolvedValue(10);
+      fsUtilsMock.getDirSize.mockResolvedValue(1024);
+      const hashError = new Error('read failed');
+      fsUtilsMock.hashDirectoryV1.mockRejectedValue(hashError);
+
+      const { fullVerify } = await import('../../src/core/store.js');
+      await expect(
+        fullVerify('mylib', 'abc123', 'macOS', {
+          size: 1024,
+          fileCount: 10,
+          contentHash: 'expected-hash',
+        })
+      ).rejects.toBe(hashError);
+
+      expect(loggerMock.error).toHaveBeenCalledWith(
+        expect.stringContaining(
+          '完整检查异常: lib=mylib, commit=abc123, platform=macOS, path=/store/mylib/abc123/macOS'
+        )
+      );
+      expect(loggerMock.error).toHaveBeenCalledWith(
+        expect.stringContaining('error=read failed, action=propagate')
+      );
     });
 
     it('should fail fast on quickVerify failure without checking hash', async () => {

@@ -9,8 +9,10 @@ import type { CleanupPlan } from '../../src/core/space/types.js';
 
 interface FakeRegistryState {
   stores: Set<string>;
+  integrityVersions: Map<string, number | undefined>;
   libraries: Set<string>;
   save: ReturnType<typeof vi.fn>;
+  reconcile: ReturnType<typeof vi.fn>;
 }
 
 const roots: string[] = [];
@@ -23,20 +25,33 @@ async function createRoot(): Promise<string> {
 
 function createRegistry(
   storeKey: string,
-  libraryKey: string
+  libraryKey: string,
+  integrityVersion?: number
 ): {
   registry: RegistryManager;
   state: FakeRegistryState;
 } {
   const state: FakeRegistryState = {
     stores: new Set([storeKey]),
+    integrityVersions: new Map([[storeKey, integrityVersion]]),
     libraries: new Set([libraryKey]),
     save: vi.fn().mockResolvedValue(undefined),
+    reconcile: vi.fn(),
   };
   const registry = {
-    getStore: (key: string) => (state.stores.has(key) ? { usedBy: [] } : undefined),
+    getStore: (key: string) => (state.stores.has(key) ? {
+      libName: 'mylib',
+      commit: 'abc123',
+      platform: key.slice(key.lastIndexOf(':') + 1),
+      integrityVersion: state.integrityVersions.get(key),
+      usedBy: [],
+    } : undefined),
+    getLibraryStoreKeys: (libName: string, commit: string) =>
+      [...state.stores].filter((key) => key.startsWith(`${libName}:${commit}:`)),
     removeStore: (key: string) => state.stores.delete(key),
     getLibrary: (key: string) => (state.libraries.has(key) ? {} : undefined),
+    getLibraryKey: (libName: string, commit: string) => `${libName}:${commit}`,
+    reconcileLibraryFromStores: state.reconcile,
     removeLibrary: (key: string) => state.libraries.delete(key),
     save: state.save,
   } as unknown as RegistryManager;
@@ -53,6 +68,7 @@ function createPlan(
     id: `plan-${Date.now()}-${Math.random()}`,
     storePath,
     reason: 'repair',
+    allowUnknownIntegrityVersion: false,
     createdAt: Date.now(),
     expectedRelease: createSpaceAmount(4096, 'allocated', 'exact'),
     warnings: [],
@@ -80,6 +96,75 @@ afterEach(async () => {
 });
 
 describe('CleanupExecutor', () => {
+  it('执行旧计划前发现未知完整性版本时保留整个库版本', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey, 99);
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+
+    const result = await executor.execute(createPlan(storePath, targetPath, storeKey, libraryKey));
+
+    expect(result.status).toBe('failed');
+    expect(result.failed[0].message).toContain('未知完整性版本');
+    expect(result.failed[0].state).toBe('prepared');
+    await expect(fs.access(targetPath)).resolves.toBeUndefined();
+    expect(state.stores.has(storeKey)).toBe(true);
+    expect(state.save).not.toHaveBeenCalled();
+  });
+
+  it('reset 计划明确删除未知完整性版本', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey, 99);
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+    const plan = createPlan(storePath, targetPath, storeKey, libraryKey);
+    plan.reason = 'reset';
+    plan.allowUnknownIntegrityVersion = true;
+
+    const result = await executor.execute(plan);
+
+    expect(result.status).toBe('completed');
+    await expect(fs.access(targetPath)).rejects.toThrow();
+    expect(state.stores.has(storeKey)).toBe(false);
+    expect(state.libraries.has(libraryKey)).toBe(false);
+    expect(state.save).toHaveBeenCalledOnce();
+  });
+
+  it('只有 reset 原因但缺少明确授权时保留未知完整性版本', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey, 99);
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+    const plan = createPlan(storePath, targetPath, storeKey, libraryKey);
+    plan.reason = 'reset';
+
+    const result = await executor.execute(plan);
+
+    expect(result.status).toBe('failed');
+    expect(result.failed[0].message).toContain('未知完整性版本');
+    await expect(fs.access(targetPath)).resolves.toBeUndefined();
+    expect(state.stores.has(storeKey)).toBe(true);
+    expect(state.save).not.toHaveBeenCalled();
+  });
+
   it('删除文件后同步移除注册记录并返回实际计划容量', async () => {
     const root = await createRoot();
     const storePath = path.join(root, 'store');
@@ -103,7 +188,33 @@ describe('CleanupExecutor', () => {
     expect(await fs.readdir(journalDir)).toEqual([]);
   });
 
-  it('拒绝 Store 目录外的目标并保留文件和注册记录', async () => {
+  it('删除部分平台后协调剩余库级登记', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123', 'macOS');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey);
+    state.stores.add('mylib:abc123:iOS');
+    const plan = createPlan(storePath, targetPath, storeKey, libraryKey);
+    plan.groups[0].deleteKind = 'platform';
+    plan.groups[0].platform = 'macOS';
+    delete plan.groups[0].libraryKey;
+
+    const result = await new CleanupExecutor(registry, storePath, { journalDir }).execute(plan);
+
+    expect(result.status).toBe('completed');
+    expect(state.stores.has(storeKey)).toBe(false);
+    expect(state.stores.has('mylib:abc123:iOS')).toBe(true);
+    expect(state.libraries.has(libraryKey)).toBe(true);
+    expect(state.reconcile).toHaveBeenCalledOnce();
+    expect(state.save).toHaveBeenCalledOnce();
+  });
+
+  it('创建恢复日志前拒绝 Store 目录外的目标并保留文件和注册记录', async () => {
     const root = await createRoot();
     const storePath = path.join(root, 'store');
     const targetPath = path.join(root, 'outside');
@@ -115,14 +226,15 @@ describe('CleanupExecutor', () => {
     const { registry, state } = createRegistry(storeKey, libraryKey);
     const executor = new CleanupExecutor(registry, storePath, { journalDir });
 
-    const result = await executor.execute(createPlan(storePath, targetPath, storeKey, libraryKey));
+    await expect(
+      executor.execute(createPlan(storePath, targetPath, storeKey, libraryKey))
+    ).rejects.toThrow('清理日志计划不合法');
 
     await expect(fs.access(targetPath)).resolves.toBeUndefined();
     expect(state.stores.has(storeKey)).toBe(true);
     expect(state.libraries.has(libraryKey)).toBe(true);
     expect(state.save).not.toHaveBeenCalled();
-    expect(result.status).toBe('failed');
-    expect(result.failed[0].message).toContain('Store 目录外');
+    await expect(fs.access(journalDir)).rejects.toThrow();
   });
 
   it('执行前复测不完整时保留文件和注册记录', async () => {
@@ -152,6 +264,7 @@ describe('CleanupExecutor', () => {
     expect(state.save).not.toHaveBeenCalled();
     expect(result.status).toBe('failed');
     expect(result.failed[0].message).toContain('删除前空间测量未完成');
+    expect(result.failed[0].state).toBe('prepared');
   });
 
   it('执行前容量变化时保留文件和注册记录', async () => {
@@ -258,7 +371,198 @@ describe('CleanupExecutor', () => {
     expect(await fs.readdir(journalDir)).toEqual([]);
   });
 
-  it('文件删除失败时保留注册记录并报告失败', async () => {
+  it('恢复旧清理日志前发现未知完整性版本时保留登记和日志', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey);
+    state.save.mockRejectedValueOnce(new Error('registry save failed'));
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+    const plan = createPlan(storePath, targetPath, storeKey, libraryKey);
+
+    await expect(executor.execute(plan)).rejects.toThrow('registry save failed');
+    state.stores.add(storeKey);
+    state.integrityVersions.set(storeKey, 99);
+    state.save.mockResolvedValue(undefined);
+
+    const recovered = await executor.recoverPending();
+
+    expect(recovered).toBe(0);
+    expect(state.stores.has(storeKey)).toBe(true);
+    expect(state.save).toHaveBeenCalledTimes(1);
+    expect(await fs.readdir(journalDir)).toEqual([`${plan.id}.json`]);
+  });
+
+  it('恢复时发现损坏清理日志会保留文件并停止写入', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(storePath, { recursive: true });
+    await fs.mkdir(journalDir, { recursive: true });
+    const corruptedPath = path.join(journalDir, 'broken.json');
+    await fs.writeFile(corruptedPath, '{"version":1', 'utf8');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey);
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+
+    await expect(executor.recoverPending()).rejects.toThrow(`清理日志损坏: ${corruptedPath}`);
+
+    expect(state.stores.has(storeKey)).toBe(true);
+    expect(state.libraries.has(libraryKey)).toBe(true);
+    expect(state.save).not.toHaveBeenCalled();
+    await expect(fs.readFile(corruptedPath, 'utf8')).resolves.toBe('{"version":1');
+  });
+
+  it('字段错位日志不得借普通版本身份删除未知版本登记', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(journalDir, { recursive: true });
+    const planId = 'mismatched-identity';
+    const corruptedPath = path.join(journalDir, `${planId}.json`);
+    const protectedStoreKey = 'futurelib:def456:macOS';
+    const protectedLibraryKey = 'futurelib:def456';
+    await fs.writeFile(corruptedPath, JSON.stringify({
+      version: 1,
+      planId,
+      storePath,
+      reason: 'repair',
+      allowUnknownIntegrityVersion: false,
+      createdAt: Date.now(),
+      groups: [{
+        index: 0,
+        state: 'filesRemoved',
+        id: { libName: 'mylib', commit: 'abc123' },
+        storeKeys: [protectedStoreKey],
+        libraryKey: protectedLibraryKey,
+      }],
+    }, null, 2), 'utf8');
+    const { registry, state } = createRegistry(
+      protectedStoreKey,
+      protectedLibraryKey,
+      99
+    );
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+
+    await expect(executor.recoverPending()).rejects.toThrow(
+      `清理日志损坏: ${corruptedPath}`
+    );
+
+    expect(state.stores.has(protectedStoreKey)).toBe(true);
+    expect(state.libraries.has(protectedLibraryKey)).toBe(true);
+    expect(state.save).not.toHaveBeenCalled();
+    await expect(fs.access(corruptedPath)).resolves.toBeUndefined();
+  });
+
+  it('恢复 prepared 状态时保留登记并结束该日志', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey);
+    const plan = createPlan(storePath, targetPath, storeKey, libraryKey);
+    await fs.mkdir(journalDir, { recursive: true });
+    await fs.writeFile(path.join(journalDir, `${plan.id}.json`), JSON.stringify({
+      version: 1,
+      planId: plan.id,
+      storePath,
+      reason: plan.reason,
+      allowUnknownIntegrityVersion: false,
+      createdAt: Date.now(),
+      groups: [{
+        index: 0,
+        state: 'prepared',
+        id: plan.groups[0].id,
+        targetPath,
+        storeKeys: [storeKey],
+        libraryKey,
+      }],
+    }, null, 2), 'utf8');
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+
+    const recovered = await executor.recoverPending();
+
+    expect(recovered).toBe(0);
+    expect(state.stores.has(storeKey)).toBe(true);
+    expect(state.libraries.has(libraryKey)).toBe(true);
+    expect(state.save).not.toHaveBeenCalled();
+    expect(await fs.readdir(journalDir)).toEqual([]);
+  });
+
+  it('恢复 deleting 状态时按阶段补齐登记更新', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey);
+    const plan = createPlan(storePath, targetPath, storeKey, libraryKey);
+    await fs.mkdir(journalDir, { recursive: true });
+    await fs.writeFile(path.join(journalDir, `${plan.id}.json`), JSON.stringify({
+      version: 1,
+      planId: plan.id,
+      storePath,
+      reason: plan.reason,
+      allowUnknownIntegrityVersion: false,
+      createdAt: Date.now(),
+      groups: [{
+        index: 0,
+        state: 'deleting',
+        id: plan.groups[0].id,
+        targetPath,
+        storeKeys: [storeKey],
+        libraryKey,
+      }],
+    }, null, 2), 'utf8');
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+
+    const recovered = await executor.recoverPending();
+
+    expect(recovered).toBe(1);
+    expect(state.stores.has(storeKey)).toBe(false);
+    expect(state.libraries.has(libraryKey)).toBe(false);
+    expect(state.save).toHaveBeenCalledOnce();
+    expect(await fs.readdir(journalDir)).toEqual([]);
+  });
+
+  it('恢复 reset 清理日志时继续移除未知版本登记', async () => {
+    const root = await createRoot();
+    const storePath = path.join(root, 'store');
+    const targetPath = path.join(storePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey, 99);
+    state.save.mockRejectedValueOnce(new Error('registry save failed'));
+    const executor = new CleanupExecutor(registry, storePath, { journalDir });
+    const plan = createPlan(storePath, targetPath, storeKey, libraryKey);
+    plan.reason = 'reset';
+    plan.allowUnknownIntegrityVersion = true;
+
+    await expect(executor.execute(plan)).rejects.toThrow('registry save failed');
+    state.stores.add(storeKey);
+    state.save.mockResolvedValue(undefined);
+
+    const recovered = await executor.recoverPending();
+
+    expect(recovered).toBe(1);
+    expect(state.stores.has(storeKey)).toBe(false);
+    expect(state.libraries.has(libraryKey)).toBe(false);
+    expect(await fs.readdir(journalDir)).toEqual([]);
+  });
+
+  it('文件部分删除后失败时保留日志并在恢复阶段继续完成清理', async () => {
     const root = await createRoot();
     const storePath = path.join(root, 'store');
     const targetPath = path.join(storePath, 'mylib', 'abc123');
@@ -271,19 +575,31 @@ describe('CleanupExecutor', () => {
     const realRm = fs.rm.bind(fs);
     vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
       if (path.resolve(String(target)) === path.resolve(targetPath)) {
-        throw new Error('delete failed');
+        await fs.unlink(path.join(targetPath, 'content.bin'));
+        throw new Error('delete failed after partial removal');
       }
       return realRm(target, options);
     });
     const executor = new CleanupExecutor(registry, storePath, { journalDir });
 
-    const result = await executor.execute(createPlan(storePath, targetPath, storeKey, libraryKey));
+    await expect(
+      executor.execute(createPlan(storePath, targetPath, storeKey, libraryKey))
+    ).rejects.toThrow('delete failed after partial removal');
 
-    expect(result.status).toBe('failed');
-    expect(result.failed[0].message).toBe('delete failed');
     expect(state.stores.has(storeKey)).toBe(true);
     expect(state.libraries.has(libraryKey)).toBe(true);
     expect(state.save).not.toHaveBeenCalled();
     await expect(fs.access(targetPath)).resolves.toBeUndefined();
+    expect(await fs.readdir(targetPath)).toEqual([]);
+    expect(await fs.readdir(journalDir)).toHaveLength(1);
+
+    vi.restoreAllMocks();
+    await expect(executor.recoverPending()).resolves.toBe(1);
+
+    await expect(fs.access(targetPath)).rejects.toThrow();
+    expect(state.stores.has(storeKey)).toBe(false);
+    expect(state.libraries.has(libraryKey)).toBe(false);
+    expect(state.save).toHaveBeenCalledOnce();
+    expect(await fs.readdir(journalDir)).toEqual([]);
   });
 });

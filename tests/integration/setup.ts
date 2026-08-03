@@ -332,7 +332,7 @@ export async function createMockGeneralStoreData(
       platforms: ['general'],
       isGeneral: true,
       size: 0,
-      usedBy: [],
+      referencedBy: [],
       createdAt: new Date().toISOString(),
       lastAccess: new Date().toISOString(),
     };

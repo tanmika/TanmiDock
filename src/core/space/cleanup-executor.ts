@@ -4,6 +4,7 @@ import type RegistryManager from '../registry.js';
 import { GENERAL_PLATFORM, SHARED_PLATFORM } from '../platform.js';
 import { debug, error, info, warn } from '../../utils/logger.js';
 import { CleanupJournal } from './cleanup-journal.js';
+import { findUnknownIntegrityStores } from '../store-integrity.js';
 import { isPathInsideStore, measureDirectory, pathExists } from './meter.js';
 import { createSpaceAmount } from './types.js';
 import type {
@@ -78,9 +79,7 @@ export class CleanupExecutor {
           this.storePath,
           id.libName,
           id.commit,
-          platform === GENERAL_PLATFORM || platform === SHARED_PLATFORM
-            ? SHARED_PLATFORM
-            : platform
+          platform === GENERAL_PLATFORM || platform === SHARED_PLATFORM ? SHARED_PLATFORM : platform
         )
       : path.join(this.storePath, id.libName, id.commit);
   }
@@ -92,6 +91,29 @@ export class CleanupExecutor {
   ): Promise<void> {
     if (path.resolve(plan.storePath) !== path.resolve(this.storePath)) {
       throw new Error(`清理计划的 Store 目录与当前配置不一致: ${plan.storePath}`);
+    }
+    const unknownIntegrity = findUnknownIntegrityStores(
+      this.registry,
+      group.id.libName,
+      group.id.commit
+    );
+    const canRemoveUnknownIntegrity =
+      plan.reason === 'reset' && plan.allowUnknownIntegrityVersion === true;
+    if (unknownIntegrity.length > 0 && !canRemoveUnknownIntegrity) {
+      throw new Error(
+        `清理目标使用未知完整性版本，整个库版本已保留: ` +
+          `${group.id.libName}/${group.id.commit}; entries=${unknownIntegrity
+            .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+            .join(',')}`
+      );
+    }
+    if (unknownIntegrity.length > 0) {
+      debug(
+        `[space] reset 显式覆盖未知完整性保护: plan=${plan.id}, ` +
+          `lib=${group.id.libName}, commit=${group.id.commit}, entries=${unknownIntegrity
+            .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+            .join(',')}, action=continue-reset`
+      );
     }
     if (group.targetPath && !isPathInsideStore(this.storePath, group.targetPath)) {
       throw new Error(`拒绝删除 Store 目录外的目标: ${group.targetPath}`);
@@ -121,9 +143,9 @@ export class CleanupExecutor {
       ) {
         throw new Error(
           `清理目标在计划后发生变化，已保留目标: ${group.targetPath}: ` +
-          `plannedBytes=${group.expectedRelease.bytes}, currentBytes=${currentMeasurement.bytes}, ` +
-          `plannedBasis=${group.expectedRelease.basis}, currentBasis=${currentMeasurement.basis}, ` +
-          `plannedQuality=${group.expectedRelease.quality}, currentQuality=${currentMeasurement.quality}`
+            `plannedBytes=${group.expectedRelease.bytes}, currentBytes=${currentMeasurement.bytes}, ` +
+            `plannedBasis=${group.expectedRelease.basis}, currentBasis=${currentMeasurement.basis}, ` +
+            `plannedQuality=${group.expectedRelease.quality}, currentQuality=${currentMeasurement.quality}`
         );
       }
     } else if (group.deleteKind === 'registry-only') {
@@ -131,7 +153,7 @@ export class CleanupExecutor {
       const exists = await pathExists(physicalTarget);
       debug(
         `[space] Registry-only 目标复核: plan=${plan.id}, lib=${group.id.libName}, ` +
-        `commit=${group.id.commit}, platform=${group.platform ?? 'all'}, target=${physicalTarget}, exists=${exists}`
+          `commit=${group.id.commit}, platform=${group.platform ?? 'all'}, target=${physicalTarget}, exists=${exists}`
       );
       if (exists) {
         throw new Error(`Registry-only 目标重新出现，已保留登记: ${physicalTarget}`);
@@ -149,18 +171,34 @@ export class CleanupExecutor {
     await executionOptions?.validateGroup?.(group);
   }
 
-  private removeRegistryData(group: CleanupGroupPlan): CleanupGroupResult {
+  private removeRegistryData(plan: CleanupPlan, group: CleanupGroupPlan): CleanupGroupResult {
+    const mutationAuthorization = {
+      reason: plan.reason === 'reset' ? ('reset' as const) : undefined,
+      allowUnknownIntegrityVersion: plan.allowUnknownIntegrityVersion,
+    };
     const removedStoreKeys: string[] = [];
     for (const key of group.storeKeys) {
       if (this.registry.getStore(key)) {
-        this.registry.removeStore(key);
+        this.registry.removeStore(key, mutationAuthorization);
         removedStoreKeys.push(key);
       }
     }
     let removedLibraryKey: string | undefined;
     if (group.libraryKey && this.registry.getLibrary(group.libraryKey)) {
-      this.registry.removeLibrary(group.libraryKey);
+      this.registry.removeLibrary(group.libraryKey, mutationAuthorization);
       removedLibraryKey = group.libraryKey;
+    } else {
+      const libraryKey = this.registry.getLibraryKey(group.id.libName, group.id.commit);
+      const library = this.registry.getLibrary(libraryKey);
+      if (library) {
+        const reconciled = this.registry.reconcileLibraryFromStores(library);
+        debug(
+          `[space] 清理后库级登记协调: lib=${group.id.libName}, commit=${group.id.commit}, ` +
+            `removed=${removedStoreKeys.join(',') || 'none'}, ` +
+            `platforms=${reconciled?.platforms.join(',') || 'none'}, ` +
+            `size=${reconciled?.size ?? 'none'}`
+        );
+      }
     }
     return {
       id: group.id,
@@ -184,17 +222,17 @@ export class CleanupExecutor {
 
     for (let index = 0; index < plan.groups.length; index++) {
       const group = plan.groups[index];
-      let filesRemoved = false;
+      let currentState = 'prepared';
       try {
         await this.validateGroup(plan, group, executionOptions);
         await journal.updateGroup(index, 'deleting');
+        currentState = 'deleting';
         debug(
           `[space] 清理组状态: plan=${plan.id}, index=${index}, state=deleting, lib=${group.id.libName}, commit=${group.id.commit}, platform=${group.platform ?? 'all'}, target=${group.targetPath ?? 'registry-only'}`
         );
 
         if (group.targetPath) {
           await fs.rm(group.targetPath, { recursive: true, force: true });
-          filesRemoved = true;
           const stillExists = await pathExists(group.targetPath);
           debug(
             `[space] 文件删除返回: plan=${plan.id}, index=${index}, target=${group.targetPath}, existsAfterDelete=${stillExists}`
@@ -203,16 +241,20 @@ export class CleanupExecutor {
             throw new Error(`删除后目标仍然存在: ${group.targetPath}`);
           }
         }
-        filesRemoved = true;
         await journal.updateGroup(index, 'filesRemoved');
+        currentState = 'filesRemoved';
 
-        const result = this.removeRegistryData(group);
+        const result = this.removeRegistryData(plan, group);
         debug(
           `[space] 注册更新准备: plan=${plan.id}, index=${index}, removedStoreKeys=${result.removedStoreKeys.join(',') || 'none'}, removedLibraryKey=${result.removedLibraryKey ?? 'none'}`
         );
-        await this.registry.save();
+        await this.registry.save({
+          reason: plan.reason === 'reset' ? 'reset' : undefined,
+          allowUnknownIntegrityVersion: plan.allowUnknownIntegrityVersion,
+        });
         debug(`[space] 注册保存完成: plan=${plan.id}, index=${index}, state=registrySaved`);
         await journal.updateGroup(index, 'registrySaved');
+        currentState = 'registrySaved';
         await removeEmptyCommitDirectory(this.storePath, group.id.libName, group.id.commit);
         await removeEmptyLibraryDirectory(this.storePath, group.id.libName);
         succeeded.push(result);
@@ -222,17 +264,17 @@ export class CleanupExecutor {
       } catch (err) {
         const message = (err as Error).message;
         error(
-          `[space] 清理组失败: plan=${plan.id}, index=${index}, state=${filesRemoved ? 'filesRemoved' : 'deleting'}, lib=${group.id.libName}, commit=${group.id.commit}, platform=${group.platform ?? 'all'}, error=${message}`
+          `[space] 清理组失败: plan=${plan.id}, index=${index}, state=${currentState}, lib=${group.id.libName}, commit=${group.id.commit}, platform=${group.platform ?? 'all'}, error=${message}`
         );
-        if (filesRemoved) {
-          // 文件已经删除，保留日志并停止，下一次由前向恢复补齐注册记录。
+        if (currentState !== 'prepared') {
+          // 删除可能已经部分发生，保留日志并在下一次从 deleting 状态继续执行。
           throw err;
         }
         await journal.updateGroup(index, 'failed', message).catch(() => {});
         failed.push({
           id: group.id,
           platform: group.platform,
-          state: 'deleting',
+          state: currentState,
           message,
         });
       }
@@ -247,7 +289,20 @@ export class CleanupExecutor {
   }
 
   async recoverPending(): Promise<number> {
-    const journals = await CleanupJournal.listPending(this.options.journalDir);
+    const inspection = await CleanupJournal.inspectPending(this.options.journalDir);
+    if (inspection.corruptedFiles.length > 0) {
+      error(
+        `[space] 清理恢复已停止: journalDir=${this.options.journalDir ?? 'default'}, ` +
+          `corrupted=${inspection.corruptedFiles.join(',')}, ` +
+          'state=unreadable, action=keep-journals-and-stop'
+      );
+      throw new Error(`清理日志损坏: ${inspection.corruptedFiles.join(', ')}`);
+    }
+    const journals = inspection.journals;
+    debug(
+      `[space] 清理恢复扫描完成: journalDir=${this.options.journalDir ?? 'default'}, ` +
+        `pending=${journals.length}, corrupted=0, action=${journals.length > 0 ? 'recover' : 'continue'}`
+    );
     let recovered = 0;
     for (const journal of journals) {
       const data = journal.getData();
@@ -256,6 +311,43 @@ export class CleanupExecutor {
           `[space] 跳过清理恢复: plan=${data.planId}, journalStore=${data.storePath}, currentStore=${this.storePath}`
         );
         continue;
+      }
+      const protectedGroups = data.groups.flatMap((group) => {
+        const entries = findUnknownIntegrityStores(
+          this.registry,
+          group.id.libName,
+          group.id.commit
+        );
+        return entries.length > 0 ? [{ group, entries }] : [];
+      });
+      const canRemoveUnknownIntegrity =
+        data.reason === 'reset' && data.allowUnknownIntegrityVersion === true;
+      if (protectedGroups.length > 0 && !canRemoveUnknownIntegrity) {
+        error(
+          `[space] 清理恢复已停止: plan=${data.planId}, reason=${data.reason}, ` +
+            `protected=${protectedGroups
+              .map(
+                ({ group, entries }) =>
+                  `${group.id.libName}/${group.id.commit}[${entries
+                    .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+                    .join(',')}]`
+              )
+              .join(';')}, action=keep-registry-and-journal`
+        );
+        continue;
+      }
+      if (protectedGroups.length > 0) {
+        debug(
+          `[space] reset 恢复显式覆盖未知完整性保护: plan=${data.planId}, ` +
+            `protected=${protectedGroups
+              .map(
+                ({ group, entries }) =>
+                  `${group.id.libName}/${group.id.commit}[${entries
+                    .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+                    .join(',')}]`
+              )
+              .join(';')}, action=continue-reset-recovery`
+        );
       }
       debug(`[space] 清理恢复开始: plan=${data.planId}, groups=${data.groups.length}`);
       let canComplete = true;
@@ -266,19 +358,70 @@ export class CleanupExecutor {
           break;
         }
         if (group.state === 'registrySaved' || group.state === 'failed') continue;
-        const verificationPath =
-          group.targetPath ?? this.registryOnlyPhysicalPath(group.id, group.platform);
-        const targetStillExists = await pathExists(verificationPath);
-        if (targetStillExists) {
-          await journal.updateGroup(group.index, 'failed', '恢复时目标目录仍存在，保留注册记录');
+        if (group.state === 'prepared') {
+          await journal.updateGroup(group.index, 'failed', '恢复时清理尚未开始，保留注册记录');
           warn(
-            `[space] 清理恢复保留目标: plan=${data.planId}, target=${verificationPath}, state=${group.state}`
+            `[space] 清理恢复保留未执行组: plan=${data.planId}, index=${group.index}, ` +
+              `lib=${group.id.libName}, commit=${group.id.commit}, ` +
+              `platform=${group.platform ?? 'all'}, state=prepared, action=keep-registry`
           );
           continue;
         }
-        for (const key of group.storeKeys) this.registry.removeStore(key);
-        if (group.libraryKey) this.registry.removeLibrary(group.libraryKey);
-        await this.registry.save();
+        const verificationPath =
+          group.targetPath ?? this.registryOnlyPhysicalPath(group.id, group.platform);
+        let targetStillExists = await pathExists(verificationPath);
+        if (group.state === 'deleting') {
+          if (targetStillExists && group.targetPath) {
+            debug(
+              `[space] 清理恢复继续删除: plan=${data.planId}, index=${group.index}, ` +
+                `target=${group.targetPath}, state=deleting`
+            );
+            await fs.rm(group.targetPath, { recursive: true, force: true });
+            targetStillExists = await pathExists(group.targetPath);
+            debug(
+              `[space] 清理恢复删除返回: plan=${data.planId}, index=${group.index}, ` +
+                `target=${group.targetPath}, existsAfterDelete=${targetStillExists}`
+            );
+          }
+          if (targetStillExists) {
+            error(
+              `[space] 清理恢复无法确认文件删除: plan=${data.planId}, index=${group.index}, ` +
+                `target=${verificationPath}, state=deleting, action=keep-registry-and-journal`
+            );
+            canComplete = false;
+            break;
+          }
+          await journal.updateGroup(group.index, 'filesRemoved');
+          debug(
+            `[space] 清理恢复状态推进: plan=${data.planId}, index=${group.index}, ` +
+              `state=filesRemoved, target=${verificationPath}`
+          );
+        } else if (targetStillExists) {
+          error(
+            `[space] 清理恢复发现目标重新出现: plan=${data.planId}, index=${group.index}, ` +
+              `target=${verificationPath}, state=${group.state}, action=keep-registry-and-journal`
+          );
+          canComplete = false;
+          break;
+        }
+        const mutationAuthorization = {
+          reason: data.reason === 'reset' ? ('reset' as const) : undefined,
+          allowUnknownIntegrityVersion: data.allowUnknownIntegrityVersion,
+        };
+        for (const key of group.storeKeys) {
+          this.registry.removeStore(key, mutationAuthorization);
+        }
+        if (group.libraryKey) {
+          this.registry.removeLibrary(group.libraryKey, mutationAuthorization);
+        } else {
+          const libraryKey = this.registry.getLibraryKey(group.id.libName, group.id.commit);
+          const library = this.registry.getLibrary(libraryKey);
+          if (library) this.registry.reconcileLibraryFromStores(library);
+        }
+        await this.registry.save({
+          reason: data.reason === 'reset' ? 'reset' : undefined,
+          allowUnknownIntegrityVersion: data.allowUnknownIntegrityVersion,
+        });
         await journal.updateGroup(group.index, 'registrySaved');
         recovered++;
         info(

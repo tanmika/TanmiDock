@@ -1,6 +1,8 @@
 import type { Registry } from '../../types/index.js';
+import { deriveLibraryInfoFromStores } from '../registry.js';
 import type RegistryManager from '../registry.js';
 import { debug, info } from '../../utils/logger.js';
+import { hasUnknownIntegrityVersion } from '../store-integrity.js';
 import { buildCleanupPlan } from './cleanup-planner.js';
 import { buildCalibrationPlan, calibrationPlanSignature } from './calibration-planner.js';
 import { buildStoreSpaceSnapshot, revalidateUnregisteredPlatform } from './inventory.js';
@@ -14,36 +16,72 @@ import type {
 import { CleanupExecutor } from './cleanup-executor.js';
 
 function applyMetadataActions(draft: Registry, plan: SpaceCalibrationPlan): void {
+  const affectedLibraries = new Set<string>();
+  const markAffected = (libName: string, commit: string): void => {
+    affectedLibraries.add(`${libName}:${commit}`);
+  };
+  const assertCommitIsSupported = (libName: string, commit: string): void => {
+    const unknown = Object.values(draft.stores).filter(
+      (entry) =>
+        entry.libName === libName &&
+        entry.commit === commit &&
+        hasUnknownIntegrityVersion(entry)
+    );
+    if (unknown.length > 0) {
+      throw new Error(
+        `校准目标在登记保存前出现未知完整性版本: ${libName}/${commit}; entries=${unknown
+          .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+          .join(',')}`
+      );
+    }
+  };
+
   for (const action of plan.actions) {
     if (action.kind === 'refresh-size') {
       const entry = draft.stores[action.storeKey];
       if (!entry || entry.size !== action.previousBytes) {
         throw new Error(`登记容量在校准期间发生变化: ${action.storeKey}`);
       }
+      assertCommitIsSupported(entry.libName, entry.commit);
+      markAffected(entry.libName, entry.commit);
       entry.size = action.measuredBytes;
       continue;
     }
 
     if (action.kind === 'remove-missing-record') {
+      for (const storeKey of action.storeKeys) {
+        const entry = draft.stores[storeKey];
+        if (entry) {
+          assertCommitIsSupported(entry.libName, entry.commit);
+          markAffected(entry.libName, entry.commit);
+        }
+      }
       for (const storeKey of action.storeKeys) delete draft.stores[storeKey];
       if (action.libraryKey) delete draft.libraries[action.libraryKey];
       continue;
     }
 
+    assertCommitIsSupported(action.mergedEntry.libName, action.mergedEntry.commit);
+    markAffected(action.mergedEntry.libName, action.mergedEntry.commit);
     draft.stores[action.canonicalStoreKey] = structuredClone(action.mergedEntry);
     for (const storeKey of action.removedStoreKeys) delete draft.stores[storeKey];
+  }
 
-    const libraryKey = `${action.mergedEntry.libName}:${action.mergedEntry.commit}`;
-    const library = draft.libraries[libraryKey];
-    if (library) {
-      const prefix = `${libraryKey}:`;
-      const platforms = Object.keys(draft.stores)
-        .filter((key) => key.startsWith(prefix))
-        .map((key) => key.slice(prefix.length))
-        .filter((platform) => platform !== '_shared');
-      library.isGeneral = action.mergedEntry.platform === 'general';
-      library.platforms = [...new Set(platforms)].sort();
-    }
+  for (const libraryKey of affectedLibraries) {
+    const existing = draft.libraries[libraryKey];
+    if (!existing) continue;
+    const derived = deriveLibraryInfoFromStores(
+      Object.values(draft.stores),
+      { ...existing, lastAccess: existing.lastAccess },
+      existing
+    );
+    if (derived) draft.libraries[libraryKey] = derived;
+    else delete draft.libraries[libraryKey];
+    debug(
+      `[space] 校准库级登记协调: key=${libraryKey}, ` +
+      `platforms=${derived?.platforms.join(',') || 'none'}, ` +
+      `isGeneral=${derived?.isGeneral ?? 'none'}, size=${derived?.size ?? 'none'}`
+    );
   }
 }
 

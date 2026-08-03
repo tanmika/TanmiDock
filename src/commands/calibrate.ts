@@ -47,6 +47,9 @@ function renderPlan(plan: SpaceCalibrationPlan, choice: UnregisteredChoice): voi
   if (plan.unregistered.protectedCount > 0) {
     info(`  引用保护      ${plan.unregistered.protectedCount} 项`);
   }
+  if (plan.protectedIntegrity.length > 0) {
+    warn(`  版本保护      ${plan.protectedIntegrity.length} 个库版本使用未知完整性版本`);
+  }
   info(`  系统文件      ${plan.summary.ignoredArtifactCount} 项，将忽略并保留`);
   blank();
   if (choice === 'delete-unreferenced') {
@@ -111,7 +114,7 @@ export async function calibrateStore(options: CalibrateOptions): Promise<void> {
   const snapshot = await service.buildSnapshot('audit');
   const plan = service.buildCalibrationPlan(snapshot);
   debug(
-    `[space] 校准审计完成: plan=${plan.id}, snapshot=${snapshot.id}, changed=${plan.summary.changedCount}, changedDifference=${plan.summary.changedDifferenceBytes}, missing=${plan.summary.missingCount}, missingBytes=${plan.summary.missingRegisteredBytes}, duplicates=${plan.summary.duplicateSharedCount}, unregistered=${plan.unregistered.totalCount}, unregisteredBytes=${plan.unregistered.totalBytes}, deletable=${plan.unregistered.deletableCount}, protected=${plan.unregistered.protectedCount}, ignored=${plan.summary.ignoredArtifactCount}`
+    `[space] 校准审计完成: plan=${plan.id}, snapshot=${snapshot.id}, changed=${plan.summary.changedCount}, changedDifference=${plan.summary.changedDifferenceBytes}, missing=${plan.summary.missingCount}, missingBytes=${plan.summary.missingRegisteredBytes}, duplicates=${plan.summary.duplicateSharedCount}, unregistered=${plan.unregistered.totalCount}, unregisteredBytes=${plan.unregistered.totalBytes}, deletable=${plan.unregistered.deletableCount}, protected=${plan.unregistered.protectedCount}, protectedIntegrity=${plan.protectedIntegrity.length}, ignored=${plan.summary.ignoredArtifactCount}`
   );
   verboseJson('[space] 校准计划 JSON', plan);
 
