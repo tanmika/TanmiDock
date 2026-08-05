@@ -490,9 +490,12 @@ export async function findSubmoduleConfigs(
       const config = await parseCodepacDep(configPath);
       const deps = extractDependencies(config, { platforms: codepacPlatforms, configPath });
       depCount = deps.length;
-    } catch {
-      logger.debug(`findSubmoduleConfigs: 解析配置失败: ${configPath}`);
-      continue;
+    } catch (err) {
+      // 发现阶段保留损坏配置，由统一依赖图生成结构化诊断并决定命令行为。
+      logger.debug(
+        `findSubmoduleConfigs: 配置已发现但解析失败: ${configPath}, ` +
+          `message=${(err as Error).message}, action=keep-for-dependency-diagnostic`
+      );
     }
 
     // 查找可选配置

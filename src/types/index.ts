@@ -347,10 +347,8 @@ export interface ActionExecutionPlan {
  * 嵌套依赖处理上下文
  */
 export interface NestedContext {
-  /** 嵌套深度（用于日志缩进和循环检测） */
+  /** 嵌套深度（用于日志缩进） */
   depth: number;
-  /** 已处理的配置与目标目录组合（防止 action 循环依赖） */
-  processedConfigs: Set<string>;
   /** 平台列表 */
   platforms: string[];
   /** codepac 配置分组使用的平台 key */

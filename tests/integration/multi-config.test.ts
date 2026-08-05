@@ -25,6 +25,7 @@ import {
   hashPath,
   type TestEnv,
 } from './setup.js';
+import { CommandFailure } from '../../src/utils/exit-codes.js';
 
 /**
  * 创建多配置测试项目
@@ -433,10 +434,9 @@ describe('TC-025: 多配置文件支持集成测试', () => {
         // 执行 link 命令，不指定 --config，也不指定 --yes
         // 注意：runCommand 默认 yes: true，需要显式设为 false
         // 应该失败，因为非 TTY 模式下存在可选配置但未明确处理方式
-        // Vitest 会将 process.exit 转换为错误
         await expect(
           runCommand('link', { platform: ['macOS'], yes: false }, env, env.projectDir)
-        ).rejects.toThrow(/process\.exit/);
+        ).rejects.toBeInstanceOf(CommandFailure);
       } finally {
         process.stdout.isTTY = originalIsTTY;
       }

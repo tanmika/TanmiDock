@@ -1320,6 +1320,61 @@ describe('Transaction', () => {
       });
     });
 
+    it('should restore a removed project marker from the persisted transaction log after interruption', async () => {
+      const id = 'recover-project-marker-removal';
+      const target = '/test/project/3rdparty/libA/.tanmi-dock-materialized.json';
+      const backup = path.join(
+        path.dirname(target),
+        `.${path.basename(target)}.tanmi-dock-${id}-0-file-backup`
+      );
+      const mockLog = {
+        version: 1,
+        id,
+        startTime: '2026-08-04T00:00:00Z',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
+        operations: [
+          {
+            type: 'replace-file',
+            target,
+            source: 'project-file-removal',
+            backup,
+            temp: `${backup}.copying`,
+            targetExisted: true,
+            completed: true,
+          },
+        ],
+        status: 'pending',
+      };
+      fsMock.readdir
+        .mockResolvedValueOnce([`${id}.json`])
+        .mockResolvedValueOnce([`${id}.json`])
+        .mockResolvedValue([]);
+      fsMock.readFile.mockResolvedValue(JSON.stringify(mockLog));
+      fsMock.lstat.mockImplementation(async (candidate: string) => {
+        if (candidate === backup) return { isSymbolicLink: () => false };
+        if (candidate === path.dirname(target)) return { isSymbolicLink: () => false };
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      });
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).resolves.toBe(1);
+
+      expect(fsMock.rm).toHaveBeenCalledWith(target, { recursive: true, force: true });
+      expect(fsMock.rename).toHaveBeenCalledWith(backup, target);
+      expect(fsMock.unlink).toHaveBeenCalledWith(
+        `/mock/.tanmi-dock/transactions/${id}.json`
+      );
+    });
+
     it('should remove a newly installed cache file after an interrupted replacement', async () => {
       const mockLog = {
         version: 1,

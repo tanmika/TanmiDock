@@ -7,8 +7,8 @@ import path from 'path';
 import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
 import * as config from '../core/config.js';
-import { getRegistry } from '../core/registry.js';
 import type RegistryManager from '../core/registry.js';
+import { prepareRegistryForWrite } from '../core/registry-lifecycle.js';
 import { expandHome, shrinkHome, isPathSafe, pathsEqual } from '../core/platform.js';
 import { formatSize, getFreeSpace } from '../utils/disk.js';
 import {
@@ -374,8 +374,11 @@ export async function recoverPendingMigrations(registry: RegistryManager): Promi
 export async function migrateStore(newPath: string, options: MigrateOptions): Promise<void> {
   const absoluteNewPath = expandHome(newPath);
 
-  const registry = getRegistry();
-  await registry.load();
+  const preparationStoreRoot = await store.getStorePath();
+  const { registry } = await prepareRegistryForWrite({
+    command: 'migrate',
+    storeRoot: preparationStoreRoot,
+  });
   await recoverPendingMigrations(registry);
 
   // 安全检查

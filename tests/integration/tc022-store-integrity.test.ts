@@ -17,6 +17,7 @@ import * as codepac from '../../src/core/codepac.js';
 import * as logger from '../../src/utils/logger.js';
 import RegistryManager from '../../src/core/registry.js';
 import { StoreLayoutConversionJournal } from '../../src/core/store-layout-conversion-journal.js';
+import { CommandFailure } from '../../src/utils/exit-codes.js';
 import {
   createTestEnv,
   createMockStoreDataV2,
@@ -553,6 +554,51 @@ describe('TC-022: Store 完整性校验', () => {
       expect(downloadSpy).toHaveBeenCalledTimes(1);
     });
 
+    it('布局提交后的 finalize 失败记录真实阶段和操作', async () => {
+      env = await createTestEnv();
+      const libName = 'legacy-general-finalize-log-lib';
+      const commit = 'b361c7f020044008f13624f60a96e1d2b7a1d386';
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['macOS'],
+        includeIntegrity: false,
+        platformFiles: { 'legacy-only.a': 'legacy platform content' },
+      });
+      await createProjectConfig(env, [{ libName, commit }]);
+      const localPath = path.join(env.projectDir, '3rdparty', libName);
+      await fs.mkdir(path.join(localPath, '.git'), { recursive: true });
+      await fs.writeFile(path.join(localPath, '.git', 'commit_hash'), commit, 'utf-8');
+      await fs.writeFile(path.join(localPath, 'expanded.h'), 'expanded local content', 'utf-8');
+      await mockGeneralDownloadToTemp(env, libName, {
+        'general-only.h': 'downloaded general content',
+      });
+      const debugSpy = vi.spyOn(logger, 'debug');
+      vi.spyOn(StoreLayoutConversionJournal.prototype, 'complete').mockRejectedValueOnce(
+        new Error('simulated layout finalize failure')
+      );
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], download: true, yes: true },
+          env,
+          env.projectDir
+        )
+      ).rejects.toBeInstanceOf(CommandFailure);
+
+      expect(
+        debugSpy.mock.calls.some(
+          ([message]) =>
+            String(message).includes('stage=finalizing-platform-to-general') &&
+            String(message).includes(
+              'failedOperation=finalize-store-layout:platform-to-general'
+            ) &&
+            String(message).includes('projectTransaction=committed')
+        )
+      ).toBe(true);
+    });
+
     it('平台布局转换时一次修复所有登记项目的旧链接', async () => {
       env = await createTestEnv();
       const libName = 'legacy-general-multi-project-lib';
@@ -661,7 +707,7 @@ describe('TC-022: Store 完整性校验', () => {
         { platform: ['macOS'], download: true, yes: true },
         env,
         env.projectDir
-      )).rejects.toThrow(/process\.exit/);
+      )).rejects.toBeInstanceOf(CommandFailure);
 
       expect(downloadSpy).toHaveBeenCalledTimes(1);
       expect(await loadRegistry(env)).toEqual(registryBefore);
@@ -709,7 +755,7 @@ describe('TC-022: Store 完整性校验', () => {
         { platform: ['macOS'], download: true, yes: true },
         env,
         env.projectDir
-      )).rejects.toThrow(/process\.exit/);
+      )).rejects.toBeInstanceOf(CommandFailure);
 
       expect(await loadRegistry(env)).toEqual(registryBefore);
       await expect(
@@ -764,7 +810,7 @@ describe('TC-022: Store 完整性校验', () => {
         { platform: ['macOS'], download: true, yes: true },
         env,
         env.projectDir
-      )).rejects.toThrow(/process\.exit/);
+      )).rejects.toBeInstanceOf(CommandFailure);
 
       expect(await loadRegistry(env)).toEqual(registryBefore);
       await expect(
@@ -870,7 +916,7 @@ describe('TC-022: Store 完整性校验', () => {
         { platform: ['macOS'], download: true, yes: true },
         env,
         env.projectDir
-      )).rejects.toThrow(/process\.exit/);
+      )).rejects.toBeInstanceOf(CommandFailure);
 
       expect(savedConversions).toBe(2);
       expect(await loadRegistry(env)).toEqual(registryBefore);
@@ -1155,7 +1201,7 @@ describe('TC-022: Store 完整性校验', () => {
         { platform: ['macOS'], download: true, yes: true },
         env,
         env.projectDir
-      )).rejects.toThrow(/process\.exit/);
+      )).rejects.toBeInstanceOf(CommandFailure);
 
       expect(await loadRegistry(env)).toEqual(registryBefore);
       await expect(fs.access(path.join(env.storeDir, libName, commit, 'macOS'))).rejects.toThrow();
@@ -1168,6 +1214,103 @@ describe('TC-022: Store 完整性校验', () => {
             path.join(projectPath, '3rdparty', libName, '.tanmi-dock-materialized.json'),
             'utf-8'
           )
+        ).resolves.toContain('store-shared-root');
+      }
+    });
+
+    it('General 转平台时同一项目依赖存在不同内容请求则保持原布局', async () => {
+      env = await createTestEnv();
+      const libName = 'general-to-platform-request-conflict-lib';
+      const commit = 'g371c7f020044008f13624f60a96e1d2b7a1d386';
+      const otherProject = path.join(env.tempDir, 'request-conflict-project');
+      const otherThirdParty = path.join(otherProject, '3rdparty');
+      await fs.mkdir(otherThirdParty, { recursive: true });
+      await createMockGeneralStoreData(env, libName, commit, {
+        registerInRegistry: true,
+        includeIntegrity: false,
+      });
+      await createProjectConfig(env, [{ libName, commit }]);
+
+      const nestedDependency = {
+        url: `https://github.com/test/${libName}.git`,
+        commit,
+        branch: 'main',
+        dir: libName,
+      };
+      await fs.writeFile(
+        path.join(otherThirdParty, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: { common: [] },
+          actions: {
+            common: [
+              { command: `codepac install ${libName} --configdir request-a --targetdir generated-a` },
+              { command: `codepac install ${libName} --configdir request-b --targetdir generated-b` },
+            ],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+      for (const requestDir of ['request-a', 'request-b']) {
+        const configDir = path.join(otherThirdParty, requestDir);
+        await fs.mkdir(configDir, { recursive: true });
+        await fs.writeFile(
+          path.join(configDir, 'codepac-dep.json'),
+          JSON.stringify({
+            version: '1.0.0',
+            vars: { FLAVOR: 'A' },
+            repos: { common: [nestedDependency] },
+          }, null, 2),
+          'utf-8'
+        );
+      }
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], download: false, yes: true },
+        env,
+        env.projectDir
+      );
+      await runCommand(
+        'link',
+        { platform: ['macOS'], download: false, yes: true },
+        env,
+        otherProject
+      );
+      await fs.writeFile(
+        path.join(otherThirdParty, 'request-b', 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: { FLAVOR: 'B' },
+          repos: { common: [nestedDependency] },
+        }, null, 2),
+        'utf-8'
+      );
+      const registryBefore = await loadRegistry(env);
+      await mockDownloadToTemp(env, libName, ['macOS']);
+
+      await expect(runCommand(
+        'link',
+        { platform: ['macOS'], download: true, yes: true },
+        env,
+        env.projectDir
+      )).rejects.toMatchObject({
+        message: expect.stringContaining('同一 Store 库版本存在不同下载内容配置'),
+      });
+
+      expect(await loadRegistry(env)).toEqual(registryBefore);
+      await expect(fs.access(path.join(env.storeDir, libName, commit, 'macOS'))).rejects.toThrow();
+      await expect(
+        fs.readFile(path.join(env.storeDir, libName, commit, '_shared', 'config.h'), 'utf-8')
+      ).resolves.toContain(libName);
+      for (const localPath of [
+        path.join(env.projectDir, '3rdparty', libName),
+        path.join(otherThirdParty, 'generated-a', libName),
+        path.join(otherThirdParty, 'generated-b', libName),
+      ]) {
+        await expect(
+          fs.readFile(path.join(localPath, '.tanmi-dock-materialized.json'), 'utf-8')
         ).resolves.toContain('store-shared-root');
       }
     });
@@ -1537,7 +1680,7 @@ describe('TC-022: Store 完整性校验', () => {
         { platform: ['macOS'], download: true, yes: true },
         env,
         env.projectDir
-      )).rejects.toThrow(/process\.exit/);
+      )).rejects.toBeInstanceOf(CommandFailure);
 
       expect(downloadSpy).toHaveBeenCalledTimes(2);
       expect(await loadRegistry(env)).toEqual(registryBefore);
@@ -2227,19 +2370,19 @@ describe('TC-022: Store 完整性校验', () => {
       const macOSDir = path.join(env.storeDir, libName, commit, 'macOS');
       await fs.writeFile(path.join(macOSDir, 'tampered.txt'), 'must remain untouched', 'utf-8');
       const downloadSpy = vi.spyOn(codepac, 'downloadToTemp');
-      const errorSpy = vi.spyOn(logger, 'error');
 
-      await expect(runCommand(
+      const failure = await runCommand(
         'link',
         { platform: ['macOS'], download: true, yes: true },
         env,
         env.projectDir
-      )).rejects.toThrow('process.exit unexpectedly called with "1"');
+      ).catch((err: unknown) => err);
 
+      expect(failure).toBeInstanceOf(CommandFailure);
+      expect(failure).toMatchObject({
+        message: expect.stringContaining('存在未知完整性版本: iOS:v99'),
+      });
       expect(downloadSpy).not.toHaveBeenCalled();
-      expect(errorSpy.mock.calls.some(([message]) =>
-        String(message).includes('存在未知完整性版本: iOS:v99')
-      )).toBe(true);
       await expect(fs.access(path.join(macOSDir, 'tampered.txt'))).resolves.toBeUndefined();
       expect((await getStoreEntry(env, libName, commit, 'iOS'))?.integrityVersion).toBe(99);
     });
@@ -2576,22 +2719,19 @@ describe('TC-022: Store 完整性校验', () => {
       const existsBefore = await fs.access(platformDir).then(() => true).catch(() => false);
       expect(existsBefore).toBe(true);
 
-      // 2. 运行 fixCorruptedStores
+      // 2. 真实破坏 Store，并使用完整性检查产生当前修复目标
+      await fs.writeFile(path.join(platformDir, 'unexpected.bin'), 'corrupted');
       process.env.TANMI_DOCK_HOME = env.homeDir;
       const { resetRegistry } = await import('../../src/core/registry.js');
       resetRegistry();
 
-      const { fixCorruptedStores } = await import('../../src/commands/check.js');
-      await fixCorruptedStores([
-        {
-          libName: 'bz2',
-          commit: 'ggg1234567890123456789012345678901234567',
-          platform: 'macOS',
-          reason: 'fileCount mismatch',
-          expected: { fileCount: 10, size: 1024 },
-          actual: { fileCount: 7, size: 800 },
-        },
-      ]);
+      const { checkStoreIntegrity, fixCorruptedStores } = await import('../../src/commands/check.js');
+      const corrupted = await checkStoreIntegrity();
+      const bz2Issue = corrupted.find(
+        (item) => item.libName === 'bz2' && item.platform === 'macOS'
+      );
+      expect(bz2Issue).toBeDefined();
+      await fixCorruptedStores([bz2Issue!]);
 
       // 3. 验证：Store 目录被清除
       const existsAfter = await fs.access(platformDir).then(() => true).catch(() => false);

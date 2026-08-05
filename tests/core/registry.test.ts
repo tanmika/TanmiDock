@@ -226,6 +226,36 @@ describe('registry', () => {
       expect(fsMock.rename).not.toHaveBeenCalled();
     });
 
+    it('keeps the previous in-memory snapshot when reload fails', async () => {
+      fsMock.readFile.mockResolvedValueOnce(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {
+            project1: {
+              path: '/test',
+              configPath: 'codepac-dep.json',
+              lastLinked: '2026-01-01',
+              platforms: ['macOS'],
+              dependencies: [],
+            },
+          },
+          libraries: {},
+          stores: {},
+        })
+      );
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+      const before = registry.getRaw();
+      fsMock.readFile.mockResolvedValueOnce('{invalid-json');
+
+      await expect(registry.reload()).rejects.toThrow('Registry 无法安全加载');
+
+      expect(registry.getRaw()).toEqual(before);
+      expect(registry.isLoaded()).toBe(true);
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
     it('should reject Registry collections with an invalid structure', async () => {
       fsMock.readFile.mockResolvedValue(
         JSON.stringify({ version: '1.0.0', projects: [], libraries: {}, stores: {} })
@@ -238,7 +268,7 @@ describe('registry', () => {
       expect(fsMock.writeFile).not.toHaveBeenCalled();
     });
 
-    it('should block Registry loading while a project transaction is pending', async () => {
+    it('loads Registry without inspecting pending project transactions', async () => {
       const pendingLog = {
         version: 1,
         id: 'pending-project-write',
@@ -264,18 +294,14 @@ describe('registry', () => {
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
 
-      await expect(
-        registry.load({
-          migrate: false,
-          recoverStoreImports: false,
-          recoverProjectTransactions: false,
-        })
-      ).rejects.toThrow('待恢复项目事务');
+      await registry.load();
+
+      expect(fsMock.readdir).not.toHaveBeenCalled();
       expect(fsMock.writeFile).not.toHaveBeenCalled();
-      expect(registry.isLoaded()).toBe(false);
+      expect(registry.isLoaded()).toBe(true);
     });
 
-    it('should defer migrations during read-only load and apply them on a later normal load', async () => {
+    it('keeps legacy data unchanged across repeated pure loads', async () => {
       const existingRegistry = {
         version: '1.0.0',
         projects: {
@@ -318,7 +344,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
 
       expect(registry.getLibrary('mylib:commit1')?.referencedBy).toEqual(['project1']);
       expect(registry.getStore('mylib:commit1:macOS')?.usedBy).toEqual([]);
@@ -326,9 +352,9 @@ describe('registry', () => {
 
       await registry.load();
 
-      expect(registry.getLibrary('mylib:commit1')?.referencedBy).toEqual([]);
-      expect(registry.getStore('mylib:commit1:macOS')?.usedBy).toEqual(['project1']);
-      expect(fsMock.rename).toHaveBeenCalled();
+      expect(registry.getLibrary('mylib:commit1')?.referencedBy).toEqual(['project1']);
+      expect(registry.getStore('mylib:commit1:macOS')?.usedBy).toEqual([]);
+      expect(fsMock.rename).not.toHaveBeenCalled();
     });
 
     it('should preserve legacy references when the commit contains an unknown integrity version', async () => {
@@ -441,7 +467,7 @@ describe('registry', () => {
       expect(fsMock.rename).not.toHaveBeenCalled();
     });
 
-    it('should reconcile library size after migrating an existing shared directory', async () => {
+    it('does not inspect or register an existing shared directory during load', async () => {
       const sharedPath = '/mock/store/mylib/commit1/_shared';
       const payloadPath = `${sharedPath}/payload.bin`;
       const existingRegistry = {
@@ -501,18 +527,19 @@ describe('registry', () => {
       const registry = getRegistry();
       await registry.load();
 
-      expect(registry.getStore('mylib:commit1:_shared')?.size).toBe(256);
+      expect(registry.getStore('mylib:commit1:_shared')).toBeUndefined();
       expect(registry.getLibrary('mylib:commit1')).toMatchObject({
         platforms: ['macOS'],
-        size: 1280,
+        size: 1024,
         isGeneral: false,
         createdAt: '2026-01-01',
         lastAccess: '2026-02-01',
       });
-      expect(fsMock.rename).toHaveBeenCalled();
+      expect(fsMock.stat).not.toHaveBeenCalled();
+      expect(fsMock.rename).not.toHaveBeenCalled();
     });
 
-    it('should stop shared migration when the directory cannot be inspected', async () => {
+    it('does not inspect shared directories during pure load', async () => {
       const sharedPath = '/mock/store/mylib/commit1/_shared';
       fsMock.readFile.mockResolvedValue(
         JSON.stringify({
@@ -543,13 +570,10 @@ describe('registry', () => {
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
 
-      await expect(registry.load()).rejects.toMatchObject({ code: 'EACCES' });
-      expect(errorSpy).toHaveBeenCalledWith(
-        expect.stringContaining(
-          `[registry] shared 迁移访问失败: lib=mylib, commit=commit1, path=${sharedPath}, ` +
-            'code=EACCES, message=permission denied, action=stop-before-registry-save'
-        )
-      );
+      await registry.load();
+
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(fsMock.stat).not.toHaveBeenCalledWith(sharedPath);
       expect(fsMock.rename).not.toHaveBeenCalled();
     });
 
@@ -594,7 +618,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
 
       await expect(
         registry.mutateAtomically((draft) => {
@@ -603,6 +627,64 @@ describe('registry', () => {
       ).rejects.toThrow('rename failed');
 
       expect(registry.getStore('mylib:commit1:macOS')?.size).toBe(10);
+    });
+
+    it('keeps disk and memory state unchanged when an async atomic mutator fails', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {
+            'mylib:commit1:macOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 10,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+        })
+      );
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      await expect(
+        registry.mutateAtomically(async (draft) => {
+          draft.stores['mylib:commit1:macOS'].size = 20;
+          await Promise.resolve();
+          throw new Error('async mutator failed');
+        })
+      ).rejects.toThrow('async mutator failed');
+
+      expect(registry.getStore('mylib:commit1:macOS')?.size).toBe(10);
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('persists existing in-memory changes when the atomic mutator adds no further changes', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({ version: '1.0.0', projects: {}, libraries: {}, stores: {} })
+      );
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+      registry.addProject({
+        path: '/test/project',
+        configPath: '/test/project/codepac-dep.json',
+        lastLinked: '2026-01-01',
+        platforms: ['macOS'],
+        dependencies: [],
+      });
+
+      await registry.mutateAtomically(() => {});
+
+      expect(fsMock.rename).toHaveBeenCalled();
+      expect(registry.getProjectByPath('/test/project')).toBeDefined();
     });
 
     it('protects an unknown-version commit across every ordinary Registry mutation API', async () => {
@@ -642,7 +724,7 @@ describe('registry', () => {
       fsMock.readFile.mockResolvedValue(JSON.stringify(unknownRegistry));
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       const unknownStoreKey = 'futurelib:futurecommit:macOS';
       const unknownLibraryKey = 'futurelib:futurecommit';
       const newPlatform = {
@@ -716,7 +798,7 @@ describe('registry', () => {
       );
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
 
       registry.removeStore('futurelib:futurecommit:macOS', {
         reason: 'reset',
@@ -771,7 +853,7 @@ describe('registry', () => {
         .mockResolvedValueOnce(JSON.stringify(futureDiskRegistry));
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       registry.addProject({
         path: '/pending-project',
         configPath: 'codepac-dep.json',
@@ -797,7 +879,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       registry.addProject({
         path: '/pending-project',
         configPath: '3rdparty/codepac-dep.json',
@@ -883,7 +965,7 @@ describe('registry', () => {
       }));
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       registry.updateStore('glew:commit1:macOS', { lastAccess: '2026-08-03' });
 
       expect(registry.getStore('glew:commit1:macOS')?.lastAccess).toBe('2026-08-03');
@@ -945,7 +1027,7 @@ describe('registry', () => {
       fsMock.readFile.mockResolvedValue(JSON.stringify(diskRegistry));
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       registry.updateProject(projectHash, {
         dependencies: [
           {
@@ -1029,7 +1111,7 @@ describe('registry', () => {
       fsMock.readFile.mockResolvedValue(JSON.stringify(diskRegistry));
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       registry.updateProject(projectHash, {
         dependencies: [{
           libName: 'glew', commit: 'commit1', platform: 'macOS', linkedPath: '3rdparty/glew',
@@ -1083,7 +1165,7 @@ describe('registry', () => {
       }));
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
 
       await expect(
         registry.convertStoreLayoutToGeneralAtomically(
@@ -1130,7 +1212,7 @@ describe('registry', () => {
       fsMock.access.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       registry.updateProject(projectHash, {
         dependencies: [{
           libName: 'glew', commit: 'commit1', platform: 'general', linkedPath: '3rdparty/glew',
@@ -1189,7 +1271,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       await registry.restoreStoreReplacementAtomically(
         [
           {
@@ -1261,7 +1343,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       await registry.restoreStoreReplacementAtomically(
         [{
           ...diskRegistry.stores['mylib:commit1:macOS'],
@@ -1310,7 +1392,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       await registry.mergeImportedStoresAtomically(
         [
           {
@@ -1371,7 +1453,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
 
       await expect(
         registry.mergeImportedStoresAtomically(
@@ -1422,7 +1504,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       fsMock.writeFile.mockClear();
       fsMock.readFile.mockResolvedValueOnce(
         JSON.stringify({
@@ -1468,7 +1550,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       const makeEntry = (platform: string, size: number) => ({
         libName: 'mylib',
         commit: 'commit1',
@@ -1574,7 +1656,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
 
       const library = registry.syncLibraryFromStores({
         libName: 'mylib',
@@ -1631,7 +1713,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
 
       const library = registry.syncLibraryFromStores({
         libName: 'mylib',
@@ -1682,7 +1764,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       const makeEntry = (platform: string, size: number) => ({
         libName: 'mylib',
         commit: 'commit1',
@@ -1769,7 +1851,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       const generalEntry = {
         libName: 'mylib',
         commit: 'commit1',
@@ -1856,7 +1938,7 @@ describe('registry', () => {
 
       const { getRegistry } = await import('../../src/core/registry.js');
       const registry = getRegistry();
-      await registry.load({ migrate: false });
+      await registry.load();
       registry.removeStore('mylib:commit1:iOS');
       const existing = registry.getLibrary('mylib:commit1')!;
 
@@ -2366,7 +2448,7 @@ describe('registry', () => {
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
-        await registry.load({ migrate: false });
+        await registry.load();
         const storeKey = registry.getStoreKey('futurelib', 'futurecommit', 'macOS');
 
         registry.removeProject(projectHash);
@@ -2782,7 +2864,7 @@ describe('registry', () => {
 
         const { getRegistry } = await import('../../src/core/registry.js');
         const registry = getRegistry();
-        await registry.load({ migrate: false });
+        await registry.load();
         const futureKey = registry.getStoreKey('futurelib', 'futurecommit', 'macOS');
         const currentKey = registry.getStoreKey('currentlib', 'currentcommit', 'macOS');
         registry.addStore({

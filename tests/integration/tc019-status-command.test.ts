@@ -610,12 +610,60 @@ describe('TC-019: status 命令测试', () => {
 
       await runCommand('link', { platform: ['macOS'], yes: true, config: [] }, env, env.projectDir);
 
-      const jsonOutput = (await runStatusAndGetJson(env)) as {
+      const jsonOutput = (await runStatusAndGetJson(
+        env,
+        path.join(env.projectDir, '3rdparty')
+      )) as {
         submodules: Array<{ dependencies: { total: number; linked: number } }>;
       };
 
       expect(jsonOutput.submodules[0].dependencies.total).toBe(2);
       expect(jsonOutput.submodules[0].dependencies.linked).toBe(2);
+    });
+
+    it('should apply remembered optional config overrides to current declarations', async () => {
+      env = await createTestEnv();
+
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      await writeConfig(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        [{ libName: 'libStatusOverride', commit: 'oldstatuscommit' }]
+      );
+      await writeConfig(
+        path.join(thirdPartyDir, 'codepac-dep-inner.json'),
+        [{ libName: 'libStatusOverride', commit: 'newstatuscommit' }]
+      );
+
+      const registry = await loadRegistry(env);
+      registry.projects[hashPath(env.projectDir)] = {
+        path: env.projectDir,
+        configPath: '3rdparty/codepac-dep.json',
+        lastLinked: new Date().toISOString(),
+        platforms: ['macOS'],
+        dependencies: [
+          {
+            libName: 'libHistoricalStatusOnly',
+            commit: 'historicalcommit',
+            platform: 'macOS',
+            linkedPath: '3rdparty/libHistoricalStatusOnly',
+          },
+        ],
+        optionalConfigs: ['inner'],
+        submodules: [],
+      };
+      await saveRegistry(env, registry);
+
+      const jsonOutput = (await runStatusAndGetJson(env)) as {
+        dependencies: { total: number; unlinked: number };
+        unlinkedList: string[];
+        diagnostics: unknown[];
+      };
+
+      expect(jsonOutput.dependencies).toMatchObject({ total: 1, unlinked: 1 });
+      expect(jsonOutput.unlinkedList[0]).toContain('newstat');
+      expect(jsonOutput.unlinkedList[0]).not.toContain('oldstat');
+      expect(jsonOutput.unlinkedList[0]).not.toContain('HistoricalStatusOnly');
+      expect(jsonOutput.diagnostics).toEqual([]);
     });
   });
 
@@ -665,6 +713,68 @@ describe('TC-019: status 命令测试', () => {
 
       expect(jsonOutput.dependencies.linked).toBe(1);
       expect(jsonOutput.dependencies.broken).toBe(0);
+    });
+
+    it('should expose dependency graph diagnostics while preserving readable nodes', async () => {
+      env = await createTestEnv();
+
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      await writeConfig(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        [{ libName: 'libStatusReadable', commit: 'readablecommit1' }],
+        [{ command: 'codepac install libMissing --configdir missingConfig --targetdir .' }]
+      );
+
+      const jsonOutput = (await runStatusAndGetJson(env)) as {
+        dependencies: { total: number; unlinked: number };
+        diagnostics: Array<{ code: string; severity: string; configPath?: string }>;
+      };
+
+      expect(jsonOutput.dependencies).toMatchObject({ total: 1, unlinked: 1 });
+      expect(jsonOutput.diagnostics).toEqual([
+        expect.objectContaining({
+          code: 'action-config-missing',
+          severity: 'error',
+          configPath: path.join(thirdPartyDir, 'missingConfig', 'codepac-dep.json'),
+        }),
+      ]);
+    });
+
+    it('should not show descendants of an action that selects no parent dependency', async () => {
+      env = await createTestEnv();
+
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      await writeConfig(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        [],
+        [{
+          command: 'codepac install missing-parent --configdir parent --targetdir generated',
+        }]
+      );
+      await writeConfig(
+        path.join(thirdPartyDir, 'parent', 'codepac-dep.json'),
+        [{ libName: 'available-parent', commit: 'available-parent-commit' }],
+        [{
+          command: 'codepac install child-lib --configdir child --targetdir child-output',
+        }]
+      );
+      await writeConfig(
+        path.join(thirdPartyDir, 'generated', 'child', 'codepac-dep.json'),
+        [{ libName: 'child-lib', commit: 'child-lib-commit' }]
+      );
+
+      const jsonOutput = (await runStatusAndGetJson(env)) as {
+        dependencies: { total: number; unlinked: number };
+        diagnostics: unknown[];
+      };
+
+      expect(jsonOutput.dependencies).toEqual({
+        total: 0,
+        linked: 0,
+        broken: 0,
+        unlinked: 0,
+      });
+      expect(jsonOutput.diagnostics).toEqual([]);
     });
   });
 });

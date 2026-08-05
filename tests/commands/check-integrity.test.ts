@@ -6,6 +6,10 @@ const spaceMocks = vi.hoisted(() => ({
   recoverPending: vi.fn().mockResolvedValue(0),
 }));
 
+const lifecycleMocks = vi.hoisted(() => ({
+  prepareRegistryForWrite: vi.fn(),
+}));
+
 // Mock 所有 check.ts 的依赖
 vi.mock('fs/promises', () => ({
   default: {
@@ -49,6 +53,9 @@ vi.mock('../../src/core/config.js', () => ({
 vi.mock('../../src/core/registry.js', () => ({
   getRegistry: vi.fn(),
 }));
+vi.mock('../../src/core/registry-lifecycle.js', () => ({
+  prepareRegistryForWrite: lifecycleMocks.prepareRegistryForWrite,
+}));
 vi.mock('../../src/core/store.js', () => ({
   getStorePath: vi.fn().mockResolvedValue('/store'),
   exists: vi.fn(),
@@ -90,6 +97,20 @@ vi.mock('../../src/utils/prompt.js', () => ({
 }));
 
 describe('check --integrity', () => {
+  function mockWritePreparation(registry: object): void {
+    lifecycleMocks.prepareRegistryForWrite.mockResolvedValue({
+      registry,
+      recoveredProjectTransactions: 0,
+      recoveredStoreChanges: 0,
+      migration: {
+        referencesAdded: 0,
+        referenceFieldsCleared: 0,
+        sharedStoresAdded: 0,
+        changed: false,
+      },
+    });
+  }
+
   beforeEach(() => {
     vi.resetModules();
     spaceMocks.buildCleanupPlan.mockImplementation(async (request) => ({
@@ -276,12 +297,34 @@ describe('check --integrity', () => {
       const registryMock = {
         load: vi.fn(),
         save: vi.fn(),
-        listStores: vi.fn().mockReturnValue([]),
+        listStores: vi.fn().mockReturnValue([{
+          libName: 'mylib',
+          commit: 'abc123',
+          platform: 'macOS',
+          size: 1024,
+          fileCount: 10,
+          nodeCount: 11,
+          contentHash: 'hash1',
+          integrityVersion: 2,
+        }]),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
       };
       (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      mockWritePreparation(registryMock);
+      const fsMock = (await import('fs/promises')).default as {
+        readdir: ReturnType<typeof vi.fn>;
+      };
+      fsMock.readdir.mockResolvedValue([]);
+      const storeMock = await import('../../src/core/store.js') as {
+        fullVerify: ReturnType<typeof vi.fn>;
+      };
+      storeMock.fullVerify.mockResolvedValue({
+        valid: false,
+        reason: 'fileCount mismatch',
+        actual: { fileCount: 7, size: 800 },
+      });
 
       const { fixCorruptedStores } = await import('../../src/commands/check.js');
       await fixCorruptedStores([
@@ -312,12 +355,27 @@ describe('check --integrity', () => {
       const registryMock = {
         load: vi.fn(),
         save: vi.fn(),
-        listStores: vi.fn().mockReturnValue([]),
+        listStores: vi.fn().mockReturnValue([{
+          libName: 'libflatbuffers',
+          commit: 'abc123',
+          platform: 'macOS',
+          size: 1024,
+        }]),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
       };
       (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      mockWritePreparation(registryMock);
+      const fsMock = (await import('fs/promises')).default as {
+        readdir: ReturnType<typeof vi.fn>;
+      };
+      fsMock.readdir.mockImplementation(async (targetPath: string, options?: { withFileTypes?: boolean }) => {
+        if (targetPath === '/store/libflatbuffers/abc123/_shared' && options?.withFileTypes) {
+          return [{ name: 'wasm', isDirectory: () => true }];
+        }
+        return [];
+      });
 
       const { fixCorruptedStores } = await import('../../src/commands/check.js');
       await fixCorruptedStores([
@@ -351,12 +409,34 @@ describe('check --integrity', () => {
       const registryMock = {
         load: vi.fn(),
         save: vi.fn(),
-        listStores: vi.fn().mockReturnValue([]),
+        listStores: vi.fn().mockReturnValue([{
+          libName: 'libshared',
+          commit: 'def456',
+          platform: '_shared',
+          size: 1024,
+          fileCount: 2,
+          nodeCount: 2,
+          contentHash: 'old',
+          integrityVersion: 2,
+        }]),
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {
         getRegistry: ReturnType<typeof vi.fn>;
       };
       (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      mockWritePreparation(registryMock);
+      const fsMock = (await import('fs/promises')).default as {
+        readdir: ReturnType<typeof vi.fn>;
+      };
+      fsMock.readdir.mockResolvedValue([]);
+      const storeMock = await import('../../src/core/store.js') as {
+        fullVerify: ReturnType<typeof vi.fn>;
+      };
+      storeMock.fullVerify.mockResolvedValue({
+        valid: false,
+        reason: 'contentHash mismatch',
+        actual: { fileCount: 2, size: 1024, contentHash: 'new' },
+      });
 
       const { fixCorruptedStores } = await import('../../src/commands/check.js');
       await fixCorruptedStores([{
@@ -393,8 +473,9 @@ describe('check --integrity', () => {
         getRegistry: ReturnType<typeof vi.fn>;
       };
       (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      mockWritePreparation(registryMock);
       const loggerMock = await import('../../src/utils/logger.js') as {
-        warn: ReturnType<typeof vi.fn>;
+        success: ReturnType<typeof vi.fn>;
       };
 
       const { fixCorruptedStores } = await import('../../src/commands/check.js');
@@ -410,9 +491,7 @@ describe('check --integrity', () => {
 
       expect(spaceMocks.buildCleanupPlan).not.toHaveBeenCalled();
       expect(spaceMocks.execute).not.toHaveBeenCalled();
-      expect(loggerMock.warn).toHaveBeenCalledWith(expect.stringContaining(
-        'lib=futurelib, commit=abc123, platform=_shared, reason=unknown-integrity-version'
-      ));
+      expect(loggerMock.success).toHaveBeenCalledWith('损坏 Store 条目状态已变化，本次无需处理');
     });
   });
 

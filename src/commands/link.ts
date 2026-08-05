@@ -6,22 +6,30 @@ import fs from 'fs/promises';
 import crypto from 'crypto';
 import { createReadStream } from 'node:fs';
 import { Command } from 'commander';
-import { ensureInitialized } from '../core/guard.js';
+import { assertInitialized } from '../core/guard.js';
 import * as config from '../core/config.js';
 import { setLogLevel } from '../utils/logger.js';
 import {
-  parseProjectDependencies,
   getRelativeConfigPath,
-  parseCodepacDep,
-  extractActions,
-  buildActionExecutionPlan,
-  extractNestedDependencies,
   findAllCodepacConfigs,
-  extractDependencies,
   resolveProjectRootPath,
 } from '../core/parser.js';
 import type { OptionalConfigInfo } from '../core/parser.js';
+import {
+  DependencyRequestTracker,
+  dependencyRequestIdentity,
+  hasGraphErrors,
+  resolveDependencyAction,
+  resolveDependencyScope,
+  resolveProjectDependencyGraph,
+  type DependencyScopeAction,
+} from '../core/project-dependency-graph.js';
 import { getRegistry } from '../core/registry.js';
+import type RegistryManager from '../core/registry.js';
+import {
+  openRegistryReadOnly,
+  prepareRegistryForWrite,
+} from '../core/registry-lifecycle.js';
 import * as store from '../core/store.js';
 import type { NestedAbsorbInfo, AbsorbLocalResult, AbsorbResult } from '../core/store.js';
 import * as linker from '../core/linker.js';
@@ -65,10 +73,8 @@ import {
 import type {
   ParsedDependency,
   ClassifiedDependency,
-  ActionConfig,
   NestedContext,
   StoreEntry,
-  ActionExecutionPlan,
   DependencyRef,
   ImplicitStoreReference,
   ProjectInfo,
@@ -77,7 +83,7 @@ import { withGlobalLock } from '../utils/global-lock.js';
 import { selectPlatforms, parsePlatformArgs, selectOption, selectOptionalConfigs, PROMPT_CANCELLED } from '../utils/prompt.js';
 import type { SelectOptionalConfigsOptions } from '../utils/prompt.js';
 import pLimit from 'p-limit';
-import { EXIT_CODES } from '../utils/exit-codes.js';
+import { CommandFailure, EXIT_CODES, toCommandFailure } from '../utils/exit-codes.js';
 import {
   assertPathOutsideStore,
   inspectGeneralProjectDirectory,
@@ -116,12 +122,19 @@ export function createLinkCommand(): Command {
   td link --no-submodules       跳过 git submodule 检测`
     )
     .action(async (projectPath: string, options) => {
-      await ensureInitialized();
       try {
-        await withGlobalLock(() => linkProject(projectPath, options));
+        await assertInitialized();
+        if (options.dryRun) await linkProject(projectPath, options);
+        else await withGlobalLock(() => linkProject(projectPath, options));
       } catch (err) {
-        error((err as Error).message);
-        process.exit(1);
+        const failure = toCommandFailure(err);
+        error(failure.message);
+        debug(
+          `[link] 命令入口失败: command=link, project=${path.resolve(projectPath)}, ` +
+            `stage=${failure.exitCode === EXIT_CODES.NOT_INITIALIZED ? 'initialization' : 'command-execution'}, ` +
+            `finalExitCode=${failure.exitCode}`
+        );
+        process.exitCode = failure.exitCode;
       }
     });
 }
@@ -187,6 +200,8 @@ interface LinkScopeParams {
   skipActions?: string[];
   generalLayoutConversions: GeneralLayoutConversionQueue;
   platformLayoutConversions: PlatformLayoutConversionQueue;
+  dependencyRequests: DependencyRequestTracker;
+  reportStage?: (stage: string, operation: string) => void;
 }
 
 interface LinkScopeResult {
@@ -476,7 +491,7 @@ class GeneralLayoutConversionQueue {
     vars?: Record<string, string>
   ): Promise<boolean> {
     const key = JSON.stringify([dependency.libName, dependency.commit]);
-    const requestIdentity = layoutDependencyRequestIdentity(dependency, vars);
+    const requestIdentity = dependencyRequestIdentity(dependency, vars);
     const sourceSharedPath = path.join(downloadResult.libDir, SHARED_PLATFORM);
     let identitySource = downloadResult.libDir;
     try {
@@ -662,7 +677,7 @@ class PlatformLayoutConversionQueue {
     const key = JSON.stringify([dependency.libName, dependency.commit]);
     const normalizedPlatforms = [...new Set(downloadResult.platformDirs)].sort();
     const normalizedRequestedPlatforms = [...new Set(platforms)].sort();
-    const requestIdentity = layoutDependencyRequestIdentity(dependency, vars);
+    const requestIdentity = dependencyRequestIdentity(dependency, vars);
     const existing = this.requests.get(key);
     if (existing) {
       if (existing.requestIdentity !== requestIdentity) {
@@ -847,21 +862,6 @@ function stableJson(value: unknown): string {
     return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(',')}}`;
   }
   return JSON.stringify(value);
-}
-
-/** 将 CodePac 配置分组使用的平台键转换为 Store 和项目链接使用的平台名称。 */
-function codepacPlatformsToLinkPlatforms(codepacPlatforms: string[]): string[] {
-  return [...new Set(codepacPlatforms.flatMap((platform) =>
-    getRequestedPlatformTargets(platform, undefined)
-  ))].sort();
-}
-
-/** 布局转换按依赖内容配置判定同源；下载执行方式不改变 sparse 与变量解析出的内容。 */
-function layoutDependencyRequestIdentity(
-  dependency: Pick<ParsedDependency, 'sparse'>,
-  vars?: Record<string, string>
-): string {
-  return stableJson({ sparse: dependency.sparse ?? null, vars: vars ?? {} });
 }
 
 interface MigratedProjectLayout {
@@ -1059,18 +1059,21 @@ async function applyPendingGeneralLayoutConversions(
   currentDependencies: DependencyRef[],
   currentImplicitStoreReferences: ImplicitStoreReference[],
   storePath: string,
-  completedConversions: StoreLayoutConversionResult[]
+  completedConversions: StoreLayoutConversionResult[],
+  registryFileAlreadyPrepared: boolean
 ): Promise<AppliedGeneralLayoutConversions> {
   const requests = queue.list();
   if (requests.length === 0) {
     return {
       dependencies: currentDependencies,
       implicitStoreReferences: currentImplicitStoreReferences,
-      registryFilePrepared: false,
+      registryFilePrepared: registryFileAlreadyPrepared,
     };
   }
 
-  await tx.prepareFileSnapshot(getRegistryPath(), 'registry-save');
+  if (!registryFileAlreadyPrepared) {
+    await tx.prepareFileSnapshot(getRegistryPath(), 'registry-save');
+  }
   let nextCurrentDependencies = currentDependencies;
   let nextCurrentImplicitReferences = currentImplicitStoreReferences;
 
@@ -1319,150 +1322,6 @@ function assertProjectRelativePath(projectRoot: string, target: string, label: s
   return resolved;
 }
 
-async function resolveSelectedConfigFiles(
-  mainConfigPath: string,
-  selectedNames: string[]
-): Promise<string[]> {
-  if (selectedNames.length === 0) return [mainConfigPath];
-  const discovery = await findAllCodepacConfigs(path.dirname(mainConfigPath));
-  if (!discovery) throw new Error(`项目配置目录无法读取: ${path.dirname(mainConfigPath)}`);
-  const selected = selectedNames.map((name) => {
-    const configInfo = discovery.optionalConfigs.find((item) => item.name === name);
-    if (!configInfo) {
-      throw new Error(`项目登记选择的可选配置不存在: config=${mainConfigPath}, selected=${name}`);
-    }
-    return configInfo.path;
-  });
-  return [mainConfigPath, ...selected];
-}
-
-async function collectScopeLayoutDependencies(
-  project: ProjectInfo,
-  configPath: string,
-  selectedOptionalConfigs: string[],
-  scope: string | undefined
-): Promise<ResolvedProjectLayoutDependency[]> {
-  const codepacPlatforms = [...new Set(project.platforms.map(getBaseKeyForCodepac))];
-  const configPaths = await resolveSelectedConfigFiles(configPath, selectedOptionalConfigs);
-  const parsedConfigs = await Promise.all(configPaths.map(async (selectedConfigPath) => ({
-    path: selectedConfigPath,
-    config: await parseCodepacDep(selectedConfigPath),
-  })));
-  const vars = Object.assign({}, ...parsedConfigs.map((item) => item.config.vars ?? {}));
-  const scopeRoot = path.dirname(configPath);
-  const results: ResolvedProjectLayoutDependency[] = [];
-  const seen = new Set<string>();
-
-  const appendDependency = (
-    dependency: ParsedDependency,
-    targetDir: string,
-    requestedPlatforms: string[],
-    effectiveVars: Record<string, string>,
-    source: string
-  ): void => {
-    const localPath = assertProjectRelativePath(
-      project.path,
-      path.join(targetDir, dependency.libName),
-      '项目依赖路径'
-    );
-    const linkedPath = path.relative(project.path, localPath);
-    const platforms = [...new Set(requestedPlatforms.flatMap((platform) =>
-      getRequestedPlatformTargets(platform, dependency.sparse, effectiveVars)
-    ))].sort();
-    const key = stableJson([
-      dependency.libName,
-      dependency.commit,
-      linkedPath,
-      scope ?? null,
-      platforms,
-      dependency.sparse ?? null,
-      effectiveVars,
-    ]);
-    if (seen.has(key)) return;
-    seen.add(key);
-    results.push({
-      dependency,
-      linkedPath,
-      scope,
-      platforms,
-      vars: structuredClone(effectiveVars),
-      requestIdentity: layoutDependencyRequestIdentity(dependency, effectiveVars),
-      source,
-    });
-  };
-
-  const visitKeys = new Set<string>();
-  const collectActions = async (
-    actions: ActionConfig[],
-    parentConfigPath: string,
-    parentTargetDir: string,
-    inheritedPlatforms: string[],
-    inheritedVars: Record<string, string>
-  ): Promise<void> => {
-    for (const action of actions) {
-      const plan = buildActionExecutionPlan(action, {
-        parentConfigPath,
-        parentTargetDir,
-        inheritedCodepacPlatforms: inheritedPlatforms,
-      });
-      const visitKey = buildActionVisitKey(plan.nestedConfigPath, plan.nestedTargetDir);
-      if (visitKeys.has(visitKey)) continue;
-      visitKeys.add(visitKey);
-      const nested = await extractNestedDependencies(plan.nestedConfigPath, plan.libraries, {
-        platforms: plan.effectiveCodepacPlatforms,
-        configPath: plan.nestedConfigPath,
-      });
-      const mergedVars = { ...inheritedVars, ...(nested.vars ?? {}) };
-      const effectiveLinkPlatforms = codepacPlatformsToLinkPlatforms(
-        plan.effectiveCodepacPlatforms
-      );
-      for (const dependency of nested.dependencies) {
-        appendDependency(
-          dependency,
-          plan.nestedTargetDir,
-          effectiveLinkPlatforms,
-          mergedVars,
-          `action:${plan.actionName ?? 'unnamed'}:${plan.nestedConfigPath}`
-        );
-      }
-      if (!plan.parsed.disableAction) {
-        await collectActions(
-          nested.nestedActions,
-          plan.nestedConfigPath,
-          plan.nestedTargetDir,
-          plan.effectiveCodepacPlatforms,
-          mergedVars
-        );
-      }
-    }
-  };
-
-  let directDependencies: ParsedDependency[] = [];
-  for (const item of parsedConfigs) {
-    directDependencies = mergeDepLists(directDependencies, extractDependencies(item.config, {
-      platforms: codepacPlatforms,
-      configPath: item.path,
-    }));
-    await collectActions(
-      extractActions(item.config, { platforms: codepacPlatforms, configPath: item.path }),
-      item.path,
-      path.dirname(item.path),
-      codepacPlatforms,
-      vars
-    );
-  }
-  for (const dependency of directDependencies) {
-    appendDependency(
-      dependency,
-      scopeRoot,
-      project.platforms,
-      vars,
-      `configs:${configPaths.join(',')}`
-    );
-  }
-  return results;
-}
-
 async function resolveProjectLayoutDependencies(
   project: ProjectInfo
 ): Promise<ResolvedProjectLayoutDependency[]> {
@@ -1471,29 +1330,52 @@ async function resolveProjectLayoutDependencies(
     path.resolve(project.path, project.configPath),
     '项目配置路径'
   );
-  const results = await collectScopeLayoutDependencies(
-    project,
-    mainConfigPath,
-    project.optionalConfigs ?? [],
-    undefined
-  );
-  for (const submodule of project.submodules ?? []) {
-    const submoduleRoot = assertProjectRelativePath(
-      project.path,
-      path.resolve(project.path, submodule),
-      '项目子模块路径'
+  const graph = await resolveProjectDependencyGraph({
+    projectRoot: project.path,
+    configPath: mainConfigPath,
+    platforms: project.platforms,
+    selection: {
+      optionalConfigs: project.optionalConfigs ?? [],
+      submodules: (project.submodules ?? []).map((relativePath) => ({
+        relativePath,
+        optionalConfigs: project.submoduleOptionalConfigs?.[relativePath] ?? [],
+      })),
+    },
+  });
+  if (hasGraphErrors(graph)) {
+    const messages = graph.diagnostics
+      .filter((diagnostic) => diagnostic.severity === 'error')
+      .map((diagnostic) => diagnostic.message);
+    debug(
+      `[link-layout] 项目声明图解析失败: project=${project.path}, config=${mainConfigPath}, ` +
+        `nodes=${graph.nodes.length}, diagnostics=${graph.diagnostics.length}, ` +
+        `errors=${messages.length}, action=stop-layout-conversion, messages=${messages.join(' | ')}`
     );
-    const resolved = await resolveProjectRootPath(submoduleRoot);
-    if (!resolved.configPath) {
-      throw new Error(`项目登记选择的子模块配置不存在: project=${project.path}, submodule=${submodule}`);
-    }
-    results.push(...await collectScopeLayoutDependencies(
-      project,
-      resolved.configPath,
-      project.submoduleOptionalConfigs?.[submodule] ?? [],
-      submodule
-    ));
+    throw new Error(`项目配置无法确认依赖布局: ${messages.join('; ')}`);
   }
+  const results = graph.nodes.map((node) => {
+    const localPath = assertProjectRelativePath(
+      project.path,
+      path.resolve(project.path, node.linkedPath),
+      '项目依赖路径'
+    );
+    return {
+      dependency: node.dependency,
+      linkedPath: path.relative(project.path, localPath),
+      scope: node.scope,
+      platforms: node.effectiveLinkPlatforms,
+      vars: structuredClone(node.effectiveVars),
+      requestIdentity: dependencyRequestIdentity(
+        node.dependency,
+        node.effectiveVars
+      ),
+      source: `${node.source}:${node.configPath}`,
+    };
+  });
+  debug(
+    `[link-layout] 项目声明图解析完成: project=${project.path}, config=${mainConfigPath}, ` +
+      `nodes=${graph.nodes.length}, diagnostics=${graph.diagnostics.length}, output=${results.length}`
+  );
   return results;
 }
 
@@ -1630,18 +1512,21 @@ async function applyPendingPlatformLayoutConversions(
   currentProjectHash: string,
   currentProject: ProjectInfo,
   storePath: string,
-  completedConversions: StoreLayoutConversionResult[]
+  completedConversions: StoreLayoutConversionResult[],
+  registryFileAlreadyPrepared: boolean
 ): Promise<AppliedPlatformLayoutConversions> {
   const requests = queue.list();
   if (requests.length === 0) {
     return {
       dependencies: currentProject.dependencies,
       implicitStoreReferences: currentProject.implicitStoreReferences ?? [],
-      registryFilePrepared: false,
+      registryFilePrepared: registryFileAlreadyPrepared,
     };
   }
 
-  await tx.prepareFileSnapshot(getRegistryPath(), 'registry-save');
+  if (!registryFileAlreadyPrepared) {
+    await tx.prepareFileSnapshot(getRegistryPath(), 'registry-save');
+  }
   let nextCurrentProject = structuredClone(currentProject);
   for (const request of requests) {
     const generalStoreKey = registry.getStoreKey(
@@ -2518,115 +2403,6 @@ export function resolveUnavailablePlatforms(
   };
 }
 
-export interface ProjectDependencyCandidate {
-  libName: string;
-  commit: string;
-  branch: string;
-  url: string;
-  scope?: string;
-  source: 'direct' | 'nested' | 'submodule';
-}
-
-export async function collectProjectDependencyGraph(
-  projectRoot: string,
-  codepacPlatforms: string[] = []
-): Promise<ProjectDependencyCandidate[]> {
-  const { normalizedPath, configPath } = await resolveProjectRootPath(projectRoot);
-  if (!configPath) {
-    throw new Error('只能在项目目录下使用');
-  }
-
-  const results: ProjectDependencyCandidate[] = [];
-  const seenDeps = new Set<string>();
-  const visitedConfigs = new Set<string>();
-  const queue: Array<{
-    configPath: string;
-    targetDir: string;
-    codepacPlatforms: string[];
-    scope?: string;
-    source: 'direct' | 'nested' | 'submodule';
-  }> = [
-    { configPath, targetDir: path.dirname(configPath), codepacPlatforms, source: 'direct' },
-  ];
-
-  const submodules = await findSubmoduleConfigs(normalizedPath, '', 0, codepacPlatforms);
-  for (const submodule of submodules) {
-    queue.push({
-      configPath: submodule.configPath,
-      targetDir: path.dirname(submodule.configPath),
-      codepacPlatforms,
-      scope: submodule.relativePath,
-      source: 'submodule',
-    });
-  }
-
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (visitedConfigs.has(current.configPath)) continue;
-    visitedConfigs.add(current.configPath);
-
-    let parsedConfig;
-    try {
-      parsedConfig = await parseCodepacDep(current.configPath);
-    } catch {
-      continue;
-    }
-
-    const extractOptions = { platforms: current.codepacPlatforms, configPath: current.configPath };
-
-    for (const dependency of extractDependencies(parsedConfig, extractOptions)) {
-      const key = `${dependency.libName}:${dependency.commit}:${current.scope ?? ''}`;
-      if (!seenDeps.has(key)) {
-        seenDeps.add(key);
-        results.push({ ...dependency, scope: current.scope, source: current.source });
-      }
-    }
-
-    for (const action of extractActions(parsedConfig, extractOptions)) {
-      let plan;
-      try {
-        plan = buildActionExecutionPlan(action, {
-          parentConfigPath: current.configPath,
-          parentTargetDir: current.targetDir,
-          inheritedCodepacPlatforms: current.codepacPlatforms,
-        });
-      } catch {
-        continue;
-      }
-
-      let nested;
-      try {
-        nested = await extractNestedDependencies(plan.nestedConfigPath, plan.libraries, {
-          platforms: plan.effectiveCodepacPlatforms,
-          configPath: plan.nestedConfigPath,
-        });
-      } catch {
-        continue;
-      }
-
-      for (const dependency of nested.dependencies) {
-        const key = `${dependency.libName}:${dependency.commit}:${current.scope ?? ''}`;
-        if (!seenDeps.has(key)) {
-          seenDeps.add(key);
-          results.push({ ...dependency, scope: current.scope, source: 'nested' });
-        }
-      }
-
-      if (!plan.parsed.disableAction) {
-        queue.push({
-          configPath: plan.nestedConfigPath,
-          targetDir: plan.nestedTargetDir,
-          codepacPlatforms: plan.effectiveCodepacPlatforms,
-          scope: current.scope,
-          source: 'nested',
-        });
-      }
-    }
-  }
-
-  return results;
-}
-
 // ============ SubmoduleConfig 扩展（带选择的可选配置） ============
 
 interface SubmoduleConfigWithSelection extends SubmoduleConfig {
@@ -2674,11 +2450,13 @@ async function selectSubmodules(
     selected = configs.filter(c => (selectedPaths as string[]).includes(c.relativePath));
   } else {
     // 非 TTY 且没有 --yes
-    error('发现 git submodule 依赖，非交互模式下必须使用 --yes 或 --no-submodules');
     hint(`检测到子模块: ${configs.map(c => c.name).join(', ')}`);
     hint('示例: td link --yes -p mac  (包含所有子模块)');
     hint('      td link --no-submodules -p mac  (跳过子模块)');
-    process.exit(EXIT_CODES.MISUSE);
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.MISUSE,
+      message: '发现 git submodule 依赖，非交互模式下必须使用 --yes 或 --no-submodules',
+    });
   }
 
   return selected.map(s => ({ ...s }));
@@ -2765,6 +2543,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
     scope,
     generalLayoutConversions,
     platformLayoutConversions,
+    dependencyRequests,
   } = params;
 
   let finalLinkPlatforms = [...params.finalLinkPlatforms];
@@ -2780,52 +2559,68 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
   let savedBytes = 0;
 
   // 1. 解析依赖
+  params.reportStage?.('parsing-scope', `parse-dependencies:${scopeName}`);
   info(`分析 ${scopeName}: ${configPath}`);
   let dependencies: ParsedDependency[];
   let configVars: Record<string, string> | undefined;
-  const selectedActions: ActionConfig[] = [];
-  const cacheConfigPaths = [configPath];
+  let selectedActions: DependencyScopeAction[] = [];
+  let cacheConfigPaths = [configPath];
 
   try {
-    const result = await parseProjectDependencies(path.dirname(path.dirname(configPath)), {
-      platforms: codepacPlatforms,
+    const scopeResult = await resolveDependencyScope({
+      projectRoot,
+      configPath,
+      optionalConfigs,
+      linkPlatforms: platforms,
+      codepacPlatforms,
+      scope,
+      source: scope ? 'submodule' : 'direct',
     });
-    dependencies = result.dependencies;
-    configVars = result.vars;
-    const topLevelConfig = await parseCodepacDep(configPath);
-    selectedActions.push(...extractActions(topLevelConfig, { platforms: codepacPlatforms, configPath }));
-
-    // 合并可选配置依赖
-    if (optionalConfigs && optionalConfigs.length > 0) {
-      for (const optionalConfig of optionalConfigs) {
-        try {
-          const optionalResult = await parseCodepacDep(optionalConfig.path);
-          const optionalDeps = extractDependencies(optionalResult, {
-            platforms: codepacPlatforms,
-            configPath: optionalConfig.path,
-          });
-          dependencies = mergeDepLists(dependencies, optionalDeps);
-          configVars = { ...configVars, ...optionalResult.vars };
-          selectedActions.push(...extractActions(optionalResult, {
-            platforms: codepacPlatforms,
-            configPath: optionalConfig.path,
-          }));
-          cacheConfigPaths.push(optionalConfig.path);
-          info(`  + ${optionalConfig.name}: ${optionalDeps.length} 个依赖`);
-        } catch (optErr) {
-          warn(`无法解析可选配置 ${optionalConfig.name}: ${(optErr as Error).message}`);
-        }
-      }
+    const graphErrors = scopeResult.diagnostics.filter(
+      (diagnostic) => diagnostic.severity === 'error'
+    );
+    if (graphErrors.length > 0) {
+      debug(
+        `[link] 范围依赖图解析失败: project=${projectRoot}, scope=${scopeName}, ` +
+          `config=${configPath}, diagnostics=${scopeResult.diagnostics.length}, ` +
+          `errors=${graphErrors.length}, action=stop-before-scope-processing, ` +
+          `messages=${graphErrors.map((item) => item.message).join(' | ')}`
+      );
+      throw new Error(graphErrors.map((item) => item.message).join('; '));
+    }
+    const requestConflicts = dependencyRequests.registerAll(scopeResult.nodes);
+    if (requestConflicts.length > 0) {
+      debug(
+        `[link] Store 内容请求冲突: project=${projectRoot}, scope=${scopeName}, ` +
+          `config=${configPath}, conflicts=${requestConflicts.length}, ` +
+          `action=stop-before-scope-processing, ` +
+          `messages=${requestConflicts.map((item) => item.message).join(' | ')}`
+      );
+      throw new Error(requestConflicts.map((item) => item.message).join('; '));
+    }
+    dependencies = scopeResult.nodes.map((node) => node.dependency);
+    configVars = scopeResult.vars;
+    selectedActions = scopeResult.actions;
+    cacheConfigPaths = scopeResult.configPaths;
+    for (const optionalConfig of optionalConfigs ?? []) {
+      const count = scopeResult.nodes.filter(
+        (node) => node.configPath === optionalConfig.path
+      ).length;
+      info(`  + ${optionalConfig.name}: ${count} 个依赖`);
     }
   } catch (err) {
-    error((err as Error).message);
-    process.exit(EXIT_CODES.DATAERR);
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.DATAERR,
+      message: (err as Error).message,
+      cause: err,
+    });
   }
 
   info(`找到 ${dependencies.length} 个依赖，平台: ${platforms.join(', ')}`);
   blank();
 
   // 2. 分类依赖
+  params.reportStage?.('classifying-scope', `classify-dependencies:${scopeName}`);
   const scopePath = path.dirname(path.dirname(configPath));
   const classified = await classifyDependencies(
     dependencies,
@@ -2899,10 +2694,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
         `[space] 下载容量预检: requests=${downloadRequests.length}, estimated=${estimate.amount.bytes}, available=${spaceCheck.available}, required=${spaceCheck.required}, sufficient=${spaceCheck.sufficient}`
       );
       if (!spaceCheck.sufficient) {
-        error(
-          `磁盘空间不足: 预计需要 ${formatSize(spaceCheck.required)}，可用 ${formatSize(spaceCheck.available)}（含 1GB 安全余量）`
-        );
-        process.exit(EXIT_CODES.IOERR);
+        throw new CommandFailure({
+          exitCode: EXIT_CODES.IOERR,
+          message: `磁盘空间不足: 预计需要 ${formatSize(spaceCheck.required)}，可用 ${formatSize(spaceCheck.available)}（含 1GB 安全余量）`,
+        });
       }
       if (spaceCheck.available === 0) {
         warn('无法获取磁盘空间信息，继续执行');
@@ -2957,8 +2752,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
 
       finalLinkPlatforms = selectedPlatforms as string[];
       if (finalLinkPlatforms.length === 0) {
-        error('至少需要选择一个平台');
-        process.exit(1);
+        throw new CommandFailure({
+          exitCode: EXIT_CODES.MISUSE,
+          message: '至少需要选择一个平台',
+        });
       }
       blank();
     }
@@ -3038,6 +2835,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
   }
 
   // 7. 逐个处理依赖（LINKED/RELINK/REPLACE/ABSORB/LINK_NEW）
+  params.reportStage?.('processing-scope-dependencies', `process-dependencies:${scopeName}`);
   for (const item of classified) {
       const { dependency, status, localPath, repairRequiredPlatforms } = item;
       const implicitOwner = implicitReferenceOwner(
@@ -3741,6 +3539,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
       });
 
       if (toDownload.length > 0) {
+        params.reportStage?.(
+          'downloading-and-importing-scope',
+          `download-and-import-dependencies:${scopeName}`
+        );
         info(`开始并行下载 ${toDownload.length} 个库 (最多 ${concurrency} 个并发)...`);
         blank();
 
@@ -4194,6 +3996,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
     }
 
     // 9. 处理嵌套依赖 (actions)
+    params.reportStage?.('processing-nested-actions', `process-nested-actions:${scopeName}`);
     const actions = selectedActions;
 
     const nestedLinkedDeps: NestedLinkedDep[] = [];
@@ -4205,25 +4008,25 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
 
       const nestedContext: NestedContext = {
         depth: 0,
-        processedConfigs: new Set([buildActionVisitKey(configPath, path.dirname(configPath))]),
         platforms,
         codepacPlatforms,
         vars: configVars,
       };
-      const thirdPartyDir = path.dirname(configPath);
 
       for (const action of actions) {
-        await processAction(action, nestedContext, configPath, thirdPartyDir, {
+        await processAction(action, nestedContext, new Set(), {
           tx, registry, projectRoot, storePath, dryRun, download, yes,
           gitLightweightDownload, skipActions: new Set(params.skipActions ?? []),
           scope, generalDependencyKeys, implicitStoreReferences, downloadedLibs, nestedLinkedDeps,
           generalLayoutConversions,
           platformLayoutConversions,
+          dependencyRequests,
         });
       }
     }
 
     // 10. 同步 cache 文件
+    params.reportStage?.('synchronizing-project-cache', `sync-project-cache:${scopeName}`);
     for (const cacheConfigPath of cacheConfigPaths) {
       await syncCodepacCache(cacheConfigPath, {
         projectRoot,
@@ -4297,11 +4100,70 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
  * 执行链接操作
  */
 export async function linkProject(projectPath: string, options: LinkOptions): Promise<void> {
+  try {
+    await executeLinkProject(projectPath, options);
+  } catch (err) {
+    throw toCommandFailure(err);
+  }
+}
+
+interface LinkExecutionTrace {
+  stage: string;
+  operation: string;
+  project: string;
+}
+
+async function executeLinkProject(projectPath: string, options: LinkOptions): Promise<void> {
+  const trace: LinkExecutionTrace = {
+    stage: 'resolve-project-root',
+    operation: 'resolve-project-root',
+    project: path.resolve(projectPath),
+  };
+  const reportTrace = (stage: string, operation: string, project?: string): void => {
+    trace.stage = stage;
+    trace.operation = operation;
+    if (project) trace.project = project;
+    debug(
+      `[link] 阶段切换: command=link, project=${trace.project}, ` +
+        `stage=${stage}, operation=${operation}`
+    );
+  };
+  debug(
+    `[link] 命令执行开始: command=link, inputProject=${projectPath}, ` +
+      `resolvedInput=${trace.project}, platforms=${options.platform?.join(',') ?? 'interactive'}, ` +
+      `configs=${options.config?.join(',') ?? 'interactive'}, ` +
+      `download=${options.download !== false}, dryRun=${options.dryRun === true}, ` +
+      `yes=${options.yes === true}, submodules=${options.submodules !== false}, ` +
+      `skipActions=${options.skipAction?.join(',') ?? 'none'}`
+  );
+  try {
+    await executeLinkProjectFlow(projectPath, options, reportTrace);
+    debug(
+      `[link] 命令执行完成: command=link, project=${trace.project}, ` +
+        `stage=${trace.stage}, operation=${trace.operation}, output=completed, finalExitCode=0`
+    );
+  } catch (err) {
+    const failure = toCommandFailure(err);
+    debug(
+      `[link] 命令执行失败: command=link, project=${trace.project}, ` +
+        `stage=${trace.stage}, failedOperation=${trace.operation}, output=failed, ` +
+        `finalExitCode=${failure.exitCode}, message=${failure.message}`
+    );
+    throw failure;
+  }
+}
+
+async function executeLinkProjectFlow(
+  projectPath: string,
+  options: LinkOptions,
+  reportTrace: (stage: string, operation: string, project?: string) => void
+): Promise<void> {
   const {
     absolutePath,
     normalizedPath,
     configPath: discoveredConfigPath,
   } = await resolveProjectRootPath(projectPath);
+  reportTrace('load-config', 'load-runtime-config', normalizedPath);
 
   // === 阶段 1: 初始化 ===
   const cfg = await config.load({ migrate: !options.dryRun });
@@ -4312,27 +4174,53 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
   if (cfg?.proxy) setProxyConfig(cfg.proxy);
   const concurrency = cfg?.concurrency ?? 5;
   const gitLightweightDownload = cfg?.gitLightweightDownload ?? true;
+  debug(
+    `[link] 运行配置加载完成: command=link, project=${normalizedPath}, stage=load-config, ` +
+      `config=${cfg ? 'loaded' : 'missing'}, migrate=${!options.dryRun}, ` +
+      `concurrency=${concurrency}, gitLightweightDownload=${gitLightweightDownload}, ` +
+      `proxy=${cfg?.proxy ? 'configured' : 'none'}`
+  );
+
+  reportTrace('resolve-store', 'load-store-path', normalizedPath);
+  const storePath = await store.getStorePath();
 
   // 必须先恢复 Registry 文件和项目目录，再加载内存登记并据此选择平台与配置。
+  let registry: RegistryManager;
   if (!options.dryRun) {
+    reportTrace('recover-project-transactions', 'recover-project-transactions', normalizedPath);
     let recoveryInProgress = false;
     try {
-      await Transaction.recoverPendingTransactions({
-        onRecoveryStart: (transaction) => {
-          recoveryInProgress = true;
-          warn(`发现未完成的事务 (${transaction.id.slice(0, 8)})`);
-          info('正在尝试回滚...');
-        },
-        onRecoveryComplete: () => {
-          recoveryInProgress = false;
-          success('事务回滚完成');
-        },
-        onRecoveryFailure: (transaction, rollbackErrors) => {
-          for (const rollbackError of rollbackErrors) {
-            error(`[transaction] 历史事务恢复失败: transaction=${transaction.id}, detail=${rollbackError}`);
-          }
+      const preparation = await prepareRegistryForWrite({
+        command: 'link',
+        storeRoot: storePath,
+        transactionRecovery: {
+          onRecoveryStart: (transaction) => {
+            recoveryInProgress = true;
+            warn(`发现未完成的事务 (${transaction.id.slice(0, 8)})`);
+            info('正在尝试回滚...');
+          },
+          onRecoveryComplete: () => {
+            recoveryInProgress = false;
+            success('事务回滚完成');
+          },
+          onRecoveryFailure: (transaction, rollbackErrors) => {
+            for (const rollbackError of rollbackErrors) {
+              error(
+                `[transaction] 历史事务恢复失败: transaction=${transaction.id}, ` +
+                  `detail=${rollbackError}`
+              );
+            }
+          },
         },
       });
+      registry = preparation.registry;
+      debug(
+        `[link] Registry 写入准备完成: command=link, project=${normalizedPath}, ` +
+          `stage=recover-project-transactions, ` +
+          `recoveredProjectTransactions=${preparation.recoveredProjectTransactions}, ` +
+          `recoveredStoreChanges=${preparation.recoveredStoreChanges}, ` +
+          `registryMigrated=${preparation.migration.changed}, output=continue`
+      );
     } catch (err) {
       if (recoveryInProgress) {
         error(`回滚失败: ${(err as Error).message}`);
@@ -4341,57 +4229,84 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       throw err;
     }
   } else {
+    reportTrace('inspect-project-transactions', 'list-pending-project-transactions', normalizedPath);
     const pendingTransactions = await Transaction.getPendingTransactions();
     debug(
       `[link] dry-run 跳过事务恢复与事务日志创建: pending=${pendingTransactions.length}`
     );
+    registry = await openRegistryReadOnly({ command: 'link-dry-run' });
   }
 
-  const registry = getRegistry();
-  await registry.load({ migrate: !options.dryRun });
+  reportTrace('load-registry', 'load-registry', normalizedPath);
   const existingProject = registry.getProjectByPath(normalizedPath);
   const rememberedPlatforms = existingProject?.platforms;
+  debug(
+    `[link] Registry 加载完成: command=link, project=${normalizedPath}, stage=load-registry, ` +
+      `projects=${registry.listProjects().length}, existingProject=${existingProject ? 'found' : 'none'}, ` +
+      `rememberedPlatforms=${rememberedPlatforms?.join(',') ?? 'none'}`
+  );
 
   // 确定平台列表
+  reportTrace('select-platforms', 'resolve-requested-platforms', normalizedPath);
   let platforms: string[];
   if (options.platform && options.platform.length > 0) {
     platforms = parsePlatformArgs(options.platform);
   } else if (!options.yes && process.stdout.isTTY) {
     const selectedPlatforms = await selectPlatforms(rememberedPlatforms);
     if (selectedPlatforms === PROMPT_CANCELLED) {
+      reportTrace('cancelled', 'platform-selection-cancelled', normalizedPath);
       info('已取消');
       return;
     }
     platforms = selectedPlatforms;
     if (platforms.length === 0) {
-      error('至少需要选择一个平台');
-      process.exit(EXIT_CODES.MISUSE);
+      throw new CommandFailure({
+        exitCode: EXIT_CODES.MISUSE,
+        message: '至少需要选择一个平台',
+      });
     }
   } else {
-    error('非交互模式下必须使用 -p 指定平台');
     hint('示例: tanmi-dock link -p mac ios');
-    process.exit(EXIT_CODES.MISUSE);
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.MISUSE,
+      message: '非交互模式下必须使用 -p 指定平台',
+    });
   }
+  debug(
+    `[link] 平台选择完成: command=link, project=${normalizedPath}, ` +
+      `stage=select-platforms, source=${options.platform?.length ? 'arguments' : 'interactive'}, ` +
+      `platforms=${platforms.join(',')}`
+  );
 
   // 检查项目路径
+  reportTrace('validate-project-path', 'inspect-project-directory', normalizedPath);
   try {
     const stat = await fs.stat(absolutePath);
     if (!stat.isDirectory()) {
-      error(`路径不是目录: ${absolutePath}`);
-      process.exit(EXIT_CODES.NOINPUT);
+      throw new CommandFailure({
+        exitCode: EXIT_CODES.NOINPUT,
+        message: `路径不是目录: ${absolutePath}`,
+      });
     }
   } catch (err) {
-    if (isPathMissingError(err)) error(`路径不存在: ${absolutePath}`);
-    else {
-      error(
-        `项目路径无法访问: path=${absolutePath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
-        `message=${(err as Error).message}`
-      );
-    }
-    process.exit(EXIT_CODES.NOINPUT);
+    if (err instanceof CommandFailure) throw err;
+    const message = isPathMissingError(err)
+      ? `路径不存在: ${absolutePath}`
+      : `项目路径无法访问: path=${absolutePath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+        `message=${(err as Error).message}`;
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.NOINPUT,
+      message,
+      cause: err,
+    });
   }
+  debug(
+    `[link] 项目目录检查完成: command=link, project=${normalizedPath}, ` +
+      'stage=validate-project-path, result=directory-accessible'
+  );
 
   // 发现可选配置文件，扫描位置跟随实际主配置所在目录。
+  reportTrace('discover-configs', 'discover-project-configs', normalizedPath);
   const configDiscovery = discoveredConfigPath
     ? await findAllCodepacConfigs(path.dirname(discoveredConfigPath))
     : null;
@@ -4402,9 +4317,11 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       for (const configName of options.config) {
         const found = configDiscovery.optionalConfigs.find(c => c.name === configName);
         if (!found) {
-          error(`找不到指定的配置: ${configName}`);
           hint(`可用配置: ${configDiscovery.optionalConfigs.map(c => c.name).join(', ')}`);
-          process.exit(EXIT_CODES.MISUSE);
+          throw new CommandFailure({
+            exitCode: EXIT_CODES.MISUSE,
+            message: `找不到指定的配置: ${configName}`,
+          });
         }
         selectedOptionalConfigs.push(found);
       }
@@ -4418,27 +4335,39 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       };
       const selected = await selectOptionalConfigs(configDiscovery.optionalConfigs, selectOptions);
       if (selected === PROMPT_CANCELLED) {
+        reportTrace('cancelled', 'optional-config-selection-cancelled', normalizedPath);
         info('已取消');
         return;
       }
       selectedOptionalConfigs = selected;
     } else {
-      error('发现可选配置文件，非交互模式下必须使用 --config 或 --yes 参数');
       hint(`可用配置: ${configDiscovery.optionalConfigs.map(c => c.name).join(', ')}`);
       hint(`示例: td link --config ${configDiscovery.optionalConfigs[0].name}`);
       hint('或使用 --yes 跳过可选配置');
-      process.exit(EXIT_CODES.MISUSE);
+      throw new CommandFailure({
+        exitCode: EXIT_CODES.MISUSE,
+        message: '发现可选配置文件，非交互模式下必须使用 --config 或 --yes 参数',
+      });
     }
   }
 
   // 查找主配置文件
   const mainConfigPath = discoveredConfigPath;
   if (!mainConfigPath) {
-    error(`找不到 codepac-dep.json 配置文件，已搜索: 3rdparty, .`);
-    process.exit(EXIT_CODES.DATAERR);
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.DATAERR,
+      message: '找不到 codepac-dep.json 配置文件，已搜索: 3rdparty, .',
+    });
   }
+  debug(
+    `[link] 项目配置发现完成: command=link, project=${normalizedPath}, ` +
+      `stage=discover-configs, mainConfig=${mainConfigPath}, ` +
+      `optionalAvailable=${configDiscovery?.optionalConfigs.length ?? 0}, ` +
+      `optionalSelected=${selectedOptionalConfigs.map((item) => item.name).join(',') || 'none'}`
+  );
 
   // === 阶段 2: Submodule 检测 ===
+  reportTrace('discover-submodules', 'discover-submodule-configs', normalizedPath);
   let selectedSubmodules: SubmoduleConfigWithSelection[] = [];
   if (options.submodules !== false) {
     const codepacPlatforms = [...new Set(platforms.map((platform) => getBaseKeyForCodepac(platform)))];
@@ -4468,10 +4397,63 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       }
     }
   }
+  debug(
+    `[link] 子模块配置检测完成: command=link, project=${normalizedPath}, ` +
+      `stage=discover-submodules, enabled=${options.submodules !== false}, ` +
+      `selected=${selectedSubmodules.map((item) => item.relativePath).join(',') || 'none'}`
+  );
+
+  // 当前可访问配置先完成全项目内容身份预检；运行中才生成的嵌套配置继续由分步跟踪器核对。
+  reportTrace('preflight-dependency-graph', 'validate-store-content-requests', normalizedPath);
+  const dependencyPreflight = await resolveProjectDependencyGraph({
+    projectRoot: normalizedPath,
+    configPath: mainConfigPath,
+    platforms,
+    selection: {
+      optionalConfigs: selectedOptionalConfigs.map((item) => item.name),
+      submodules: selectedSubmodules.map((submodule) => ({
+        relativePath: submodule.relativePath,
+        optionalConfigs:
+          submodule.selectedOptionalConfigs?.map((item) => item.name) ?? [],
+      })),
+      skipActionNames: options.skipAction ?? [],
+    },
+  });
+  const preflightErrors = dependencyPreflight.diagnostics.filter(
+    (diagnostic) =>
+      diagnostic.severity === 'error' && diagnostic.code === 'dependency-request-conflict'
+  );
+  debug(
+    `[link] 依赖图预检完成: command=link, project=${normalizedPath}, ` +
+      `stage=preflight-dependency-graph, nodes=${dependencyPreflight.nodes.length}, ` +
+      `diagnostics=${dependencyPreflight.diagnostics.length}, ` +
+      `deferredMissingConfigs=${dependencyPreflight.diagnostics.filter((item) => item.code === 'action-config-missing').length}, ` +
+      `requestConflicts=${preflightErrors.length}, ` +
+      `deferredDiagnostics=${dependencyPreflight.diagnostics.length - preflightErrors.length}, ` +
+      `output=${preflightErrors.length > 0 ? 'stop-before-transaction' : 'continue'}`
+  );
+  if (preflightErrors.length > 0) {
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.DATAERR,
+      message: preflightErrors.map((item) => item.message).join('; '),
+    });
+  }
+  const dependencyRequests = new DependencyRequestTracker();
+  const preflightRequestConflicts = dependencyRequests.registerAll(dependencyPreflight.nodes);
+  if (preflightRequestConflicts.length > 0) {
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.DATAERR,
+      message: preflightRequestConflicts.map((item) => item.message).join('; '),
+    });
+  }
 
   // === 阶段 3: 规范化 + 事务准备 ===
   const normalizedRoot = normalizedPath;
   const wasNormalized = normalizedRoot !== absolutePath;
+  const projectRegistrationsToReplace = new Map<
+    string,
+    { path: string; reason: 'normalized-path' | 'duplicate-config' }
+  >();
 
   if (wasNormalized) {
     info(`项目根目录规范化: ${absolutePath} → ${normalizedRoot}`);
@@ -4479,7 +4461,10 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
     const oldProject = registry.getProject(oldHash);
     if (oldProject) {
       info('迁移旧的项目登记...');
-      registry.removeProject(oldHash);
+      projectRegistrationsToReplace.set(oldHash, {
+        path: oldProject.path,
+        reason: 'normalized-path',
+      });
     }
   }
 
@@ -4490,14 +4475,17 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
     const projAbsConfig = path.resolve(proj.path, proj.configPath);
     if (pathsEqual(projAbsConfig, absConfigPath)) {
       info(`清理重复登记: ${proj.path}`);
-      registry.removeProject(registry.hashPath(proj.path));
+      projectRegistrationsToReplace.set(registry.hashPath(proj.path), {
+        path: proj.path,
+        reason: 'duplicate-config',
+      });
     }
   }
 
   const finalPath = normalizedRoot;
 
-  const storePath = await store.getStorePath();
   if (!options.dryRun) {
+    reportTrace('recover-store-cleanup', 'recover-store-cleanup', finalPath);
     const recovered = await new SpaceService(registry, storePath)
       .createCleanupExecutor()
       .recoverPending();
@@ -4505,14 +4493,35 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
   }
   const projectHash = registry.hashPath(finalPath);
   const tx = new Transaction(finalPath, storePath);
-  if (!options.dryRun) await tx.begin();
+  if (!options.dryRun) {
+    reportTrace('start-project-transaction', 'begin-project-transaction', finalPath);
+    await tx.begin();
+    debug(
+      `[link] 项目事务开始: command=link, project=${finalPath}, transaction=${tx.id}, ` +
+        'stage=start-project-transaction, state=active'
+    );
+  }
   let transactionCommitted = false;
   let projectRegistrySnapshot: ReturnType<typeof registry.snapshotState> | undefined;
   let projectRegistryStage = 'linking';
+  let currentOperation = 'initialize-link-scope';
+  let projectRegistryState = 'unchanged';
+  let storeRecoveryState = 'not-run';
+  let postCommitOperation = 'none';
+  let postCommitStoreState = 'project-and-store-committed';
   const generalLayoutConversions = new GeneralLayoutConversionQueue();
   const platformLayoutConversions = new PlatformLayoutConversionQueue();
   const completedLayoutConversions: StoreLayoutConversionResult[] = [];
   let registryFilePrepared = false;
+  const reportLinkStage = (stage: string, operation: string): void => {
+    projectRegistryStage = stage;
+    currentOperation = operation;
+    reportTrace(stage, operation, finalPath);
+    debug(
+      `[link] 阶段切换: command=link, project=${finalPath}, transaction=${tx.id}, ` +
+        `stage=${stage}, operation=${operation}, projectRegistryState=${projectRegistryState}`
+    );
+  };
 
   // === 阶段 4: 依次执行 linkScope ===
   try {
@@ -4535,6 +4544,8 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       skipActions: options.skipAction ?? [],
       generalLayoutConversions,
       platformLayoutConversions,
+      dependencyRequests,
+      reportStage: reportLinkStage,
     });
 
     const finalLinkPlatforms = mainResult.finalLinkPlatforms;
@@ -4565,8 +4576,11 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
           skipActions: options.skipAction ?? [],
           generalLayoutConversions,
           platformLayoutConversions,
+          dependencyRequests,
+          reportStage: reportLinkStage,
         });
       }
+      reportTrace('dry-run-completed', 'render-dry-run-result', finalPath);
       return;
     }
 
@@ -4595,13 +4609,30 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
         skipActions: options.skipAction ?? [],
         generalLayoutConversions,
         platformLayoutConversions,
+        dependencyRequests,
+        reportStage: reportLinkStage,
       });
       subResults.push(subResult);
     }
 
     // === 阶段 5: 合并结果、注册项目 ===
     projectRegistrySnapshot = registry.snapshotPersistedState();
+    projectRegistryStage = 'preparing-registry-transaction';
+    currentOperation = 'prepare-project-registry-snapshot';
+    await tx.prepareFileSnapshot(getRegistryPath(), 'registry-save');
+    registryFilePrepared = true;
+    projectRegistryStage = 'replacing-project-registrations';
+    currentOperation = 'replace-project-registrations';
+    for (const [hash, registration] of projectRegistrationsToReplace) {
+      registry.removeProject(hash);
+      projectRegistryState = 'modified-in-memory';
+      debug(
+        `[link-registry] 旧项目登记移除: project=${hash}, path=${registration.path}, ` +
+          `reason=${registration.reason}, state=modified-in-memory`
+      );
+    }
     projectRegistryStage = 'assembling-project-references';
+    currentOperation = 'assemble-project-references';
     // 合并所有依赖
     const currentLinkedDeps = deduplicateDependencyRefs([
       ...mainResult.linkedDeps,
@@ -4630,6 +4661,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
     );
 
     projectRegistryStage = 'converting-general-layouts';
+    currentOperation = 'convert-platform-layout-to-general';
     const conversionResult = await applyPendingGeneralLayoutConversions(
       generalLayoutConversions,
       registry,
@@ -4639,7 +4671,8 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       allLinkedDeps,
       implicitStoreReferences,
       storePath,
-      completedLayoutConversions
+      completedLayoutConversions,
+      registryFilePrepared
     );
     allLinkedDeps = conversionResult.dependencies;
     implicitStoreReferences = conversionResult.implicitStoreReferences;
@@ -4649,6 +4682,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
     const relConfigPath = getRelativeConfigPath(finalPath, mainConfigPath);
 
     projectRegistryStage = 'converting-platform-layouts';
+    currentOperation = 'convert-general-layout-to-platforms';
     const platformConversionResult = await applyPendingPlatformLayoutConversions(
       platformLayoutConversions,
       registry,
@@ -4669,7 +4703,8 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
           implicitStoreReferences.length > 0 ? implicitStoreReferences : undefined,
       },
       storePath,
-      completedLayoutConversions
+      completedLayoutConversions,
+      registryFilePrepared
     );
     allLinkedDeps = platformConversionResult.dependencies;
     implicitStoreReferences = platformConversionResult.implicitStoreReferences;
@@ -4689,6 +4724,7 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       implicitStoreReferences:
         implicitStoreReferences.length > 0 ? implicitStoreReferences : undefined,
     });
+    projectRegistryState = 'modified-in-memory';
 
     // dependency 和 usedBy 使用同一份真实链接结果；隐式嵌套库由吸收结果补充。
     const newStoreKeys = new Set([
@@ -4714,28 +4750,39 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       registryFilePrepared = true;
     }
     projectRegistryStage = 'saving-registry';
+    currentOperation = 'save-project-registry';
     await registry.save();
+    projectRegistryState = 'written';
     projectRegistryStage = 'committing-project-transaction';
+    currentOperation = 'commit-project-transaction';
     await tx.commit();
     transactionCommitted = true;
+    projectRegistryState = 'committed';
     for (const conversion of completedLayoutConversions) {
       projectRegistryStage = `finalizing-${conversion.direction}`;
+      postCommitOperation = `finalize-store-layout:${conversion.direction}`;
+      postCommitStoreState = 'layout-finalize-in-progress';
       debug(
         `[link-layout] 转换提交清理开始: projectTransaction=${tx.id}, ` +
         `conversionTransaction=${conversion.transactionId}, direction=${conversion.direction}, ` +
         `lib=${conversion.libName}, commit=${conversion.commit}, state=finalizing`
       );
       await conversion.finalize();
+      postCommitStoreState = 'project-and-store-committed';
       debug(
         `[link-layout] 转换提交清理完成: projectTransaction=${tx.id}, ` +
         `conversionTransaction=${conversion.transactionId}, direction=${conversion.direction}, ` +
         `lib=${conversion.libName}, commit=${conversion.commit}, output=completed`
       );
     }
+    projectRegistryStage = 'cleaning-layout-downloads';
+    postCommitOperation = 'cleanup-layout-downloads';
     await generalLayoutConversions.cleanup();
     await platformLayoutConversions.cleanup();
 
     // === 阶段 6: 统计报告 ===
+    projectRegistryStage = 'building-link-report';
+    postCommitOperation = 'build-link-report';
     const allSavedBytes = mainResult.savedBytes + subResults.reduce((sum, r) => sum + r.savedBytes, 0);
 
     blank();
@@ -4807,6 +4854,8 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
             // ESC 取消视为跳过
             if (action !== PROMPT_CANCELLED && action !== 'skip') {
               const cleanup = action === 'half' ? halfCleanup : allCleanup;
+              projectRegistryStage = 'capacity-cleanup';
+              postCommitOperation = 'build-capacity-cleanup-plan';
               const plan = await spaceService.buildCleanupPlan({
                 reason: 'capacity',
                 selections: cleanup.selections,
@@ -4815,7 +4864,25 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
               for (const planWarning of plan.warnings) warn(`[space] ${planWarning}`);
               blank();
               info(`正在执行清理计划 ${plan.id}...`);
-              const cleanupResult = await spaceService.createCleanupExecutor().execute(plan);
+              const cleanupExecutor = spaceService.createCleanupExecutor();
+              postCommitOperation = 'persist-capacity-cleanup-plan';
+              postCommitStoreState = 'capacity-cleanup-plan-persisting';
+              const preparedCleanup = await cleanupExecutor.prepare(plan);
+              postCommitOperation = 'execute-capacity-cleanup';
+              postCommitStoreState = 'capacity-cleanup-executing';
+              const cleanupResult = await cleanupExecutor.executePrepared(preparedCleanup);
+              postCommitStoreState = cleanupResult.status === 'completed'
+                ? 'capacity-cleanup-completed'
+                : 'capacity-cleanup-finished-incomplete';
+              if (cleanupResult.status !== 'completed') {
+                throw new CommandFailure({
+                  exitCode: EXIT_CODES.IOERR,
+                  message:
+                    `容量清理未完整完成: ${cleanupResult.failed
+                      .map((item) => item.message)
+                      .join('; ')}`,
+                });
+              }
               success(
                 `清理完成: 删除 ${cleanupResult.succeeded.length} 项，释放 ${formatSize(cleanupResult.released.bytes)}`
               );
@@ -4830,23 +4897,50 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
 
     // 检查更新
     const { checkForUpdates } = await import('../utils/update-check.js');
+    projectRegistryStage = 'checking-updates';
+    postCommitOperation = 'check-for-updates';
     await checkForUpdates();
+    reportTrace('completed', 'link-project-completed', finalPath);
   } catch (err) {
     if (transactionCommitted) {
-      error(
-        `[link] 链接事务提交后的处理失败: transaction=${tx.id}, state=committed, message=${(err as Error).message}`
+      if (projectRegistryStage.startsWith('finalizing-')) {
+        postCommitStoreState = 'layout-finalize-recovery-required';
+      } else if (
+        projectRegistryStage === 'capacity-cleanup' &&
+        postCommitStoreState === 'capacity-cleanup-executing'
+      ) {
+        postCommitStoreState = 'capacity-cleanup-interrupted-recovery-required';
+      }
+      debug(
+        `[link] 链接事务提交后的处理失败: command=link, project=${finalPath}, ` +
+          `transaction=${tx.id}, stage=${projectRegistryStage}, ` +
+          `failedOperation=${postCommitOperation}, projectTransaction=committed, ` +
+          `projectRegistryState=${projectRegistryState}, storeState=${postCommitStoreState}, ` +
+          `finalExitCode=${err instanceof CommandFailure ? err.exitCode : EXIT_CODES.GENERAL_ERROR}, ` +
+          `message=${(err as Error).message}`
       );
-      hint('依赖链接和项目登记已经完成，本次不会回滚；后续运行会继续清理事务产物');
+      hint('依赖链接和项目登记已经完成，本次不会回滚');
+      if (projectRegistryStage.startsWith('finalizing-')) {
+        hint('Store 布局清理日志已保留，后续命令会继续完成清理');
+      } else if (postCommitStoreState === 'capacity-cleanup-interrupted-recovery-required') {
+        hint('容量清理日志已保留，后续写命令会继续完成清理');
+      }
       await generalLayoutConversions.cleanup();
       await platformLayoutConversions.cleanup();
-      process.exit(1);
+      throw toCommandFailure(err);
     }
     // 链接过程出错，回滚事务
-    error(`链接失败: ${(err as Error).message}`);
+    const failure = toCommandFailure(err);
+    debug(
+      `[link] 事务失败: command=link, project=${finalPath}, transaction=${tx.id}, ` +
+        `stage=${projectRegistryStage}, failedOperation=${currentOperation}, ` +
+        `projectRegistryState=${projectRegistryState}, storeRecovery=${storeRecoveryState}, ` +
+        `finalExitCode=${failure.exitCode}, message=${failure.message}`
+    );
     if (projectRegistrySnapshot) {
-      error(
+      debug(
         `[link-registry] 项目登记失败: transaction=${tx.id}, stage=${projectRegistryStage}, ` +
-        `project=${projectHash}, message=${(err as Error).message}`
+          `project=${projectHash}, message=${(err as Error).message}`
       );
     }
     hintStoreRepairCommand(err as Error);
@@ -4858,6 +4952,10 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
         if (rollbackErrors.length === 0) {
           projectRollbackComplete = true;
           success('事务已回滚');
+          debug(
+            `[link] 事务回滚结果: command=link, project=${finalPath}, transaction=${tx.id}, ` +
+              `stage=${projectRegistryStage}, rollback=completed, failedOperations=0`
+          );
         } else {
           error(`事务回滚未完成: transaction=${tx.id}, failedOperations=${rollbackErrors.length}`);
           for (const rollbackError of rollbackErrors) {
@@ -4867,24 +4965,33 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
         }
       } catch (rollbackErr) {
         error(`回滚失败: ${(rollbackErr as Error).message}`);
+        error(
+          `[link] 事务回滚结果: command=link, project=${finalPath}, transaction=${tx.id}, ` +
+            `rollback=failed, failedOperation=rollback, message=${(rollbackErr as Error).message}`
+        );
         hint('请手动检查 Store 和项目目录状态');
       }
     }
     if (projectRegistrySnapshot) {
       registry.restoreState(projectRegistrySnapshot);
+      projectRegistryState = projectRollbackComplete
+        ? 'restored-to-persisted-state'
+        : 'memory-restored-disk-recovery-required';
       debug(
         `[link-registry] 项目登记内存恢复完成: transaction=${tx.id}, project=${projectHash}, ` +
         `stage=${projectRegistryStage}`
       );
     }
-    if (projectRollbackComplete && projectRegistrySnapshot) {
+    if (projectRollbackComplete && !options.dryRun) {
       try {
         const recovered = await StoreImportService.recoverPending(registry, storePath);
+        storeRecoveryState = recovered > 0 ? `completed:${recovered}` : 'completed:no-pending';
         debug(
           `[link-layout] Store 事务恢复完成: transaction=${tx.id}, ` +
           `stage=${projectRegistryStage}, recovered=${recovered}, output=restored`
         );
       } catch (rollbackErr) {
+        storeRecoveryState = 'failed-recovery-required';
         error(
           `[link-layout] Store 事务恢复失败: transaction=${tx.id}, ` +
           `stage=${projectRegistryStage}, message=${(rollbackErr as Error).message}`
@@ -4894,7 +5001,14 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
     }
     await generalLayoutConversions.cleanup();
     await platformLayoutConversions.cleanup();
-    process.exit(1);
+    debug(
+      `[link] 事务失败完成: command=link, project=${finalPath}, transaction=${tx.id}, ` +
+        `stage=${projectRegistryStage}, failedOperation=${currentOperation}, ` +
+        `rollback=${projectRollbackComplete ? 'completed' : 'incomplete'}, ` +
+        `projectRegistryState=${projectRegistryState}, storeRecovery=${storeRecoveryState}, ` +
+        `finalExitCode=${failure.exitCode}`
+    );
+    throw failure;
   }
 }
 
@@ -5873,6 +5987,7 @@ interface ProcessActionOptions {
   nestedLinkedDeps: NestedLinkedDep[];
   generalLayoutConversions: GeneralLayoutConversionQueue;
   platformLayoutConversions: PlatformLayoutConversionQueue;
+  dependencyRequests: DependencyRequestTracker;
 }
 
 /**
@@ -5883,80 +5998,80 @@ interface ProcessActionOptions {
  * @param options 处理选项
  */
 async function processAction(
-  action: ActionConfig,
+  candidate: DependencyScopeAction,
   context: NestedContext,
-  parentConfigPath: string,
-  parentTargetDir: string,
+  ancestry: ReadonlySet<string>,
   options: ProcessActionOptions
 ): Promise<void> {
   const indent = '  '.repeat(context.depth);
+  const action = candidate.action;
+  const result = await resolveDependencyAction({
+    projectRoot: options.projectRoot,
+    candidate,
+    inheritedCodepacPlatforms: context.codepacPlatforms ?? context.platforms,
+    inheritedLinkPlatforms: context.platforms,
+    inheritedVars: context.vars,
+    ancestry,
+    skipActionNames: options.skipActions,
+  });
 
-  if (action.name && options.skipActions.has(action.name)) {
+  if (result.status === 'skipped') {
     info(`${indent}跳过嵌套 action: name=${action.name}, 原因=skip-action`);
-    debug(
-      `${indent}CodePac action 跳过: name=${action.name}, command=${action.command}, skipActions=${Array.from(options.skipActions).join(',')}`
-    );
     return;
   }
 
-  // 1. 解析 action 命令和执行计划
-  let plan: ActionExecutionPlan;
-  try {
-    plan = buildActionExecutionPlan(action, {
-      parentConfigPath,
-      parentTargetDir,
-      inheritedCodepacPlatforms: context.codepacPlatforms ?? context.platforms,
+  if (result.status === 'diagnostic' || !result.plan) {
+    const messages = result.diagnostics.map((diagnostic) => diagnostic.message);
+    const missingConfig = result.diagnostics.some(
+      (diagnostic) => diagnostic.code === 'action-config-missing'
+    );
+    debug(
+      `[link] 嵌套依赖图解析失败: project=${options.projectRoot}, ` +
+        `scope=${options.scope ?? 'main'}, depth=${context.depth}, ` +
+        `parentConfig=${candidate.parentConfigPath}, ` +
+        `action=${action.name ?? 'unnamed'}, diagnostics=${result.diagnostics.length}, ` +
+        `action=${missingConfig ? 'keep-existing-links-and-continue' : 'stop-and-rollback'}, ` +
+        `messages=${messages.join(' | ')}`
+    );
+    if (missingConfig && result.plan) {
+      warn(
+        `${indent}跳过嵌套 action: name=${action.name ?? '(未命名)'}, ` +
+          `原因=配置不存在, config=${result.plan.nestedConfigPath}`
+      );
+      hint(`${indent}请确保 ${result.plan.configDir} 库已被下载`);
+      return;
+    }
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.DATAERR,
+      message: messages.join('; ') || `嵌套 action 解析失败: ${action.name ?? '(未命名)'}`,
     });
-  } catch (err) {
-    warn(`${indent}跳过嵌套 action: name=${action.name ?? '(未命名)'}, 原因=无法解析命令, message=${(err as Error).message}`);
-    debug(`${indent}CodePac action 解析失败: command=${action.command}`);
-    return;
   }
+
+  const plan = result.plan;
 
   const libsDisplay = plan.libraries.length > 0 ? plan.libraries.join(', ') : '全部依赖';
   info(`${indent}处理嵌套 action: name=${plan.actionName ?? '(未命名)'}, config=${plan.nestedConfigPath}, target=${plan.nestedTargetDir}, libs=[${libsDisplay}]`);
   debug(
-    `${indent}CodePac action 执行计划: command=${plan.command}, parentConfig=${parentConfigPath}, parentTarget=${parentTargetDir}, parsedConfigDir=${plan.configDir}, parsedTargetDir=${plan.targetDir}, resolvedConfig=${plan.nestedConfigPath}, resolvedTarget=${plan.nestedTargetDir}, inheritedPlatforms=${formatActionPlatforms(plan.inheritedPlatforms)}, effectivePlatforms=${formatActionPlatforms(plan.effectiveCodepacPlatforms)}, explicitPlatform=${plan.parsed.hasExplicitPlatform}, fullgit=${plan.parsed.hasExplicitFullGit}, unshallow=${plan.parsed.hasExplicitUnshallow}, disable_sparse=${plan.parsed.hasExplicitDisableSparse}`
+    `${indent}CodePac action 执行计划: command=${plan.command}, parentConfig=${candidate.parentConfigPath}, parentTarget=${candidate.parentTargetDir}, parsedConfigDir=${plan.configDir}, parsedTargetDir=${plan.targetDir}, resolvedConfig=${plan.nestedConfigPath}, resolvedTarget=${plan.nestedTargetDir}, inheritedPlatforms=${formatActionPlatforms(plan.inheritedPlatforms)}, effectivePlatforms=${formatActionPlatforms(plan.effectiveCodepacPlatforms)}, explicitPlatform=${plan.parsed.hasExplicitPlatform}, fullgit=${plan.parsed.hasExplicitFullGit}, unshallow=${plan.parsed.hasExplicitUnshallow}, disable_sparse=${plan.parsed.hasExplicitDisableSparse}`
   );
 
-  // 2. 循环检测
-  const visitKey = buildActionVisitKey(plan.nestedConfigPath, plan.nestedTargetDir);
-  if (context.processedConfigs.has(visitKey)) {
-    warn(`${indent}  跳过嵌套 action: name=${plan.actionName ?? '(未命名)'}, 原因=循环配置, config=${plan.nestedConfigPath}, target=${plan.nestedTargetDir}`);
-    return;
-  }
-  context.processedConfigs.add(visitKey);
+  const dependencies = result.nodes.map((node) => node.dependency);
+  const nestedActions = result.actions;
 
-  // 3. 检查配置文件是否存在
-  try {
-    await fs.access(plan.nestedConfigPath);
-  } catch (err) {
-    if (isPathMissingError(err)) {
-      warn(`${indent}  跳过嵌套 action: name=${plan.actionName ?? '(未命名)'}, 原因=配置不存在, config=${plan.nestedConfigPath}`);
-      hint(`${indent}  请确保 ${plan.configDir} 库已被下载`);
-      return;
-    }
-    error(
-      `${indent}嵌套 action 配置访问失败: name=${plan.actionName ?? '(未命名)'}, ` +
-      `config=${plan.nestedConfigPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
-      `message=${(err as Error).message}`
+  const requestConflicts = options.dependencyRequests.registerAll(result.nodes);
+  if (requestConflicts.length > 0) {
+    debug(
+      `[link] 嵌套 Store 内容请求冲突: project=${options.projectRoot}, ` +
+        `scope=${options.scope ?? 'main'}, depth=${context.depth}, ` +
+        `config=${plan.nestedConfigPath}, target=${plan.nestedTargetDir}, ` +
+        `conflicts=${requestConflicts.length}, action=stop-and-rollback, ` +
+        `messages=${requestConflicts.map((item) => item.message).join(' | ')}`
     );
-    throw err;
-  }
-
-  // 4. 提取指定库的依赖
-  let nestedResult;
-  try {
-    nestedResult = await extractNestedDependencies(plan.nestedConfigPath, plan.libraries, {
-      platforms: plan.effectiveCodepacPlatforms,
-      configPath: plan.nestedConfigPath,
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.DATAERR,
+      message: requestConflicts.map((item) => item.message).join('; '),
     });
-  } catch (err) {
-    warn(`${indent}  跳过嵌套 action: name=${plan.actionName ?? '(未命名)'}, 原因=解析配置失败, message=${(err as Error).message}`);
-    return;
   }
-
-  const { dependencies, vars, nestedActions } = nestedResult;
 
   if (dependencies.length === 0) {
     warn(`${indent}  跳过嵌套 action: name=${plan.actionName ?? '(未命名)'}, 原因=未找到依赖, libs=[${libsDisplay}], config=${plan.nestedConfigPath}`);
@@ -5966,10 +6081,8 @@ async function processAction(
   info(`${indent}  嵌套 action 命中 ${dependencies.length} 个依赖，继承平台: ${formatActionPlatforms(plan.inheritedPlatforms)}, 生效平台: ${formatActionPlatforms(plan.effectiveCodepacPlatforms)}`);
 
   // 5. 合并变量
-  const mergedVars = { ...context.vars, ...vars };
-  const effectiveLinkPlatforms = codepacPlatformsToLinkPlatforms(
-    plan.effectiveCodepacPlatforms
-  );
+  const mergedVars = result.vars;
+  const effectiveLinkPlatforms = result.effectiveLinkPlatforms;
   debug(
     `${indent}CodePac action 平台转换: name=${plan.actionName ?? '(未命名)'}, ` +
     `codepacPlatforms=${formatActionPlatforms(plan.effectiveCodepacPlatforms)}, ` +
@@ -6017,14 +6130,13 @@ async function processAction(
   if (!plan.parsed.disableAction && nestedActions.length > 0) {
     const nestedContext: NestedContext = {
       depth: context.depth + 1,
-      processedConfigs: context.processedConfigs,
       platforms: effectiveLinkPlatforms,
       codepacPlatforms: plan.effectiveCodepacPlatforms,
       vars: mergedVars,
     };
 
     for (const nestedAction of nestedActions) {
-      await processAction(nestedAction, nestedContext, plan.nestedConfigPath, plan.nestedTargetDir, options);
+      await processAction(nestedAction, nestedContext, result.ancestry, options);
     }
   } else if (plan.parsed.disableAction && nestedActions.length > 0) {
     info(`${indent}  跳过后续嵌套 action: name=${plan.actionName ?? '(未命名)'}, 原因=disable_action`);
@@ -6044,10 +6156,6 @@ async function processAction(
 
 function formatActionPlatforms(platforms: string[] | undefined): string {
   return platforms && platforms.length > 0 ? platforms.join(',') : 'all';
-}
-
-function buildActionVisitKey(configPath: string, targetDir: string): string {
-  return `${configPath}::${targetDir}`;
 }
 
 /**
@@ -6965,32 +7073,6 @@ async function linkNestedDependencies(
       warn(`${indent}  ${dep.libName} - 缺失 (跳过下载)`);
     }
   }
-}
-
-/**
- * 合并多个配置的依赖列表，去重（后者覆盖前者）
- * @param main 主配置的依赖列表
- * @param optional 可选配置的依赖列表
- * @returns 合并后的依赖列表
- */
-function mergeDepLists(main: ParsedDependency[], optional: ParsedDependency[]): ParsedDependency[] {
-  // 使用 Map 按 libName 去重，后者覆盖前者
-  const depMap = new Map<string, ParsedDependency>();
-
-  for (const dep of main) {
-    depMap.set(dep.libName, dep);
-  }
-
-  for (const dep of optional) {
-    const existing = depMap.get(dep.libName);
-    if (existing && existing.commit !== dep.commit) {
-      // 同名库但 commit 不同，警告用户可选配置覆盖了主配置
-      warn(`${dep.libName}: 可选配置 commit (${dep.commit.slice(0, 7)}) 覆盖主配置 (${existing.commit.slice(0, 7)})`);
-    }
-    depMap.set(dep.libName, dep);
-  }
-
-  return Array.from(depMap.values());
 }
 
 /**

@@ -7,23 +7,25 @@ import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
 import {
   findCodepacConfig,
-  parseCodepacDep,
-  extractDependencies,
-  extractActions,
-  buildActionExecutionPlan,
-  extractNestedDependencies,
   resolveProjectRootPath,
-  findAllCodepacConfigs,
 } from '../core/parser.js';
-import type { OptionalConfigInfo } from '../core/parser.js';
+import {
+  dependencySelectionFromProject,
+  resolveProjectDependencyGraph,
+} from '../core/project-dependency-graph.js';
+import type {
+  DependencyDiagnostic,
+  ProjectDependencyNode,
+} from '../core/project-dependency-graph.js';
 import { getRegistry } from '../core/registry.js';
+import { openRegistryReadOnly } from '../core/registry-lifecycle.js';
 import * as linker from '../core/linker.js';
 import * as store from '../core/store.js';
 import { getBaseKeyForCodepac, shrinkHome } from '../core/platform.js';
 import { formatSize } from '../utils/disk.js';
 import { SpaceService } from '../core/space/service.js';
 import type { StoreSpaceSnapshot } from '../core/space/types.js';
-import { info, warn, success, hint, blank, separator, title, colorize, tree as printTree } from '../utils/logger.js';
+import { info, warn, success, hint, blank, separator, title, colorize, debug, tree as printTree } from '../utils/logger.js';
 import { selectWithCancel, PROMPT_CANCELLED } from '../utils/prompt.js';
 import { findSubmoduleConfigs } from '../utils/git.js';
 import type { TreeItem } from '../utils/logger.js';
@@ -40,6 +42,25 @@ interface StatusDependency {
   libName: string;
   commit: string;
   localPath: string;
+}
+
+function toStatusDependency(node: ProjectDependencyNode): StatusDependency {
+  return {
+    libName: node.dependency.libName,
+    commit: node.dependency.commit,
+    localPath: path.resolve(node.targetDir, node.dependency.libName),
+  };
+}
+
+function reportDependencyDiagnostics(diagnostics: DependencyDiagnostic[]): void {
+  for (const diagnostic of diagnostics) {
+    debug(
+      `[status] 依赖诊断: code=${diagnostic.code}, severity=${diagnostic.severity}, ` +
+        `config=${diagnostic.configPath ?? 'unknown'}, scope=${diagnostic.scope ?? 'main'}, ` +
+        `action=${diagnostic.actionName ?? 'unnamed'}, message=${diagnostic.message}`
+    );
+    warn(`[${diagnostic.code}] ${diagnostic.message}`);
+  }
 }
 
 function parseManualRuleKey(key: string): { libName: string; commit?: string } {
@@ -101,8 +122,7 @@ export function createStatusCommand(): Command {
  * 交互式状态查看
  */
 async function interactiveStatus(): Promise<void> {
-  const registry = getRegistry();
-  await registry.load({ migrate: false, recoverStoreImports: false });
+  const registry = await openRegistryReadOnly({ command: 'status-interactive' });
   const projects = registry.listProjects();
 
   // 检测当前目录是否是项目
@@ -152,7 +172,11 @@ async function interactiveStatus(): Promise<void> {
  * 显示单个项目状态
  */
 export async function showStatus(projectPath: string, options: StatusOptions): Promise<void> {
-  const { absolutePath, normalizedPath } = await resolveProjectRootPath(projectPath);
+  const {
+    absolutePath,
+    normalizedPath,
+    configPath: resolvedConfigPath,
+  } = await resolveProjectRootPath(projectPath);
 
   // 检查项目路径
   try {
@@ -166,38 +190,40 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
     process.exit(1);
   }
 
-  // 解析依赖（先解析，获取 configPath）
-  let configPath: string;
-
-  try {
-    configPath = await findCodepacConfig(normalizedPath) ?? '';
-    if (!configPath) {
-      throw new Error('找不到 codepac-dep.json 配置文件，已搜索: 3rdparty, .');
-    }
-  } catch (err) {
-    warn((err as Error).message);
+  if (!resolvedConfigPath) {
+    warn('找不到 codepac-dep.json 配置文件，已搜索: 3rdparty, .');
     process.exit(1);
   }
+  const configPath = resolvedConfigPath;
 
   // 加载注册表
-  const registry = getRegistry();
-  await registry.load({ migrate: false, recoverStoreImports: false });
+  const registry = await openRegistryReadOnly({ command: 'status-project' });
   const statusStorePath = await store.getStorePath();
 
   const projectInfo = registry.getProject(registry.hashPath(normalizedPath));
   const registeredPath = normalizedPath;
-  const dependencies = await collectStatusDependencies({
+  const selection = dependencySelectionFromProject(projectInfo);
+  debug(
+    `[status] 依赖图请求: input=${projectPath}, project=${normalizedPath}, config=${configPath}, ` +
+      `platforms=${projectInfo?.platforms.join(',') || 'all'}, ` +
+      `optional=${selection.optionalConfigs.join(',') || 'none'}, ` +
+      `submodules=${selection.submodules === 'all' ? 'all' : selection.submodules.map((item) => item.relativePath).join(',') || 'none'}`
+  );
+  const dependencyGraph = await resolveProjectDependencyGraph({
     projectRoot: normalizedPath,
     configPath,
-    projectInfo,
-    includeSubmodules: false,
+    platforms: projectInfo?.platforms ?? [],
+    selection,
   });
-  const allProjectDependencies = await collectStatusDependencies({
-    projectRoot: normalizedPath,
-    configPath,
-    projectInfo,
-    includeSubmodules: true,
-  });
+  debug(
+    `[status] 依赖图返回: project=${normalizedPath}, nodes=${dependencyGraph.nodes.length}, ` +
+      `diagnostics=${dependencyGraph.diagnostics.length}, ` +
+      `errors=${dependencyGraph.diagnostics.filter((item) => item.severity === 'error').length}`
+  );
+  const dependencies = dependencyGraph.nodes
+    .filter((node) => !node.scope)
+    .map(toStatusDependency);
+  const allProjectDependencies = dependencyGraph.nodes.map(toStatusDependency);
   const projectLibNames = new Set(allProjectDependencies.map((dep) => dep.libName));
   const projectRuleKeys = new Set(allProjectDependencies.map((dep) => `${dep.libName}@${dep.commit}`));
   const manualRules: ManualRuleStatus[] = registry.listManualUnavailableRules()
@@ -222,6 +248,10 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
 
   if (manualRules.length > 0) {
     info(`手动平台缺失规则: ${manualRules.length} 条`);
+  }
+
+  if (!options.json && dependencyGraph.diagnostics.length > 0) {
+    reportDependencyDiagnostics(dependencyGraph.diagnostics);
   }
 
   blank();
@@ -254,7 +284,7 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
 
   // 检测 submodule 依赖
   const statusCodepacPlatforms = (projectInfo?.platforms ?? []).map((platform) => getBaseKeyForCodepac(platform));
-  const submoduleConfigs = await findSubmoduleConfigs(absolutePath, '', 0, statusCodepacPlatforms);
+  const submoduleConfigs = await findSubmoduleConfigs(normalizedPath, '', 0, statusCodepacPlatforms);
   interface SubmoduleStatus {
     name: string;
     path: string;
@@ -283,33 +313,28 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
     };
 
     if (isLinked) {
-      try {
-        const subDeps = await collectScopeStatusDependencies(
-          sub.configPath,
-          projectInfo?.platforms ?? [],
-          projectInfo?.submoduleOptionalConfigs?.[sub.relativePath] ?? []
+      const subDeps = dependencyGraph.nodes
+        .filter((node) => node.scope === sub.relativePath)
+        .map(toStatusDependency);
+      subStatus.depCount = subDeps.length;
+
+      for (const dep of subDeps) {
+        const linkStatus = await checkLinkStatus(
+          dep.localPath,
+          path.join(statusStorePath, dep.libName, dep.commit, '_shared')
         );
 
-        for (const dep of subDeps) {
-          const linkStatus = await checkLinkStatus(
-            dep.localPath,
-            path.join(statusStorePath, dep.libName, dep.commit, '_shared')
-          );
-
-          if (linkStatus.isLinked) {
-            if (linkStatus.isValid) {
-              subStatus.linked++;
-            } else {
-              subStatus.broken++;
-              subStatus.brokenList.push(`${dep.libName} (${dep.commit.slice(0, 7)})`);
-            }
+        if (linkStatus.isLinked) {
+          if (linkStatus.isValid) {
+            subStatus.linked++;
           } else {
-            subStatus.unlinked++;
-            subStatus.unlinkedList.push(`${dep.libName} (${dep.commit.slice(0, 7)}) - ${linkStatus.reason}`);
+            subStatus.broken++;
+            subStatus.brokenList.push(`${dep.libName} (${dep.commit.slice(0, 7)})`);
           }
+        } else {
+          subStatus.unlinked++;
+          subStatus.unlinkedList.push(`${dep.libName} (${dep.commit.slice(0, 7)}) - ${linkStatus.reason}`);
         }
-      } catch {
-        // 解析失败，仅显示未链接信息
       }
     }
 
@@ -329,6 +354,7 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
         unlinked,
       },
       manualUnavailableRules: manualRules,
+      diagnostics: dependencyGraph.diagnostics,
       brokenList,
       unlinkedList,
     };
@@ -345,6 +371,11 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
         },
       }));
     }
+    debug(
+      `[status] 状态输出完成: format=json, project=${normalizedPath}, main=${dependencies.length}, ` +
+        `linked=${linked}, broken=${broken}, unlinked=${unlinked}, submodules=${submoduleStatuses.length}, ` +
+        `diagnostics=${dependencyGraph.diagnostics.length}`
+    );
     console.log(JSON.stringify(output, null, 2));
     return;
   }
@@ -423,14 +454,18 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
     separator();
     hint('运行 td link 更新链接');
   }
+  debug(
+    `[status] 状态输出完成: format=text, project=${normalizedPath}, main=${dependencies.length}, ` +
+      `linked=${linked}, broken=${broken}, unlinked=${unlinked}, submodules=${submoduleStatuses.length}, ` +
+      `diagnostics=${dependencyGraph.diagnostics.length}`
+  );
 }
 
 /**
  * 显示所有项目
  */
 export async function showAllProjects(options: StatusOptions): Promise<void> {
-  const registry = getRegistry();
-  await registry.load({ migrate: false, recoverStoreImports: false });
+  const registry = await openRegistryReadOnly({ command: 'status-all-projects' });
 
   const projects = registry.listProjects();
   const libraries = registry.listLibraries();
@@ -547,175 +582,6 @@ async function showTreeView(
   }
 
   printTree(treeItems);
-}
-
-async function collectStatusDependencies(params: {
-  projectRoot: string;
-  configPath: string;
-  projectInfo: ReturnType<ReturnType<typeof getRegistry>['getProject']> | undefined;
-  includeSubmodules: boolean;
-}): Promise<StatusDependency[]> {
-  const { projectRoot, configPath, projectInfo, includeSubmodules } = params;
-  const platforms = projectInfo?.platforms ?? [];
-  const dependencies = await collectScopeStatusDependencies(
-    configPath,
-    platforms,
-    projectInfo?.optionalConfigs ?? []
-  );
-
-  if (!includeSubmodules || !projectInfo?.submodules || projectInfo.submodules.length === 0) {
-    return dependencies;
-  }
-
-  const submoduleConfigs = await findSubmoduleConfigs(projectRoot, '', 0, platforms.map((platform) => getBaseKeyForCodepac(platform)));
-  const selectedSubmodules = submoduleConfigs.filter((submodule) =>
-    projectInfo.submodules?.includes(submodule.relativePath)
-  );
-
-  for (const submodule of selectedSubmodules) {
-    dependencies.push(...await collectScopeStatusDependencies(
-      submodule.configPath,
-      platforms,
-      projectInfo.submoduleOptionalConfigs?.[submodule.relativePath] ?? []
-    ));
-  }
-
-  return dependencies;
-}
-
-async function collectScopeStatusDependencies(
-  configPath: string,
-  platforms: string[],
-  selectedOptionalConfigNames: string[]
-): Promise<StatusDependency[]> {
-  const dependencies: StatusDependency[] = [];
-  const seen = new Set<string>();
-  const visitedConfigs = new Set<string>();
-  const codepacPlatforms = [...new Set(platforms.map((platform) => getBaseKeyForCodepac(platform)))];
-
-  async function addConfigDependencies(currentConfigPath: string): Promise<void> {
-    if (visitedConfigs.has(currentConfigPath)) return;
-    visitedConfigs.add(currentConfigPath);
-
-    const config = await parseCodepacDep(currentConfigPath);
-    const configDir = path.dirname(currentConfigPath);
-
-    for (const dependency of extractDependencies(config, { platforms: codepacPlatforms, configPath: currentConfigPath })) {
-      addStatusDependency(dependencies, seen, {
-        libName: dependency.libName,
-        commit: dependency.commit,
-        localPath: path.join(configDir, dependency.libName),
-      });
-    }
-
-    await collectActionStatusDependencies({
-      actions: extractActions(config, { platforms: codepacPlatforms, configPath: currentConfigPath }),
-      parentConfigPath: currentConfigPath,
-      targetRootDir: configDir,
-      codepacPlatforms,
-      dependencies,
-      seen,
-      visitedActions: new Set([buildStatusActionVisitKey(currentConfigPath, configDir)]),
-    });
-  }
-
-  await addConfigDependencies(configPath);
-
-  const optionalConfigs = await resolveSelectedOptionalConfigs(configPath, selectedOptionalConfigNames);
-  for (const optionalConfig of optionalConfigs) {
-    await addConfigDependencies(optionalConfig.path);
-  }
-
-  return dependencies;
-}
-
-async function resolveSelectedOptionalConfigs(
-  configPath: string,
-  names: string[]
-): Promise<OptionalConfigInfo[]> {
-  if (names.length === 0) return [];
-  const discovery = await findAllCodepacConfigs(path.dirname(configPath));
-  if (!discovery) return [];
-  return names
-    .map((name) => discovery.optionalConfigs.find((config) => config.name === name))
-    .filter((config): config is OptionalConfigInfo => Boolean(config));
-}
-
-async function collectActionStatusDependencies(params: {
-  actions: Array<{ command: string; dir?: string }>;
-  parentConfigPath: string;
-  targetRootDir: string;
-  codepacPlatforms: string[];
-  dependencies: StatusDependency[];
-  seen: Set<string>;
-  visitedActions: Set<string>;
-}): Promise<void> {
-  const { actions, parentConfigPath, targetRootDir, codepacPlatforms, dependencies, seen, visitedActions } = params;
-
-  for (const action of actions) {
-    let plan;
-    try {
-      plan = buildActionExecutionPlan(action, {
-        parentConfigPath,
-        parentTargetDir: targetRootDir,
-        inheritedCodepacPlatforms: codepacPlatforms,
-      });
-    } catch {
-      continue;
-    }
-
-    const visitKey = buildStatusActionVisitKey(plan.nestedConfigPath, plan.nestedTargetDir);
-    if (visitedActions.has(visitKey)) {
-      warn(`跳过循环嵌套 action: config=${plan.nestedConfigPath}, target=${plan.nestedTargetDir}`);
-      continue;
-    }
-    visitedActions.add(visitKey);
-
-    let nested;
-    try {
-      nested = await extractNestedDependencies(plan.nestedConfigPath, plan.libraries, {
-        platforms: plan.effectiveCodepacPlatforms,
-        configPath: plan.nestedConfigPath,
-      });
-    } catch {
-      continue;
-    }
-
-    for (const dependency of nested.dependencies) {
-      addStatusDependency(dependencies, seen, {
-        libName: dependency.libName,
-        commit: dependency.commit,
-        localPath: path.join(plan.nestedTargetDir, dependency.libName),
-      });
-    }
-
-    if (!plan.parsed.disableAction && nested.nestedActions.length > 0) {
-      await collectActionStatusDependencies({
-        actions: nested.nestedActions,
-        parentConfigPath: plan.nestedConfigPath,
-        targetRootDir: plan.nestedTargetDir,
-        codepacPlatforms: plan.effectiveCodepacPlatforms,
-        dependencies,
-        seen,
-        visitedActions,
-      });
-    }
-  }
-}
-
-function buildStatusActionVisitKey(configPath: string, targetDir: string): string {
-  return `${configPath}::${targetDir}`;
-}
-
-function addStatusDependency(
-  dependencies: StatusDependency[],
-  seen: Set<string>,
-  dependency: StatusDependency
-): void {
-  const key = `${dependency.libName}:${dependency.commit}:${dependency.localPath}`;
-  if (seen.has(key)) return;
-  seen.add(key);
-  dependencies.push(dependency);
 }
 
 /**

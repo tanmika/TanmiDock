@@ -267,11 +267,38 @@ describe('space inventory', () => {
     );
 
     const { repairRecordedProjectReferences } = await import('../../src/core/space/inventory.js');
-    const repaired = await repairRecordedProjectReferences(registry, root);
+    const skipped = await repairRecordedProjectReferences(registry, root, [{
+      id: { libName: 'libA', commit: 'commit-a' },
+      platform: 'wasm',
+      projectHash: 'project-other',
+      evidencePath: path.join(linkedRoot, 'wasm'),
+    }]);
+    expect(skipped).toEqual({
+      projectsUpdated: 0,
+      dependenciesAdded: 0,
+      storeReferencesAdded: 0,
+      repairedTargets: [],
+      details: [],
+    });
+    expect(project.dependencies).toHaveLength(1);
+    expect(stores.find((entry) => entry.platform === 'wasm')?.usedBy).toEqual([]);
+
+    const repaired = await repairRecordedProjectReferences(registry, root, [{
+      id: { libName: 'libA', commit: 'commit-a' },
+      platform: 'wasm',
+      projectHash: 'project-a',
+      evidencePath: path.join(linkedRoot, 'wasm'),
+    }]);
     expect(repaired).toMatchObject({
       projectsUpdated: 1,
       dependenciesAdded: 1,
       storeReferencesAdded: 1,
+      repairedTargets: [{
+        id: { libName: 'libA', commit: 'commit-a' },
+        platform: 'wasm',
+        projectHash: 'project-a',
+        evidencePath: path.join(linkedRoot, 'wasm'),
+      }],
     });
     expect(project.dependencies).toContainEqual({
       libName: 'libA',
@@ -307,12 +334,18 @@ describe('space inventory', () => {
     const registry = createRegistry({ stores, projects: { 'project-a': project } });
 
     const { repairRecordedProjectReferences } = await import('../../src/core/space/inventory.js');
-    const repaired = await repairRecordedProjectReferences(registry, root);
+    const repaired = await repairRecordedProjectReferences(registry, root, [{
+      id: { libName: 'libA', commit: 'commit-a' },
+      platform: 'wasm',
+      projectHash: 'project-a',
+      evidencePath: path.join(linkedRoot, 'wasm'),
+    }]);
 
     expect(repaired).toEqual({
       projectsUpdated: 0,
       dependenciesAdded: 0,
       storeReferencesAdded: 0,
+      repairedTargets: [],
       details: [],
     });
     expect(project.dependencies).toHaveLength(1);

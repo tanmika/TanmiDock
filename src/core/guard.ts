@@ -5,7 +5,7 @@
 import fs from 'fs/promises';
 import { getConfigPath, getConfigDir } from './platform.js';
 import { error, hint } from '../utils/logger.js';
-import { EXIT_CODES } from '../utils/exit-codes.js';
+import { CommandFailure, EXIT_CODES } from '../utils/exit-codes.js';
 import type { DockConfig, InitStatus } from '../types/index.js';
 
 /**
@@ -31,6 +31,20 @@ export async function ensureInitialized(): Promise<void> {
     error('TanmiDock 尚未初始化');
     hint('请先运行: tanmi-dock init');
     process.exit(EXIT_CODES.NOT_INITIALIZED);
+  }
+}
+
+/**
+ * 命令入口使用的初始化检查。失败通过异常返回入口统一处理，确保全局锁和事务的
+ * finally/rollback 流程能够正常执行。
+ */
+export async function assertInitialized(): Promise<void> {
+  const initialized = await isInitialized();
+  if (!initialized) {
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.NOT_INITIALIZED,
+      message: 'TanmiDock 尚未初始化\n[hint] 请先运行: tanmi-dock init',
+    });
   }
 }
 

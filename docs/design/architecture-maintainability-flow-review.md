@@ -1,0 +1,906 @@
+# TanmiDock 架构可维护性优化流程审查
+
+## 一、文档用途
+
+本文记录 `v1.0.3` 至当前版本持续修复后形成的架构问题、模块分级、目标边界、实施顺序和逐阶段复核状态。
+
+本文同时作为代理实施的范围约束。每个阶段必须遵循以下流程：
+
+1. 代理只修改该阶段列出的模块。
+2. 代理提交修改摘要、接口变化、日志变化和测试结果。
+3. 主代理核对代码差异、模块职责、行为范围和测试结果。
+4. 独立代理复核修改是否完整，是否扩大或缩小范围。
+5. 文档记录复核结果后，才能进入下一阶段。
+
+本文不代替功能需求。结构调整期间，现有用户行为、Store 数据格式、配置版本和发布功能均以当前需求为准。
+
+## 二、当前状态
+
+- 当前分支：`develop`
+- 当前提交：`52a9e04`
+- 软件包版本：`1.1.0-beta`
+- 配置版本：`1.2.0`
+- `v1.0.3..HEAD`：11 个提交，101 个文件发生变化
+- 生产代码：约 35,093 行
+- 测试代码：约 39,852 行
+- 最近验证：73 个测试文件，1,241 项通过，2 项跳过
+- 本轮开始时工作区存在四个未跟踪本地资料和 `log.txt`，实施过程不得删除或覆盖
+
+## 三、总体判断
+
+整体属于中量架构问题，关键链路局部需要重构。空间计算体系已经形成合理分层，主要问题集中在：
+
+- 项目链接命令承担过多业务职责。
+- Store 变更与恢复状态集中在单个服务。
+- Registry 读取隐含恢复和迁移写入。
+- 同一项目的依赖图由多个命令分别生成。
+- 命令内部直接结束进程，可能绕过事务回滚。
+- 项目目录操作失败后，部分命令仍可能继续修改登记或 Store。
+- 多类持久日志重复实现文件读写和安全校验。
+- 测试通过公开命令内部函数接触实现细节。
+
+## 四、模块分级
+
+| 模块 | 评价 | 主要问题 |
+|---|---|---|
+| CLI 入口、`dashboard`、`update` | 正常 | 职责清楚 |
+| `config`、`init` | 少量问题 | 配置损坏与文件缺失的结果区分不足 |
+| `link` | 需要重构 | 下载、解析、交互、布局转换、事务和登记混合 |
+| `check` | 需要重构 | 检查、报告、修复、校准和兼容入口混合 |
+| `migrate` | 需要重构 | 恢复状态机位于命令模块 |
+| `status` | 中量问题 | 重复依赖遍历，异常可能产生不完整结果 |
+| `reset`、`unlink` | 中量问题 | 失败后的提交条件不完整 |
+| `unavailable` | 中量问题 | 命令模块直接依赖 `link` 命令模块 |
+| `clean`、`calibrate` | 少量问题 | 与 `check` 重复部分展示和执行编排 |
+| `parser`、项目依赖解析 | 中量问题 | 缺少统一的全项目依赖图服务 |
+| `codepac`、下载能力 | 需要重构 | 环境检查、进程执行、Git 下载和产物分析混合 |
+| `RegistryManager` | 需要重构 | 读取、迁移、恢复、项目、引用和 Store 登记集中 |
+| `StoreImportService` | 需要重构 | 普通导入、替换、双向布局转换和恢复集中 |
+| `Transaction` | 需要重构 | 日志、校验、执行、回滚和历史隔离混合 |
+| `store.ts` | 中量问题 | 查询、旧导入、完整性和结构识别并存 |
+| `linker`、写入保护 | 中量问题 | 状态识别、物化执行、事务记录和恢复交织 |
+| Store 持久日志 | 中量问题 | 状态模型合理，基础文件能力重复 |
+| 空间清单与引用修复 | 中量问题 | 扫描、判断、问题生成和登记修复集中 |
+| 空间计划、执行、测量 | 正常 | 快照、计划、执行和恢复边界明确 |
+| 全局锁、文件锁、原子写入 | 正常 | 所有权和异常行为清楚 |
+| 日志、进度和交互工具 | 中量问题 | 进程全局日志状态影响并发任务 |
+| 公共类型 | 少量问题 | 历史 `LibraryInfo` 与当前 `StoreEntry` 长期并存 |
+| 测试体系 | 中量问题 | 覆盖充分，部分测试依赖命令内部实现 |
+
+## 五、当前组件关系
+
+```mermaid
+flowchart TD
+    C[命令层] --> L[link]
+    C --> H[check]
+    C --> S[status/reset/unlink/unavailable]
+    C --> M[migrate]
+
+    L --> P[Parser]
+    L --> D[CodePac 与 Git 下载]
+    L --> I[StoreImportService]
+    L --> T[项目 Transaction]
+    L --> R[RegistryManager]
+    L --> SP[SpaceService]
+
+    H --> R
+    H --> SP
+    H --> T
+    S --> P
+    S --> R
+    S --> SP
+    M --> R
+
+    R -->|加载时恢复| T
+    R -->|动态导入恢复| I
+    I --> R
+
+    I --> J[四类 Store 日志]
+    I --> FS[Store 文件]
+    T --> PF[项目目录]
+    SP --> FS
+    SP --> R
+```
+
+### 当前关键数据流
+
+1. CodePac 配置由各命令分别解析。
+2. `link` 同时生成依赖计划、执行下载、修改 Store、修改项目目录并保存 Registry。
+3. `RegistryManager.load()` 根据参数决定读取、恢复和迁移，默认调用可能写入磁盘。
+4. Store 导入、替换和布局转换分别使用不同日志保存中断状态。
+5. 项目目录修改由 `Transaction` 保存中断状态。
+6. 空间模块读取 Store、项目链接和 Registry，生成快照、清理计划和校准计划。
+
+## 六、目标组件关系
+
+```mermaid
+flowchart TD
+    CLI[命令层：参数、确认、展示] --> APP[应用协调层]
+
+    APP --> PD[统一项目依赖图]
+    APP --> LC[链接协调器]
+    APP --> HC[健康检查与修复协调器]
+    APP --> SC[Store 变更协调器]
+    APP --> MC[迁移协调器]
+
+    PD --> PARSER[配置解析器]
+    LC --> PT[项目事务引擎]
+    LC --> DL[下载客户端]
+    LC --> SC
+    LC --> RR[Registry 仓库]
+
+    SC --> SO[Store 操作处理器]
+    SC --> JR[持久日志仓库]
+    SC --> RR
+
+    HC --> SPACE[空间服务]
+    HC --> RR
+    MC --> RR
+    MC --> JR
+
+    PT --> PROJECT[项目目录]
+    SO --> STORE[Store 文件]
+    SPACE --> STORE
+    SPACE --> RR
+```
+
+目标结构只调整职责归属，不改变当前业务规则。Git 轻量下载、配置迁移、未知完整性版本保护、损坏日志停止恢复、Store 与项目事务独立提交均须保留。
+
+## 七、统一实施规则
+
+### 7.1 允许的结构变化
+
+- 从大型命令或服务中提取已有逻辑。
+- 为已有流程定义明确的输入、输出和错误类型。
+- 将重复依赖遍历统一为单一服务。
+- 将恢复入口从普通读取入口分离。
+- 提取持久日志的共享文件基础能力。
+- 将测试迁移到稳定的应用服务接口。
+
+### 7.2 禁止的范围扩大
+
+- 不改变命令名称、参数和交互文案，阶段需求明确要求的错误提示除外。
+- 不改变 Store 目录布局和 Registry 文件格式。
+- 不修改软件包版本、配置版本和发布标签。
+- 不删除 `gitLightweightDownload`、配置迁移、命令入口、文档和测试。
+- 不改变 General 与平台布局转换规则。
+- 不合并 Store 内容事务与项目事务。
+- 不把四类 Store 日志合并为一个通用状态机。
+- 不顺带修复本阶段之外的问题。
+- 不删除旧公开接口；是否停止兼容必须单独核对。
+- 不修改 `.gitignore`。
+
+### 7.3 禁止的范围缩小
+
+- 每个阶段必须覆盖正常流程、边界条件和失败恢复。
+- 涉及多命令共享行为时必须增加交叉一致性测试。
+- 涉及事务时必须测试开始前失败、执行中失败、登记保存失败和提交后清理失败。
+- 涉及关键链路时，日志必须包含输入来源、关键参数、状态变化、跨模块返回值、异常处理和最终结果。
+- 结构提取后必须保留现有测试场景，不以删除测试减少工作量。
+
+## 八、实施阶段与进度
+
+状态取值：`未开始`、`设计待核对`、`执行中`、`待复核`、`复核未通过`、`完成`。
+
+| 阶段 | 内容 | 状态 | 实施代理 | 独立复核 | 主代理把关 |
+|---|---|---|---|---|---|
+| 0 | 记录架构评审、范围和验收条件 | 完成 | 主代理 | 主代理交叉核对 | 通过 |
+| 1 | 事务错误传播与失败提交条件 | 完成 | `phase1_integrity_fixes` 等 | `phase1_final_arch_review` | 通过 |
+| 2 | 统一项目依赖图 | 完成 | `phase2_core_review_tests`、`phase2_status_unavailable`、主代理 | `phase2_final_arch_review` 等三轮复核 | 通过 |
+| 3 | 分离 Registry 读取、迁移与恢复 | 待复核 | `phase3_registry_core`、`phase3_check_workflow`、`phase3_write_command_tests`、主代理 | `phase3_final_arch_review` 执行中 | 实施与完整验证通过 |
+| 4 | 拆分 Store 变更协调与操作处理 | 未开始 | 待分配 | 待执行 | 待执行 |
+| 5 | 拆分 `link`、`check`、`migrate` 应用协调 | 未开始 | 待分配 | 待执行 | 待执行 |
+| 6 | 拆分 CodePac 客户端与下载执行 | 未开始 | 待分配 | 待执行 | 待执行 |
+| 7 | 整理日志基础能力、类型和测试接口 | 未开始 | 待分配 | 待执行 | 待执行 |
+| 8 | 完整回归与最终架构复核 | 未开始 | 待分配 | 待执行 | 待执行 |
+
+## 九、阶段一：事务错误传播与失败提交条件
+
+### 9.1 目标
+
+- 业务流程通过错误返回退出码，由命令入口统一结束进程。
+- `link` 事务开始后的任何失败都进入统一回滚或提交后处理。
+- `reset` 和 `unlink` 只有在项目目录操作全部成功后，才修改 Registry 和执行 Store 清理。
+
+### 9.2 允许修改
+
+- `src/commands/link.ts`
+- `src/commands/reset.ts`
+- `src/commands/unlink.ts`
+- `src/utils/exit-codes.ts`
+- `src/core/transaction.ts` 和 `src/core/linker.ts` 中项目目录事务所需的窄范围接口
+- 对应的单元测试和集成测试
+
+只有在错误类型或项目目录事务操作需要独立归属时，允许新增一个窄职责模块。禁止在本阶段移动依赖图解析、Store 导入或 Registry 实现。项目目录与 Registry 文件使用现有 `Transaction` 保护；Store 删除继续使用独立的 `CleanupExecutor` 和清理日志，不得并入项目事务。
+
+实施期间补充的必要边界文件：
+
+- `src/core/guard.ts`：命令入口初始化失败通过 `CommandFailure` 返回。
+- `src/utils/global-lock.ts`：锁竞争由锁模块明确返回 `LOCK_HELD`，命令层无需依赖错误文字判断。
+- `src/core/space/cleanup-executor.ts` 与 `cleanup-journal.ts`：项目事务提交前持久化 Store 清理意图，提交后独立执行并支持中断恢复。
+
+上述补充均直接服务阶段一的错误返回和两段提交，没有移动依赖解析、Store 导入、Registry 结构或命令入口。
+
+### 9.3 接口要求
+
+```ts
+interface CommandFailureOptions {
+  exitCode: number;
+  message: string;
+  cause?: unknown;
+}
+
+class CommandFailure extends Error {
+  readonly exitCode: number;
+}
+```
+
+命令入口负责：
+
+- 将 `CommandFailure.exitCode` 转换为进程退出码。
+- 输出一次最终错误。
+- 保证全局锁由既有 `finally` 释放。
+
+业务流程负责：
+
+- 抛出包含业务上下文的错误。
+- 事务开始后统一进入回滚。
+- 提交完成后的辅助失败只记录并保留恢复信息，不回滚已提交业务。
+
+### 9.4 验证与日志
+
+| 验证项 | 优先级 | 方法 | 期望 |
+|---|---|---|---|
+| `linkScope` 深层失败 | P0 | 集成测试 | 外层事务执行回滚，日志保留失败阶段 |
+| 平台参数错误 | P0 | 单元测试 | 返回明确退出码，业务层不结束进程 |
+| `reset` 项目目录清理失败 | P0 | 集成测试 | Registry 和 Store 保持原样 |
+| `unlink` 单个依赖还原失败 | P0 | 集成测试 | 项目登记和全部 Store 内容保持原样 |
+| 成功流程 | P0 | 现有集成测试 | 用户可见行为保持一致 |
+| 提交后空间展示失败 | P1 | 现有集成测试 | 保留已提交结果并记录后处理失败 |
+
+关键日志必须包含：命令、项目目录、事务编号、当前阶段、失败操作、回滚结果、Registry 是否写入、Store 是否处理和最终退出码。
+
+## 十、阶段二：统一项目依赖图
+
+### 10.1 目标
+
+建立核心层项目依赖图服务，统一处理：
+
+- 主配置。
+- 已选择的可选配置。
+- 已选择的子模块及其可选配置。
+- 嵌套 action。
+- 平台继承。
+- 循环检测。
+- 解析诊断。
+
+`link`、`status`、`reset`、`unavailable` 只选择解析策略并消费统一结果。
+
+### 10.2 现有差异
+
+| 命令 | 可选配置 | 子模块 | 嵌套 action | 失败处理 |
+|---|---|---|---|---|
+| `link` | 使用当次用户选择，同名库由后选配置覆盖 | 使用当次用户选择 | 在父依赖完成后逐层解析 | 按现有业务阶段停止或警告 |
+| `status` | 使用 Registry 记忆的选择 | 使用 Registry 记忆的选择 | 递归解析 | 部分 action 错误被静默跳过 |
+| `reset` | 登记命中时直接使用登记；配置补查时未统一选择 | 配置补查时扫描所有已发现子模块 | 广度遍历 | 配置和 action 错误被静默跳过 |
+| `unavailable` | 只解析主配置 | 扫描所有已发现子模块 | 广度遍历 | 配置和 action 错误被静默跳过 |
+
+当前有四份独立遍历：`linkScope/processAction`、`status` 的状态依赖收集、`reset` 的配置补查，以及 `link` 为 `unavailable` 公开的 `collectProjectDependencyGraph()`。`link` 内部还有一份用于 Store 布局转换的 `resolveProjectLayoutDependencies()`，其路径、平台、可选配置和子模块选择信息更完整。
+
+独立行为调查确认了以下实际错误：
+
+- `reset` 和 `unavailable` 在 action 只指定部分库时，递归入队会再次读取整个子配置，把未指定的兄弟库一并加入。
+- `status` 没有使用 `link` 的可选配置覆盖规则，主配置和可选配置声明同名不同 commit 时会同时显示两项。
+- `unavailable` 只用配置路径判断重复访问，同一配置从不同目标目录或不同继承平台进入时可能遗漏依赖。
+- `link` 已经取得准确主配置路径后，仍从两级父目录重新查找；主配置位于项目根目录时存在读取错误目录的风险。
+- 四条链路对主配置、可选配置、子模块配置和嵌套配置失败的处理不一致，`reset` 和 `unavailable` 可能静默返回不完整集合。
+
+依赖图表示当前选中配置的“声明依赖”。Registry 中的 `ProjectInfo.dependencies` 表示最后一次成功链接的“真实依赖”。`link` 在跳过 action 或嵌套配置暂时不可访问时会保留仍然有效的旧链接，因此两个集合需要分开表示。
+
+嵌套 action 存在一个实施约束：子配置可能位于父库内，只有父库下载并链接后才能读取。统一能力因此需要共享同一解析内核，同时提供：
+
+- 完整遍历：供 `status`、`reset` 和 `unavailable` 解析当前磁盘上已存在的全部选中配置。
+- 分步遍历：供 `link` 在父依赖处理完成后继续解析子 action。
+
+两种调用共享依赖身份、目标路径、平台继承、可选配置、子模块范围、循环判断和诊断结果。下载、Store 导入、链接和交互仍属于各命令的应用协调，不进入依赖图服务。
+
+### 10.3 输入与输出模型
+
+```ts
+interface ProjectDependencyGraphRequest {
+  projectRoot: string;
+  mainConfigPath: string;
+  platforms: string[];
+  selection: {
+    optionalConfigs: string[];
+    submodules: Array<{
+      relativePath: string;
+      optionalConfigs: string[];
+    }>;
+    skipActionNames?: string[];
+  };
+}
+```
+
+`platforms` 使用项目平台名称，解析服务在内部统一转换为 CodePac 平台分组。`selection` 只描述已经由命令或 Registry 决定的选择，解析服务不执行交互。
+
+```ts
+interface ProjectDependencyGraph {
+  projectRoot: string;
+  nodes: ProjectDependencyNode[];
+  diagnostics: DependencyDiagnostic[];
+}
+
+interface ProjectDependencyNode {
+  dependency: ParsedDependency;
+  source: 'direct' | 'optional' | 'nested' | 'submodule';
+  configPath: string;
+  targetDir: string;
+  scope?: string;
+  linkedPath: string;
+  effectiveCodepacPlatforms: string[];
+  effectiveLinkPlatforms: string[];
+  effectiveVars: Record<string, string>;
+}
+
+interface DependencyDiagnostic {
+  code:
+    | 'selected-config-missing'
+    | 'selected-submodule-missing'
+    | 'config-unreadable'
+    | 'config-invalid'
+    | 'action-invalid'
+    | 'action-cycle'
+    | 'dependency-request-conflict';
+  severity: 'warning' | 'error';
+  message: string;
+  configPath?: string;
+  actionName?: string;
+  scope?: string;
+}
+```
+
+### 10.4 模块接口
+
+```ts
+resolveProjectDependencyGraph(
+  request: ProjectDependencyGraphRequest
+): Promise<ProjectDependencyGraph>
+
+resolveDependencyScope(
+  request: DependencyScopeRequest
+): Promise<DependencyScopeResult>
+
+resolveDependencyAction(
+  request: DependencyActionRequest
+): Promise<DependencyActionResult>
+
+class DependencyRequestTracker {
+  register(node: ProjectDependencyNode): DependencyDiagnostic | undefined
+  registerAll(nodes: ProjectDependencyNode[]): DependencyDiagnostic[]
+}
+```
+
+`resolveProjectDependencyGraph()` 使用后两个分步接口完成全遍历。`link` 在现有链接流程中调用后两个接口，并在每个 action 父依赖就绪后继续解析。其他命令调用完整遍历接口。三个接口使用同一个内部遍历上下文，保证节点唯一性和循环判断一致。
+
+节点身份由库名、commit、目标目录和子模块范围组成。配置文件和来源用于诊断，不参与真实依赖身份。平台作为节点请求信息保留，Registry 仍按实际链接平台拆分 `DependencyRef`。
+
+节点身份表示项目中的链接位置。Store 内容身份由库名和 commit 表示；同一 Store 内容位于不同目标目录或不同子模块范围时，也必须使用相同的 `sparse` 和有效变量。完整图与 `link` 分步解析共用 `DependencyRequestTracker`。冲突诊断记录前后配置、项目位置、范围和两侧请求身份。
+
+### 10.5 调用关系
+
+```mermaid
+sequenceDiagram
+    participant Command as 命令
+    participant Graph as 依赖图服务
+    participant Parser as 配置解析器
+    participant Git as 子模块发现
+
+    Command->>Graph: 项目路径、平台和已选范围
+    Graph->>Parser: 解析主配置和可选配置
+    Parser-->>Graph: 直接依赖与 action 计划
+    Graph->>Git: 发现子模块配置
+    Git-->>Graph: 子模块与可选配置
+    Graph->>Parser: 逐层解析嵌套 action
+    Parser-->>Graph: 子依赖、平台继承与诊断
+    Graph-->>Command: 节点、诊断和选中范围
+```
+
+### 10.6 修改范围
+
+- 新增 `src/core/project-dependency-graph.ts`，归属统一遍历、节点标准化和诊断。
+- `src/core/parser.ts` 保留单文件解析、平台过滤和 action 计划原语。
+- `src/utils/git.ts` 保留子模块发现，依赖图服务负责根据选择过滤。
+- `src/commands/link.ts`、`status.ts`、`reset.ts`、`unavailable.ts` 删除各自的重复遍历，保留命令选择、业务执行和展示。
+- 新增依赖图单元测试，并在现有 `link`、`status`、`reset`、`unavailable` 集成测试中增加跨命令一致性场景。
+
+本阶段保持命令参数、交互、下载顺序、Store 布局、Registry 格式、项目事务、配置版本和发布功能不变。
+
+### 10.7 验证与日志
+
+- 同一 Registry 项目在 `link`、`status`、`reset`、`unavailable` 中得到相同依赖身份集合。
+- 可选配置和子模块选择严格采用 Registry 已登记选择。
+- 嵌套 action 的多级 `targetdir` 和平台继承保持当前正确行为。
+- 配置损坏、循环和目录不可访问形成诊断结果，命令不得静默丢失依赖。
+- action 指定部分库时，未指定的兄弟库不进入图。
+- 主配置与多个可选配置中的同名库按选择顺序覆盖。
+- 同一配置从不同目标目录或不同继承平台进入时分别解析。
+- 递归调用栈识别真循环，合法的共享配置重复引用不误报为循环。
+- 项目根目录主配置与 `3rdparty` 主配置使用相同的准确路径。
+- 父库链接后才出现的 action 配置可以通过分步遍历继续展开。
+- 声明依赖图不会把 `link` 保留的历史真实链接误当成当前配置声明。
+- `[cmd] npm test -- tests/core/project-dependency-graph.test.ts`：验证节点身份、选择、循环、路径和诊断。
+- `[cmd] npm test -- tests/integration/multi-config.test.ts tests/integration/tc017-link-command.test.ts tests/integration/tc019-status-command.test.ts tests/integration/tc025-reset-command.test.ts tests/integration/tc026-unavailable-command.test.ts`：验证五条消费链路。
+- `[cmd] npm run build && npm run lint && npm test`：验证类型、代码规范和完整回归。
+- `[check] git diff --check`：验证差异格式。
+
+依赖图日志覆盖请求输入、已选配置、已选子模块、平台转换、配置进入与返回、action 展开、循环判断、诊断、节点数和最终结果。命令日志记录其采用的选择来源和对诊断的处理结果。
+
+## 十一、阶段三：分离 Registry 生命周期
+
+### 11.1 目标
+
+将 Registry 生命周期拆为明确动作：
+
+- 只读加载。
+- 写入前恢复。
+- 历史数据迁移。
+- 原子修改与保存。
+
+普通读取不得隐含恢复或迁移写入。恢复协调器负责按固定顺序调用项目事务恢复、Store 变更恢复和 Registry 加载。
+
+### 11.2 验证
+
+- `dashboard`、`status` 和只读 `check` 不写入 Registry、事务目录或 Store。
+- 写命令在持有全局锁后执行恢复。
+- 损坏日志阻止写命令并保留现场，只读检查仍能报告损坏日志。
+- 删除 Registry 与 `StoreImportService` 之间为解除循环而存在的动态导入。
+
+### 11.3 设计调查
+
+`RegistryManager.load()` 当前同时承担以下动作：
+
+1. 检查或恢复项目事务。
+2. 读取并解析 Registry 文件。
+3. 恢复普通 Store 导入、双向布局转换和旧 Store 替换。
+4. 迁移历史引用登记。
+5. 扫描 `_shared` 目录并补充登记。
+
+`loaded`、`migrationsApplied` 和 `storeImportsRecovered` 共同决定同一进程中后续
+`load()` 是否补做写入动作。调用方无法根据当前调用判断是否会修改项目目录、Store、
+Registry 或恢复日志；Registry 还通过动态导入调用 `Transaction` 和
+`StoreImportService`，而 Store 导入服务反向依赖 Registry 的查询与原子保存能力。
+
+两个独立调查均确认，写命令的固定准备顺序必须为：
+
+1. 恢复项目事务。
+2. 从磁盘重新读取 Registry。
+3. 恢复 Store 变更。
+4. 执行历史 Registry 迁移。
+
+项目事务可能暂时移动 Registry 文件，因此 Registry 必须在项目事务恢复后重新读取；
+Store 恢复依赖已经加载的 Registry；历史迁移只能在 Store 恢复成功后执行。任一步骤失败
+都停止后续步骤并保留对应恢复现场。
+
+空间清理日志继续由现有命令在 Registry 生命周期完成后恢复。本阶段不把空间清理恢复
+并入统一生命周期，也不改变哪些命令会恢复空间清理日志。Store 目录迁移恢复继续由
+`migrate` 命令负责，其状态机移动属于阶段五。
+
+### 11.4 阶段边界
+
+允许修改：
+
+- `src/core/registry.ts`：保留纯 Registry 文件读取、内存快照、查询、文件锁、原子保存和
+  未知完整性版本保护；移出事务恢复、Store 恢复和历史迁移。
+- 新增 `src/core/registry-lifecycle.ts`：协调只读打开和写入前准备。
+- 新增 `src/core/registry-migration.ts`：在完整草案上执行历史引用与 `_shared` 登记迁移，
+  保证扫描或保存失败时内存与磁盘状态一致。
+- `dashboard`、`status`、`check`、`link`、`reset`、`unlink`、`clean`、`calibrate`、
+  `unavailable`、`migrate` 和 `src/core/space/service.ts`：改为调用明确的只读或写入准备入口。
+- `docs/API.md`：同步 `RegistryManager.load()` 的纯读取语义和新的生命周期入口。
+- 对应核心测试、命令测试和集成测试；`check` 补齐全部 Store 变更日志的只读报告，
+  继续使用各日志现有的独立检查接口。
+
+本阶段明确排除：
+
+- 不拆分 `StoreImportService` 内部的导入、替换和双向布局转换，留到阶段四。
+- 不修改 `Transaction`、Store 变更日志和空间清理执行器的内部状态规则。
+- 不统一空间清理恢复，不改变各命令现有的空间清理恢复行为。
+- 不移动 Store 目录迁移状态机，留到阶段五。
+- 不拆分 Registry 的项目、引用和 Store 登记方法。
+- 不改变 Registry 格式、Store 布局、General 转换规则、配置迁移、版本号或发布功能。
+
+接口语义已经确认：`RegistryManager.load(options)` 停止旧参数语义，`load()` 重新定义为
+无写入副作用的纯读取。恢复和迁移全部由新的生命周期协调器显式调用，不保留旧参数兼容
+分支。
+
+### 11.5 接口设计
+
+Registry 文件与内存状态：
+
+```ts
+class RegistryManager {
+  /** 懒加载 Registry 文件；只读取、解析和更新内存状态。 */
+  async load(): Promise<void>;
+
+  /** 强制重新读取 Registry 文件；只读取、解析和更新内存状态。 */
+  async reload(): Promise<void>;
+
+  /** 在完整草案上执行同步或异步修改，保存成功后才替换内存状态。 */
+  async mutateAtomically(
+    mutator: (draft: Registry) => void | Promise<void>,
+    authorization?: RegistryMutationAuthorization
+  ): Promise<void>;
+}
+```
+
+`load()` 和 `reload()` 不检查或恢复事务，不调用 Store 服务，不执行历史迁移。读取内容先
+解析到局部变量；完整解析成功后才同时替换 `registry`、`persistedRegistry` 和 `loaded`。
+Registry 文件缺失时读取为空登记；格式损坏、字段无效或权限错误继续保持原错误行为，
+并保留调用前的内存状态。
+
+历史 Registry 迁移：
+
+```ts
+export interface RegistryMigrationResult {
+  referencesAdded: number;
+  referenceFieldsCleared: number;
+  sharedStoresAdded: number;
+  changed: boolean;
+}
+
+export async function migrateLegacyRegistry(
+  registry: RegistryManager,
+  storeRoot: string
+): Promise<RegistryMigrationResult>;
+```
+
+迁移在 `mutateAtomically()` 提供的完整草案上处理历史引用和 `_shared` 登记。
+`changed` 覆盖任何草案变化，包括只清空旧 `referencedBy`、没有新增 `usedBy` 的情况。
+目录访问、容量计算或保存失败时不采用草案；未知完整性版本继续按现有规则跳过并记录。
+
+Registry 生命周期协调：
+
+```ts
+export interface RegistryReadOptions {
+  command: string;
+}
+
+export interface RegistryWritePreparationOptions {
+  command: string;
+  storeRoot: string;
+  transactionRecovery?: TransactionRecoveryOptions;
+}
+
+export interface RegistryWritePreparationResult {
+  registry: RegistryManager;
+  recoveredProjectTransactions: number;
+  recoveredStoreChanges: number;
+  migration: RegistryMigrationResult;
+}
+
+export async function openRegistryReadOnly(
+  options: RegistryReadOptions
+): Promise<RegistryManager>;
+
+export async function prepareRegistryForWrite(
+  options: RegistryWritePreparationOptions
+): Promise<RegistryWritePreparationResult>;
+```
+
+`openRegistryReadOnly()` 固定执行项目事务只读检查和 Registry 懒加载，全程不写磁盘。
+`check` 需要展示恢复日志时直接调用纯 `registry.load()`，并使用各日志现有检查接口形成
+报告，不为只读入口增加允许跳过检查的布尔参数。
+
+`prepareRegistryForWrite()` 要求调用方已经持有全局锁，固定执行项目事务恢复、Registry
+强制重新读取、Store 变更恢复和历史迁移。`storeRoot` 由命令显式传入，生命周期模块不
+读取配置；`migrate` 因此能够使用迁移前的 Store 目录。`transactionRecovery` 原样传给
+现有项目事务恢复接口，用于保留 `link` 的恢复提示。任一步骤失败立即抛出并停止后续步骤。
+
+调用关系：
+
+- `dashboard`、`status`、`unavailable list` 使用只读入口。
+- `link`、`clean`、`calibrate` 的预演模式使用只读入口，普通模式使用写入准备入口。
+- `reset`、`unlink`、`migrate`、`unavailable add/remove` 使用写入准备入口。
+- `src/core/space/service.ts` 的通用创建函数使用只读入口，因为该函数无法保证调用方持有
+  全局锁。
+- `check` 扫描阶段使用纯读取并报告恢复日志；普通检查的前置准备在锁内调用写入准备。
+- `check` 等待用户确认后重新取得全局锁时，再次执行写入准备并重新检查待修复内容；
+  独立的损坏 Store 修复入口遵循相同规则。
+
+依赖方向固定为：`registry-lifecycle.ts` 依赖 `transaction`、`store-import`、
+`registry-migration` 和 `registry`；`registry-migration.ts` 依赖 `registry`、公共类型、
+平台常量和文件工具；`registry.ts` 不再依赖项目事务或 Store 导入服务。
+
+### 11.6 数据结构与状态规则
+
+生命周期协调器不保存内部状态。每次调用只使用显式输入、当前磁盘状态和各恢复模块的
+返回值生成结果，不缓存“已经恢复”或“已经迁移”等标志。
+
+`RegistryManager` 只保留以下加载状态：
+
+```ts
+interface RegistryRuntimeState {
+  registry: Registry;
+  persistedRegistry: Registry;
+  loaded: boolean;
+}
+```
+
+- `registry` 是当前进程使用的完整内存副本。
+- `persistedRegistry` 是最近一次成功读取或保存后的磁盘副本，用于原子修改和未知完整性
+  版本保护。
+- `loaded` 只表示是否完成过一次成功读取或保存，不代表恢复或迁移状态。
+- `load()` 在 `loaded=true` 时保持懒加载行为；`reload()` 始终重新读取磁盘。
+- 读取先构造完整局部副本。解析或校验失败时，三个字段均保持调用前状态。
+- Registry 文件缺失属于有效空状态，成功读取后 `registry` 与 `persistedRegistry` 同时设为
+  `EMPTY_REGISTRY` 的独立副本，`loaded=true`。
+
+写入准备结果只描述本次调用：
+
+```ts
+interface RegistryWritePreparationResult {
+  registry: RegistryManager;
+  recoveredProjectTransactions: number;
+  recoveredStoreChanges: number;
+  migration: RegistryMigrationResult;
+}
+
+interface RegistryMigrationResult {
+  referencesAdded: number;
+  referenceFieldsCleared: number;
+  sharedStoresAdded: number;
+  changed: boolean;
+}
+```
+
+- 三个数量字段均为本次实际完成的非负整数。
+- `referencesAdded` 统计新增到 `StoreEntry.usedBy` 的项目引用数量。
+- `referenceFieldsCleared` 统计完成迁移并清空旧 `LibraryInfo.referencedBy` 的库数量。
+- `sharedStoresAdded` 统计新增的 `_shared` StoreEntry 数量。
+- `changed` 等于上述迁移对 Registry 草案是否产生任何变化，不能只由新增引用数量决定。
+- 这些字段不写入 Registry，也不新增生命周期日志文件；恢复现场继续由现有事务日志负责。
+
+输入约束：
+
+- `command` 是非空命令来源名称，只用于运行日志，不参与业务判断。
+- `storeRoot` 是配置或迁移命令解析完成后的绝对 Store 目录；生命周期模块不得重新读取配置
+  或替换该值。
+- `transactionRecovery` 仅转交现有项目事务恢复接口。回调只负责提示和日志，不修改
+  Registry、Store 或事务状态，也不得用回调异常改变恢复流程。
+- 历史迁移只读取 Registry 草案、传入的 Store 目录和目录容量；不读取项目配置，不触发
+  下载，不创建 Store 内容。
+
+原子状态更新：
+
+1. 项目事务恢复完成前，不读取或修改 Registry 内存状态。
+2. `reload()` 成功后，内存 Registry 与磁盘 Registry 一致。
+3. Store 变更恢复通过现有 Registry 原子接口更新内存和磁盘。
+4. 历史迁移在一个完整草案中完成引用迁移和 `_shared` 登记补充，只保存一次。
+5. 草案计算、目录访问或保存失败时，迁移前的 Registry 内存与磁盘状态保持不变。
+6. 写入准备不恢复空间清理日志，也不写入 Store 目录迁移状态。
+
+### 11.7 实施、验证与日志计划
+
+实施顺序：
+
+1. 将 `RegistryManager.load()` 和 `reload()` 改为纯读取，迁出恢复与迁移逻辑；验证读取失败
+   不改变内存状态，旧参数调用全部消失。
+2. 新增原子历史迁移模块；验证引用迁移、`_shared` 登记、未知完整性版本、扫描失败和保存
+   失败。
+3. 新增 Registry 生命周期协调器；验证只读顺序、写入准备顺序、强制重新读取和任一步骤
+   失败后停止。
+4. 接入全部命令和空间服务；验证只读命令零写入，写命令在锁内准备，原有空间清理恢复
+   时机不变。
+5. 补齐 `check` 对四类 Store 变更日志的只读报告，并在用户确认后重新准备写入和重新检查
+   修复目标。
+6. 同步公共接口文档，执行定向测试、完整测试、构建、代码检查和独立架构复核。
+
+验证要求：
+
+| 实施项 | 验证方式 | 预期 |
+|---|---|---|
+| Registry 纯读取 | `tests/core/registry.test.ts` | 旧引用、`_shared` 和恢复日志均不触发写入 |
+| 历史迁移 | `tests/core/registry-migration.test.ts` | 完整草案一次保存，失败时内存与磁盘不变 |
+| 生命周期顺序 | `tests/core/registry-lifecycle.test.ts` | 项目事务、重新读取、Store 恢复、迁移严格有序 |
+| 只读命令 | dashboard、status、check、unavailable 测试 | Registry、事务目录和 Store 零写入 |
+| 写命令 | link、reset、unlink、clean、calibrate、migrate、unavailable 测试 | 持锁后准备，失败阻止业务修改 |
+| check 二次准备 | `tests/commands/check-workflow.test.ts` | 用户确认后重新准备并使用最新问题集合 |
+| 恢复日志报告 | check 工作流测试 | 四类 Store 变更日志均能报告待恢复和损坏状态 |
+| 整体回归 | `npm run build`、`npm run lint`、`npm test` | 无类型、规范或行为回归 |
+| 差异格式 | `git diff --check` | 无空白错误 |
+
+关键日志：
+
+- Registry 读取记录文件位置、读取模式、文件状态、项目数、Store 数、异常阶段和最终内存
+  状态；生命周期协调器记录命令来源。
+- 生命周期记录命令、Store 目录、当前阶段、项目事务恢复数量、Registry 重新读取结果、
+  Store 变更恢复数量、迁移统计、失败模块、现场保留状态和最终输出。
+- 历史引用迁移记录候选库、跳过原因、新增引用数、清空旧字段数和保存结果。
+- `_shared` 迁移记录候选库、目录、容量、跳过原因、新增登记数和保存结果。
+- `check` 记录四类 Store 日志的类型、文件、事务编号、状态、损坏原因和报告结果；修复前
+  二次准备记录首次扫描标识、重新准备结果、重新检查结果和最终执行数量。
+- 日志只使用现有日志工具，不新增持久日志，不改变用户可见成功文案。
+
+## 十二、阶段四至阶段七边界
+
+### 阶段四：Store 变更
+
+- 保留 `StoreImportService` 作为阶段内入口。
+- 内部分离普通导入、替换、平台转 General、General 转平台和恢复协调。
+- 各操作共享 Store 根目录校验、内容身份和 Registry 访问能力。
+- 各日志继续保留自身状态规则。
+
+### 阶段五：应用协调
+
+- `link` 分为计划、下载、Store 处理、项目目录处理、登记提交和结果展示。
+- `check` 分为问题收集、统一结果模型、修复计划、修复执行和报告展示。
+- `migrate` 的恢复状态机进入迁移协调器。
+
+### 阶段六：CodePac 与下载
+
+- 分离环境检查、命令执行器、CodePac 客户端、Git 轻量下载和下载产物分析。
+- `gitLightweightDownload` 的配置、迁移、命令行为、文档和测试原样保留。
+- Git sparse、Git LFS 和 minisize 现有算法原样保留。
+
+### 阶段七：基础能力
+
+- 持久日志共享原子 JSON 文件仓库、目录枚举和文件位置校验。
+- 日志抑制改为调用上下文状态，避免并发任务互相影响。
+- 测试改为调用稳定服务接口，移除仅为测试公开的命令内部接口。
+- 历史 `LibraryInfo` 与旧 Store 导入接口的去留必须在实施前单独核对。
+
+## 十三、代理交付要求
+
+每个实施代理必须提交以下内容：
+
+1. 修改范围和实际修改文件。
+2. 修改前后的调用关系。
+3. 新增或变化的接口。
+4. 关键失败链路与日志字段。
+5. 新增测试、原有测试和完整测试结果。
+6. 明确列出未修改内容。
+7. 自查是否存在范围扩大、范围缩小、重复实现或临时分支。
+
+独立复核代理必须检查：
+
+- 实现是否满足该阶段全部目标。
+- 是否改变用户行为、配置、Store 布局或 Registry 格式。
+- 是否遗漏调用方。
+- 是否保留事务恢复和未知完整性保护。
+- 是否形成新的循环依赖或命令间依赖。
+- 日志能否独立判断输入、阶段、跨模块结果、写入状态和最终输出。
+- 测试是否包含失败流程和跨模块协作。
+
+## 十四、复核记录
+
+### 阶段 0
+
+- 状态：完成
+- 记录：完成整体架构分级、当前与目标组件关系、实施边界和验收条件。
+- 主代理复核：已核对当前提交、版本字段、代码和测试规模、组件调用关系、禁止修改项及各阶段验收条件，与当前代码一致。
+- 验证结果：文档共 418 行，包含当前与目标组件图、阶段范围、接口要求、测试要求、日志要求和逐阶段状态表。
+
+### 阶段 1
+
+- 状态：完成
+- 实施记录：首轮实现新增 `CommandFailure`，移除 `link`、`reset`、`unlink` 业务流程中的 `process.exit()`；深层 `linkScope` 失败能够返回既有事务回滚；`reset` 和 `unlink` 在首个项目目录操作失败时停止 Registry 和 Store 后续处理，并增加失败阶段日志与集成测试。
+- 主代理复核：`link` 错误传播符合阶段目标。`reset` 和 `unlink` 仍直接逐项修改项目目录，后续项目目录、历史清理恢复、Registry 保存或 Store 清理失败时没有恢复已完成的目录操作；当前 `transaction=none`、`rollback=not-applicable` 与磁盘事实不符。阶段一要求只覆盖到首个目录操作失败，存在范围缩小。
+- 独立代理复核：不通过。确认 `reset` 多路径中途失败、Registry 保存失败和 Store 多组部分失败会留下部分状态；确认 `unlink` 复制失败、多依赖中途失败、标记移除失败、Registry 保存失败和清理恢复失败会造成项目目录与登记不一致。现有新增测试没有覆盖这些失败阶段。
+- 首轮验证结果：相关 3 个集成测试文件共 84 项通过，`git diff --check` 通过。测试结果证明退出传播和首个操作失败行为，不能证明完整状态一致性。
+- 修正要求：所有当前操作开始前先恢复历史项目事务与清理日志；使用现有 `Transaction` 保护全部受影响项目路径和 Registry 文件，失败时统一回滚并恢复 Registry 内存状态；项目事务提交后再调用独立 `CleanupExecutor`，清理失败保留前向恢复日志并明确记录项目事务已经提交。
+- 必须补测：`reset` 多项目第二项失败、Registry 保存失败、Store 多组部分失败及恢复；`unlink` 单依赖复制失败后恢复原链接、第二依赖失败后全部恢复、Registry 保存失败、`--remove` 清理失败的提交后状态、历史清理日志恢复失败；命令入口最终错误次数、全局锁释放和日志状态真实性。
+- 修正实施：`link`、`reset`、`unlink` 的业务失败统一返回命令入口；项目目录与 Registry 共用一个 `Transaction`；`reset` 和 `unlink --remove` 在项目提交前持久化 Store 清理计划，提交后独立执行；项目回滚时取消未执行计划，项目提交后的清理失败保留日志继续恢复。
+- 清理日志：新日志保存 `deleteKind`、`requireUnreferenced`、`expectedRelease` 和 `deferredUntilProjectReferencesRemoved`；恢复前重新检查 Store 目录边界、计划容量、显式引用、隐式引用和完整性版本。旧 `prepared` 日志缺少完整删除条件时保留 Store 和登记，已开始操作按既有恢复规则继续。
+- 链接身份：`unlink` 复制和 `reset` 删除前核对库、提交和平台身份；保留普通目录、Store 外链接和异构 Store 链接；单平台顶层链接仅匹配登记平台，多平台登记必须使用项目目录内的逐平台链接，General 顶层链接仅匹配 `_shared`。
+- 错误与日志：`CommandFailure` 保留调用方指定的退出码，全局锁竞争明确返回 `LOCK_HELD`。命令日志覆盖输入、配置、恢复、Registry、平台、项目事务、Store 清理、回滚结果和最终退出码。
+- 独立复核：确认两段提交、恢复条件、隐式引用保护、退出码和日志修正有效。复核建议拒绝所有顶层链接；主代理核对 `linkLibrary()` 公开行为、现有登记和本文“保留旧公开接口”边界后，保留身份一致的单平台和 General 顶层链接，仅拒绝丢失平台身份的多平台顶层链接。
+- 主代理复核：阶段一的修改范围与失败语义符合计划；项目事务和 Store 清理继续保持独立；依赖图、Store 导入、Registry 格式、配置和发布功能保持原有职责。完整隐式依赖统一处理属于阶段二，本阶段只实施删除保护。
+- 最终验证：`npm run build` 通过，`npm run lint` 通过，`git diff --check` 通过，完整 `npm test` 共 72 个测试文件通过、1,209 项通过、2 项跳过。
+- 阶段边界：阶段二“统一项目依赖图”仍为未开始。
+
+### 阶段 2
+
+- 状态：完成
+- 调查记录：确认四个命令和 `link` 布局转换共存四份依赖遍历，在可选配置、子模块选择、访问键、目标路径和错误报告上存在差异。
+- 设计记录：拟新增核心层依赖图服务，同时提供完整遍历和分步遍历；命令传入已经决定的平台、可选配置和子模块范围，解析服务返回标准节点与诊断。
+- 主代理复核：确认嵌套配置可能在父库链接后才出现，分步遍历是保留 `link` 正确顺序的必要边界。确认声明图与 Registry 真实链接集合需要分开表示。
+- 独立代理调查：`phase2_behavior_matrix` 完成只读调查，确认 action 库集合扩大、可选配置覆盖不一致、访问键缺少上下文、根目录配置重新查找和静默丢失诊断五类问题。
+- 核心服务实施：新增 `src/core/project-dependency-graph.ts`，提供范围解析、action 分步展开和完整项目声明图三层接口；节点同时保存 CodePac 配置分组平台与真实链接平台。action 未显式指定平台时继承真实链接平台，显式指定时按 action 平台重新计算，避免 `macOS-asan` 退化为 `macOS`。
+- 核心循环语义：调用栈身份包含嵌套配置、目标目录、CodePac 平台、真实链接平台和库选择；同一配置在不同目标目录或平台下可以展开，重复进入同一身份时形成错误诊断。`disable_action` 阻止后续 action 展开，命名跳过只由本次调用的 `skipActionNames` 控制。
+- 核心诊断与日志：主配置、可选配置、action 命令、action 配置访问、配置解析、循环、缺失选择均返回结构化诊断，包含 `action-config-missing` 等明确类型；日志包含阶段、配置、目标、范围、平台、库选择、异常消息和输出节点数。
+- 核心测试：新增 `tests/core/project-dependency-graph.test.ts` 共 19 项，覆盖可选配置顺序覆盖、错误配置保留有效结果、action 局部库选择、平台变体继承、显式平台、合法平台重复、父依赖准备后的分步展开、空父 action 停止、`disable_action`、命名跳过、真实循环、空平台全分组、子模块全选与指定选择、缺失选择、无效 action、损坏子模块配置，以及同路径、不同目标目录、不同子模块范围、变量差异和 `sparse` 差异的 Store 内容请求冲突。
+- `link` 接入：顶层范围、可选配置和 action 分步展开改为使用统一服务；嵌套配置内容损坏时停止并回滚，父依赖尚未生成嵌套配置时保留最后一次真实链接；Store 布局转换改为读取完整声明图，旧的独立遍历和循环状态已经删除。
+- `status` 接入：状态依赖来自当前声明图，Registry 继续提供平台、可选配置和子模块选择；文本输出展示诊断，结构化输出增加 `diagnostics`；Registry 中历史真实链接不会进入当前声明统计。
+- `reset` 接入：Registry 命中时继续使用最后一次真实链接，配置补查改为统一声明图；action 局部库选择不会扩大到兄弟库，补查遇错误诊断会在项目目录和 Registry 修改前停止。
+- `unavailable` 接入：移除对 `link` 命令内部函数的反向依赖；登记项目使用 Registry 选择，未登记项目读取全部平台分组和全部子模块；`add/remove` 遇错误诊断时保持 Registry 不变并返回数据错误码，`list` 展示诊断和仍可读取的规则。命令入口统一负责初始化检查、全局锁、最终错误和退出码。
+- 子模块诊断：`findSubmoduleConfigs()` 保留已经发现但内容损坏的配置，由统一图形成结构化错误，修改类命令不会再基于不完整依赖集合继续处理。
+- 首轮独立复核：不通过。完整图会展开父 action 未命中依赖的后代；同一项目位置的不同 `sparse` 或有效变量被节点合并，布局转换可能遗漏内容冲突。修正后，空父 action 分支与真实 `link` 一致停止，节点合并只在内容请求一致时进行，冲突形成错误诊断并阻止修改类命令。
+- 第二轮独立复核：不通过。节点位置身份仍不能代表 Store 内容身份；同一库和 commit 位于不同目标目录或不同子模块范围时，内容请求差异不会形成诊断，普通 `link` 分步解析也没有跨 action 累计请求身份。冲突日志同时缺少第一份配置和两侧请求身份。
+- 第二轮修正：新增统一 `DependencyRequestTracker`，按库名和 commit 核对 Store 内容请求，位置节点继续分别保留。完整图跨目标目录和范围形成诊断；`link` 在事务开始前预检当前可访问配置，并在事务内继续核对运行中才生成的嵌套配置。预检只提前阻止内容请求冲突，配置损坏、循环和其他 action 错误仍按原有业务阶段处理和回滚。冲突日志记录前后配置、链接位置、范围和两侧请求身份。
+- 回归修正：旧 `reset` 二级 `targetdir` 测试使用了父 action 未命中依赖却继续展开的无效构造；测试数据补充真实父依赖后继续验证二级目标目录。首次内容预检曾提前阻止全部图错误，导致深层配置损坏不再进入事务回滚；预检范围随后限定为 `dependency-request-conflict`，原事务错误传播测试恢复通过。
+- 最终独立复核：通过。第三轮只读复核确认项目位置身份、Store 内容身份和下载请求身份已经分开表达；事务前预检与事务内动态解析使用相同冲突规则；`status`、`reset`、`unavailable` 和 General 转平台布局转换均消费统一图。复核未发现高或中严重度问题。
+- 最终补测：独立复核提出的两项低严重度测试缺口均已补齐。新增 `sparse` 独立冲突测试；新增循环 action 集成测试，确认事务前预检继续执行、事务启动后发现循环并完整恢复 Registry、项目目录和 Store。
+- 主代理复核：阶段二实现保持声明依赖与最后一次真实链接分离，覆盖静态可见配置和父库就绪后动态出现配置两种处理时机；四个命令、布局转换和普通 `link` 没有保留重复的依赖遍历规则。修改范围没有进入 Registry 生命周期、Store 协调器、配置版本或发布功能。
+- 最终验证：`npm run build`、`npm run lint` 和 `git diff --check` 通过。阶段二依赖图、`link`、多配置、`status`、Store 完整性、`reset`、`unavailable` 和 Git 工具共 55 个测试套件、235 项全部通过。完整测试共 405 个测试套件、1,243 项通过、2 项按设计跳过，没有失败。
+
+### 阶段 3
+
+- 状态：完成
+- 调查记录：`phase3_registry_lifecycle` 与 `phase3_command_matrix` 完成独立只读调查，确认
+  Registry 加载、项目事务恢复、Store 变更恢复和两类历史迁移混合；确认单例快速分支
+  可能跳过后续项目事务检查，并确认动态导入掩盖 Registry 与 Store 导入之间的职责循环。
+- 主代理复核：采用“项目事务恢复 -> Registry 重新读取 -> Store 变更恢复 -> 历史迁移”
+  的固定顺序。空间清理恢复和 Store 目录迁移保持现有命令归属，避免阶段三扩大行为范围。
+  用户确认 `RegistryManager.load(options)` 停止旧参数语义并改为纯读取。接口交叉检查补充
+  `check` 在用户确认后重新取得锁时必须再次准备写入并重新检查待修复内容。
+- 实施计划：分为 Registry 纯读取与历史迁移、生命周期与命令接入、`check` 恢复日志报告
+  三组实施任务。每组完成后执行定向测试，整合后由高强度独立代理复核，再执行完整验证。
+- Registry 核心实施：`load()` 和 `reload()` 只负责文件读取、解析和内存更新，删除恢复与
+  迁移状态字段以及对项目事务、Store 导入服务的动态依赖。读取失败保留原内存状态；文件
+  缺失生成独立空副本。异步 `mutateAtomically()` 在完整草案计算和原子保存均成功后才更新
+  内存，草案无变化时跳过保存。
+- 历史迁移实施：新增独立迁移模块，在同一草案中迁移旧 `referencedBy`、补充 `_shared`
+  登记并重新推导库级数据。Store 登记缺失、项目登记缺失和未知完整性版本继续按既有规则
+  保留；目录扫描、容量计算或保存失败时 Registry 内存与文件保持不变。
+- 生命周期实施：新增无内部状态的协调器。只读入口固定检查项目事务后懒加载 Registry；
+  写入入口固定执行项目事务恢复、Registry 强制重新读取、Store 变更恢复和历史迁移，并
+  返回本次恢复与迁移统计。
+- 命令接入：`dashboard`、`status`、`unavailable list` 和通用空间服务使用只读入口；
+  `link`、`clean`、`calibrate` 的预演模式使用只读入口，普通模式以及 `reset`、`unlink`、
+  `migrate`、`unavailable add/remove` 使用写入入口。生产代码中的旧 `load(options)` 调用和
+  Registry 内部恢复入口已经清除。空间清理日志和 Store 目录迁移继续由原命令负责。
+- `check` 实施：普通扫描前在锁内准备写入；四类 Store 变更日志和项目事务日志均可只读
+  报告待恢复或损坏状态。Store 日志损坏时只恢复独立项目事务并强制重新读取 Registry，
+  保留 Store 现场。用户确认修复后重新取得锁、再次准备写入并重新检查数据问题；独立损坏
+  Store 修复入口也重新核实目标，只处理仍然损坏的内容。
+- `check` 确认范围：首次扫描的空间计划作为本次处理范围。锁内重新扫描只允许原动作保持
+  不变或减少；新增登记动作和属性变化在任何本次业务修改前停止。用户选择删除未登记平台
+  时，同样核对目录、容量和引用身份；用户选择保留时，未登记平台不属于执行范围，其变化
+  不阻止独立的登记校准。真实链接引用通过库、版本、平台、项目和链接位置五项身份限定，
+  只补充首次确认的目标，并根据实际修复结果准确报告剩余差异。
+- 预演入口：`link --dry-run`、`clean --dry-run` 和 `calibrate --dry-run` 均直接进入只读流程，
+  不获取全局写锁，不创建锁文件、事务目录或清理日志目录。
+- 测试修正：命令测试改为模拟生命周期边界。`reset` 失败夹具使用当前 Registry 引用格式，
+  继续逐字节验证失败后的 Registry 文件一致。损坏 Store 集成场景改为真实破坏文件并通过
+  完整性检查产生修复目标，同时保留过期修复结果不得误删完整内容的测试。
+- 公共文档：`docs/API.md` 已记录 `load()`、`reload()` 的纯读取语义、生命周期接口、全局锁
+  前提、固定写入顺序和空间清理与 Store 迁移的职责边界。
+- 保护项核对：软件包版本保持 `1.1.0-beta`，配置版本保持 `1.2.0`；`package.json`、
+  `package-lock.json`、`README.md`、`CHANGELOG.md`、`.gitignore`、配置实现和配置命令均未
+  修改，`gitLightweightDownload` 的实现、命令、文档和测试保持完整。
+- 首轮独立复核：发现 `check` 在用户确认后重新生成全量空间计划，可能处理确认后新增的登记
+  动作或未登记平台；同时发现 `link` 和 `clean` 的预演入口仍会创建全局锁文件。修正后，
+  空间计划增加确认范围比较，两个预演入口跳过写锁，并通过真实命令入口验证零写入。
+- 第二轮独立复核：发现空间范围比较前仍会全量补充项目引用，使新增引用差异可能先于范围
+  检查写入 Registry。修正后，计划存在性和范围检查位于本次业务修改之前；引用修复接口改为
+  接收结构化目标并返回实际修复目标，确认后新增的项目引用不会附带处理。
+- 最终独立复核：未发现新的高风险或中风险实现问题。确认 Registry 读取、迁移、恢复职责已经
+  分离；写命令顺序统一；`check` 形成“写入准备、范围复核、限定引用修复、执行器再次验证”
+  的完整流程；预演入口保持只读。
+- 补充测试：四类 Store 变更日志分别覆盖待恢复和损坏报告；只读项目事务检查失败后不读取
+  Registry；多候选迁移在后一个 `_shared` 扫描失败时放弃整个草案；空间计划子集继续执行；
+  保留未登记内容时其变化不阻止登记动作；引用目标身份缺失时保持 Registry 不变。
+- 最终验证：`npm run build`、`npm run lint` 和 `git diff --check` 通过。完整 `npm test` 共
+  75 个测试文件、1,279 项通过、2 项按设计跳过，没有失败。
+
+### 阶段 4 至阶段 8
+
+- 状态：未开始
+- 每阶段进入实施时追加独立记录，禁止一次性标记完成。
+
+## 十五、最终验收
+
+最终完成需要同时满足：
+
+- 所有阶段均有实施、主代理复核和独立代理复核记录。
+- TypeScript 构建通过。
+- ESLint 检查通过。
+- 完整测试通过。
+- `git diff --check` 通过。
+- 命令之间的依赖图一致性测试通过。
+- 事务失败后 Registry、项目目录和 Store 的状态测试通过。
+- 只读命令无磁盘写入测试通过。
+- Store 双向布局转换与中断恢复测试通过。
+- Git 轻量下载功能、配置迁移、命令入口、README、CHANGELOG 和测试保持完整。
+- 工作区原有未跟踪资料保持原样。

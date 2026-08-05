@@ -1,17 +1,42 @@
 import { Command } from 'commander';
-import { ensureInitialized } from '../core/guard.js';
-import { getBaseKeyForCodepac, KNOWN_PLATFORM_VALUES } from '../core/platform.js';
+import { assertInitialized } from '../core/guard.js';
+import { KNOWN_PLATFORM_VALUES } from '../core/platform.js';
 import { getRegistry } from '../core/registry.js';
+import {
+  openRegistryReadOnly,
+  prepareRegistryForWrite,
+} from '../core/registry-lifecycle.js';
+import { getStorePath } from '../core/store.js';
 import { withGlobalLock } from '../utils/global-lock.js';
+import { CommandFailure, EXIT_CODES, toCommandFailure } from '../utils/exit-codes.js';
 import { resolveProjectRootPath } from '../core/parser.js';
-import { collectProjectDependencyGraph } from './link.js';
+import {
+  dependencySelectionFromProject,
+  hasGraphErrors,
+  resolveProjectDependencyGraph,
+} from '../core/project-dependency-graph.js';
+import type {
+  DependencyDiagnostic,
+} from '../core/project-dependency-graph.js';
 import {
   PROMPT_CANCELLED,
   checkboxWithCancel,
   confirmWithCancel,
   searchSelectWithCancel,
 } from '../utils/prompt.js';
-import { info, success, title, warn } from '../utils/logger.js';
+import { debug, error, info, success, title, warn } from '../utils/logger.js';
+
+interface ProjectDependencyChoice {
+  libName: string;
+  commit: string;
+  scope?: string;
+  source: 'direct' | 'optional' | 'nested' | 'submodule';
+}
+
+interface ProjectDependencyChoiceResult {
+  dependencies: ProjectDependencyChoice[];
+  diagnostics: DependencyDiagnostic[];
+}
 
 interface ManualRuleView {
   key: string;
@@ -31,30 +56,62 @@ function parseManualRuleKey(key: string): { libName: string; commit?: string } {
   };
 }
 
-async function resolveProjectRootOrThrow(): Promise<string> {
+async function resolveProjectContextOrThrow(): Promise<{
+  projectRoot: string;
+  configPath: string;
+}> {
   const { normalizedPath, configPath } = await resolveProjectRootPath('.');
   if (!configPath) {
     throw new Error('`td unavailable` 只能在项目目录下使用');
   }
-  return normalizedPath;
+  return { projectRoot: normalizedPath, configPath };
 }
 
-async function collectProjectDependencyChoices(projectRoot: string) {
+async function collectProjectDependencyChoices(
+  projectRoot: string,
+  configPath: string
+): Promise<ProjectDependencyChoiceResult> {
   const registry = getRegistry();
   const projectInfo = registry.getProject(registry.hashPath(projectRoot));
-  const codepacPlatforms = [
-    ...new Set((projectInfo?.platforms ?? []).map((platform) => getBaseKeyForCodepac(platform))),
-  ];
-  const dependencies = await collectProjectDependencyGraph(projectRoot, codepacPlatforms);
-  return dependencies
+  const selection = dependencySelectionFromProject(projectInfo);
+  debug(
+    `[unavailable] 依赖图请求: project=${projectRoot}, config=${configPath}, ` +
+      `registered=${Boolean(projectInfo)}, platforms=${projectInfo?.platforms.join(',') || 'all'}, ` +
+      `optional=${selection.optionalConfigs.join(',') || 'none'}, ` +
+      `submodules=${selection.submodules === 'all' ? 'all' : selection.submodules.map((item) => item.relativePath).join(',') || 'none'}`
+  );
+  const graph = await resolveProjectDependencyGraph({
+    projectRoot,
+    configPath,
+    platforms: projectInfo?.platforms ?? [],
+    selection,
+  });
+  const uniqueDependencies = new Map<string, ProjectDependencyChoice>();
+  for (const node of graph.nodes) {
+    const dependency = {
+      libName: node.dependency.libName,
+      commit: node.dependency.commit,
+      scope: node.scope,
+      source: node.source,
+    } satisfies ProjectDependencyChoice;
+    const key = `${dependency.libName}:${dependency.commit}:${dependency.scope ?? ''}`;
+    if (!uniqueDependencies.has(key)) uniqueDependencies.set(key, dependency);
+  }
+  const dependencies = [...uniqueDependencies.values()]
     .sort((a, b) => {
       const nameCompare = a.libName.localeCompare(b.libName);
       if (nameCompare !== 0) return nameCompare;
       return a.commit.localeCompare(b.commit);
     });
+  debug(
+    `[unavailable] 依赖图返回: project=${projectRoot}, choices=${dependencies.length}, ` +
+      `diagnostics=${graph.diagnostics.length}, ` +
+      `errors=${graph.diagnostics.filter((item) => item.severity === 'error').length}`
+  );
+  return { dependencies, diagnostics: graph.diagnostics };
 }
 
-function collectRelevantRules(projectDependencies: Awaited<ReturnType<typeof collectProjectDependencyGraph>>) {
+function collectRelevantRules(projectDependencies: ProjectDependencyChoice[]) {
   const registry = getRegistry();
   const rules = registry.listManualUnavailableRules();
   const libNames = new Set(projectDependencies.map((dep) => dep.libName));
@@ -74,13 +131,41 @@ function collectRelevantRules(projectDependencies: Awaited<ReturnType<typeof col
     .sort((a, b) => a.key.localeCompare(b.key));
 }
 
-export async function addUnavailableInteractive(): Promise<void> {
-  await ensureInitialized();
-  const projectRoot = await resolveProjectRootOrThrow();
-  const registry = getRegistry();
-  await registry.load();
+function reportDependencyDiagnostics(diagnostics: DependencyDiagnostic[]): void {
+  for (const diagnostic of diagnostics) {
+    debug(
+      `[unavailable] 依赖诊断: code=${diagnostic.code}, severity=${diagnostic.severity}, ` +
+        `config=${diagnostic.configPath ?? 'unknown'}, scope=${diagnostic.scope ?? 'main'}, ` +
+        `action=${diagnostic.actionName ?? 'unnamed'}, message=${diagnostic.message}`
+    );
+    warn(`[${diagnostic.code}] ${diagnostic.message}`);
+  }
+}
 
-  const dependencies = await collectProjectDependencyChoices(projectRoot);
+function assertDependencyGraphCanModify(result: ProjectDependencyChoiceResult): void {
+  reportDependencyDiagnostics(result.diagnostics);
+  if (!hasGraphErrors(result)) return;
+  debug(
+    `[unavailable] 规则修改停止: diagnostics=${result.diagnostics.length}, ` +
+      `errors=${result.diagnostics.filter((item) => item.severity === 'error').length}, ` +
+      'registryState=unchanged, output=failed'
+  );
+  throw new CommandFailure({
+    exitCode: EXIT_CODES.DATAERR,
+    message: '依赖配置存在错误，本次未修改平台缺失规则',
+  });
+}
+
+export async function addUnavailableInteractive(): Promise<void> {
+  const { projectRoot, configPath } = await resolveProjectContextOrThrow();
+  const { registry } = await prepareRegistryForWrite({
+    command: 'unavailable-add',
+    storeRoot: await getStorePath(),
+  });
+
+  const result = await collectProjectDependencyChoices(projectRoot, configPath);
+  assertDependencyGraphCanModify(result);
+  const { dependencies } = result;
   if (dependencies.length === 0) {
     warn('当前项目未解析到任何依赖');
     return;
@@ -141,6 +226,11 @@ export async function addUnavailableInteractive(): Promise<void> {
     applyToAllCommits ? undefined : selectedDependency.commit
   );
   await registry.save();
+  debug(
+    `[unavailable] 规则写入完成: operation=add, project=${projectRoot}, ` +
+      `lib=${selectedDependency.libName}, commit=${applyToAllCommits ? 'all' : selectedDependency.commit}, ` +
+      `platforms=${selectedPlatforms.join(',')}`
+  );
 
   success(
     `已登记平台缺失: ${selectedDependency.libName}` +
@@ -150,12 +240,15 @@ export async function addUnavailableInteractive(): Promise<void> {
 }
 
 export async function removeUnavailableInteractive(): Promise<void> {
-  await ensureInitialized();
-  const projectRoot = await resolveProjectRootOrThrow();
-  const registry = getRegistry();
-  await registry.load();
+  const { projectRoot, configPath } = await resolveProjectContextOrThrow();
+  const { registry } = await prepareRegistryForWrite({
+    command: 'unavailable-remove',
+    storeRoot: await getStorePath(),
+  });
 
-  const dependencies = await collectProjectDependencyChoices(projectRoot);
+  const result = await collectProjectDependencyChoices(projectRoot, configPath);
+  assertDependencyGraphCanModify(result);
+  const { dependencies } = result;
   const rules = collectRelevantRules(dependencies);
 
   if (rules.length === 0) {
@@ -206,6 +299,11 @@ export async function removeUnavailableInteractive(): Promise<void> {
     selectedRule.commit
   );
   await registry.save();
+  debug(
+    `[unavailable] 规则写入完成: operation=remove, project=${projectRoot}, ` +
+      `lib=${selectedRule.libName}, commit=${selectedRule.commit ?? 'all'}, ` +
+      `platforms=${selectedPlatforms.join(',')}`
+  );
 
   success(
     `已移除规则: ${selectedRule.libName}` +
@@ -215,17 +313,21 @@ export async function removeUnavailableInteractive(): Promise<void> {
 }
 
 export async function listUnavailableRules(): Promise<void> {
-  await ensureInitialized();
-  const projectRoot = await resolveProjectRootOrThrow();
-  const registry = getRegistry();
-  await registry.load({ migrate: false, recoverStoreImports: false });
+  const { projectRoot, configPath } = await resolveProjectContextOrThrow();
+  await openRegistryReadOnly({ command: 'unavailable-list' });
 
-  const dependencies = await collectProjectDependencyChoices(projectRoot);
+  const result = await collectProjectDependencyChoices(projectRoot, configPath);
+  reportDependencyDiagnostics(result.diagnostics);
+  const { dependencies } = result;
   const rules = collectRelevantRules(dependencies);
 
   title('平台缺失规则');
   if (rules.length === 0) {
     info('当前项目没有命中的手动规则');
+    debug(
+      `[unavailable] 规则列表输出完成: project=${projectRoot}, rules=0, ` +
+        `dependencies=${dependencies.length}, diagnostics=${result.diagnostics.length}`
+    );
     return;
   }
 
@@ -234,6 +336,34 @@ export async function listUnavailableRules(): Promise<void> {
       `${rule.commit ? `${rule.libName}@${rule.commit.slice(0, 8)}` : `${rule.libName} (所有 commit)`}` +
       `: ${rule.platforms.join(', ')}`
     );
+  }
+  debug(
+    `[unavailable] 规则列表输出完成: project=${projectRoot}, rules=${rules.length}, ` +
+      `dependencies=${dependencies.length}, diagnostics=${result.diagnostics.length}`
+  );
+}
+
+async function runUnavailableCommand(
+  operation: 'add' | 'remove' | 'list',
+  action: () => Promise<void>,
+  useGlobalLock: boolean
+): Promise<void> {
+  try {
+    await assertInitialized();
+    if (useGlobalLock) {
+      await withGlobalLock(action);
+    } else {
+      await action();
+    }
+  } catch (err) {
+    const failure = toCommandFailure(err);
+    error(failure.message);
+    debug(
+      `[unavailable] 命令入口失败: command=unavailable-${operation}, project=${process.cwd()}, ` +
+        `stage=${failure.exitCode === EXIT_CODES.NOT_INITIALIZED ? 'initialization' : 'command-execution'}, ` +
+        `finalExitCode=${failure.exitCode}`
+    );
+    process.exitCode = failure.exitCode;
   }
 }
 
@@ -245,21 +375,21 @@ export function createUnavailableCommand(): Command {
     .command('add')
     .description('交互式添加平台缺失规则')
     .action(async () => {
-      await withGlobalLock(() => addUnavailableInteractive());
+      await runUnavailableCommand('add', addUnavailableInteractive, true);
     });
 
   command
     .command('remove')
     .description('交互式移除平台缺失规则')
     .action(async () => {
-      await withGlobalLock(() => removeUnavailableInteractive());
+      await runUnavailableCommand('remove', removeUnavailableInteractive, true);
     });
 
   command
     .command('list')
     .description('查看当前项目命中的平台缺失规则')
     .action(async () => {
-      await listUnavailableRules();
+      await runUnavailableCommand('list', listUnavailableRules, false);
     });
 
   return command;

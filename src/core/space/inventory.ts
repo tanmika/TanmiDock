@@ -12,6 +12,7 @@ import { createSpaceAmount } from './types.js';
 import type {
   CleanupCandidate,
   ProjectSpaceReport,
+  ProjectReferenceRepairTarget,
   SharingSpaceReport,
   SpaceAmount,
   SpaceIssue,
@@ -546,6 +547,8 @@ function appendReferenceMismatchIssues(
           kind: 'reference-mismatch',
           id: commit.id,
           platform,
+          projectHash: evidence.projectHash,
+          evidencePath: evidence.path,
           message:
             `真实链接未完整登记: project=${evidence.projectHash}, path=${evidence.path ?? 'unknown'}, ` +
             `dependencyRecorded=${dependencyRecorded}, storeReferenceRecorded=${storeReferenceRecorded}`,
@@ -559,7 +562,18 @@ export interface ProjectReferenceRepairResult {
   projectsUpdated: number;
   dependenciesAdded: number;
   storeReferencesAdded: number;
+  repairedTargets: ProjectReferenceRepairTarget[];
   details: string[];
+}
+
+function projectReferenceRepairTargetKey(target: ProjectReferenceRepairTarget): string {
+  return JSON.stringify([
+    target.id.libName,
+    target.id.commit,
+    target.platform,
+    target.projectHash,
+    target.evidencePath,
+  ]);
 }
 
 /**
@@ -568,13 +582,22 @@ export interface ProjectReferenceRepairResult {
  */
 export async function repairRecordedProjectReferences(
   registry: RegistryManager,
-  storePath: string
+  storePath: string,
+  targets: ProjectReferenceRepairTarget[]
 ): Promise<ProjectReferenceRepairResult> {
+  const authorizedTargets = new Map(
+    targets.map((target) => [projectReferenceRepairTargetKey(target), target])
+  );
+  debug(
+    `[space] 引用修复开始: store=${storePath}, authorizedTargets=${authorizedTargets.size}, ` +
+      `targets=${targets.map((target) => `${target.id.libName}/${target.id.commit}/${target.platform}/${target.projectHash}/${target.evidencePath}`).join('|') || 'none'}`
+  );
   const commits = [...groupRegistryEntries(registry, storePath, []).values()];
   await enrichProjectReferences(registry, commits, true);
   let projectsUpdated = 0;
   let dependenciesAdded = 0;
   let storeReferencesAdded = 0;
+  const repairedTargetKeys = new Set<string>();
   const details: string[] = [];
   const projects = registry.getRaw().projects;
   const protectedCommits = new Set(
@@ -605,10 +628,25 @@ export async function repairRecordedProjectReferences(
       for (const segment of commit.segments) {
         const platform = dependencyPlatformForSegment(commit, segment);
         if (!platform) continue;
-        const evidences = segment.referenceEvidence.filter(
-          (item) => item.source === 'symbolic-link' && item.projectHash === projectHash
-        );
+        const evidences = segment.referenceEvidence.filter((item) => {
+          if (item.source !== 'symbolic-link' || item.projectHash !== projectHash || !item.path) {
+            return false;
+          }
+          return authorizedTargets.has(projectReferenceRepairTargetKey({
+            id: commit.id,
+            platform,
+            projectHash: item.projectHash,
+            evidencePath: item.path,
+          }));
+        });
         for (const evidence of evidences) {
+          const targetKey = projectReferenceRepairTargetKey({
+            id: commit.id,
+            platform,
+            projectHash: evidence.projectHash,
+            evidencePath: evidence.path!,
+          });
+          let targetRepaired = false;
           const template = project.dependencies.find(
             (dependency) =>
               dependency.libName === commit.id.libName &&
@@ -627,6 +665,7 @@ export async function repairRecordedProjectReferences(
           if (!alreadyRecorded) {
             additions.push({ ...template, platform });
             dependenciesAdded++;
+            targetRepaired = true;
             details.push(
               `project=${projectHash}, lib=${template.libName}, commit=${template.commit}, ` +
                 `platform=${platform}, linkedPath=${template.linkedPath}`
@@ -637,7 +676,9 @@ export async function repairRecordedProjectReferences(
             if (!entry || entry.usedBy.includes(projectHash)) continue;
             registry.addStoreReference(storeKey, projectHash);
             storeReferencesAdded++;
+            targetRepaired = true;
           }
+          if (targetRepaired) repairedTargetKeys.add(targetKey);
         }
       }
     }
@@ -649,7 +690,20 @@ export async function repairRecordedProjectReferences(
     }
   }
 
-  return { projectsUpdated, dependenciesAdded, storeReferencesAdded, details };
+  debug(
+    `[space] 引用修复完成: authorizedTargets=${authorizedTargets.size}, ` +
+      `projectsUpdated=${projectsUpdated}, dependenciesAdded=${dependenciesAdded}, ` +
+      `storeReferencesAdded=${storeReferencesAdded}, repairedTargets=${repairedTargetKeys.size}`
+  );
+  return {
+    projectsUpdated,
+    dependenciesAdded,
+    storeReferencesAdded,
+    repairedTargets: targets.filter((target) =>
+      repairedTargetKeys.has(projectReferenceRepairTargetKey(target))
+    ),
+    details,
+  };
 }
 
 /**

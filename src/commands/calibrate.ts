@@ -1,7 +1,10 @@
 import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
 import * as config from '../core/config.js';
-import { getRegistry } from '../core/registry.js';
+import {
+  openRegistryReadOnly,
+  prepareRegistryForWrite,
+} from '../core/registry-lifecycle.js';
 import { SpaceService } from '../core/space/service.js';
 import type { SpaceCalibrationPlan } from '../core/space/types.js';
 import { formatSize } from '../utils/disk.js';
@@ -99,8 +102,14 @@ export async function calibrateStore(options: CalibrateOptions): Promise<void> {
     throw new Error('配置需要迁移；dry-run 不会修改配置，请先运行一次普通命令完成迁移');
   }
 
-  const registry = getRegistry();
-  await registry.load({ migrate: !options.dryRun });
+  const registry = options.dryRun
+    ? await openRegistryReadOnly({ command: 'calibrate-dry-run' })
+    : (
+        await prepareRegistryForWrite({
+          command: 'calibrate',
+          storeRoot: cfg.storePath,
+        })
+      ).registry;
   const service = new SpaceService(registry, cfg.storePath);
   const cleanupExecutor = service.createCleanupExecutor();
   if (!options.dryRun) {

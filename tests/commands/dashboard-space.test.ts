@@ -4,9 +4,9 @@ const mocks = vi.hoisted(() => ({
   configLoad: vi.fn().mockResolvedValue({ storePath: '/store', version: '1.2.0' }),
   checkConfigVersion: vi.fn().mockReturnValue('current'),
   registry: {
-    load: vi.fn().mockResolvedValue(undefined),
     listProjects: vi.fn().mockReturnValue([{ path: '/project' }]),
   },
+  openRegistryReadOnly: vi.fn(),
 }));
 
 vi.mock('../../src/core/config.js', () => ({
@@ -14,8 +14,8 @@ vi.mock('../../src/core/config.js', () => ({
   checkConfigVersion: mocks.checkConfigVersion,
 }));
 
-vi.mock('../../src/core/registry.js', () => ({
-  getRegistry: vi.fn(() => mocks.registry),
+vi.mock('../../src/core/registry-lifecycle.js', () => ({
+  openRegistryReadOnly: mocks.openRegistryReadOnly,
 }));
 
 vi.mock('../../src/core/space/service.js', () => ({
@@ -66,6 +66,7 @@ vi.mock('../../src/utils/update-check.js', () => ({
 describe('dashboard 统一空间摘要', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.openRegistryReadOnly.mockResolvedValue(mocks.registry);
   });
 
   it('展示实际占用、登记差异、共享收益和版本级引用数量', async () => {
@@ -76,11 +77,7 @@ describe('dashboard 统一空间摘要', () => {
 
     expect(mocks.configLoad).toHaveBeenCalledWith({ migrate: false });
 
-    expect(mocks.registry.load).toHaveBeenCalledWith({
-      migrate: false,
-      recoverStoreImports: false,
-      recoverProjectTransactions: false,
-    });
+    expect(mocks.openRegistryReadOnly).toHaveBeenCalledWith({ command: 'dashboard' });
 
     const output = log.mock.calls.map((call) => String(call[0])).join('\n');
     expect(output).toContain('实际占用');
@@ -108,7 +105,7 @@ describe('dashboard 统一空间摘要', () => {
   });
 
   it('只读加载遇到损坏事务日志时显示具体警告', async () => {
-    mocks.registry.load.mockRejectedValueOnce(
+    mocks.openRegistryReadOnly.mockRejectedValueOnce(
       new Error('事务日志损坏或不可安全恢复: /tmp/transaction.json: Unexpected end of JSON input')
     );
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});

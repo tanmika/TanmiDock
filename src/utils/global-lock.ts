@@ -11,6 +11,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { getConfigDir } from '../core/platform.js';
 import * as logger from './logger.js';
+import { CommandFailure, EXIT_CODES } from './exit-codes.js';
 
 const LOCK_FILE = 'tanmi-dock.lock';
 const LOCK_STALE_MS = 30000;
@@ -271,10 +272,12 @@ export async function withGlobalLock<T>(fn: () => Promise<T>): Promise<T> {
   const acquired = await acquireGlobalLock();
   if (!acquired) {
     const holderInfo = await getLockHolderInfo();
-    throw new Error(
-      `另一个 tanmi-dock 命令正在执行${holderInfo}，请稍后重试\n` +
-        `[hint] 异常终止的锁会在 ${LOCK_STALE_MS / 1000} 秒后自动过期`
-    );
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.LOCK_HELD,
+      message:
+        `另一个 tanmi-dock 命令正在执行${holderInfo}，请稍后重试\n` +
+        `[hint] 异常终止的锁会在 ${LOCK_STALE_MS / 1000} 秒后自动过期`,
+    });
   }
   try {
     return await fn();

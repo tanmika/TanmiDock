@@ -16,6 +16,11 @@ import type {
   SpaceAmount,
 } from './types.js';
 
+export interface PreparedCleanupExecution {
+  readonly plan: CleanupPlan;
+  readonly journal: CleanupJournal;
+}
+
 function sumReleased(amounts: SpaceAmount[]): SpaceAmount {
   const bytes = amounts.reduce((sum, amount) => sum + amount.bytes, 0);
   const quality = amounts.some((amount) => amount.quality === 'partial')
@@ -25,6 +30,46 @@ function sumReleased(amounts: SpaceAmount[]): SpaceAmount {
       : 'exact';
   const basis = amounts.every((amount) => amount.basis === 'allocated') ? 'allocated' : 'logical';
   return createSpaceAmount(bytes, basis, quality);
+}
+
+function preparedPlanMatchesJournal(
+  plan: CleanupPlan,
+  journal: CleanupJournal
+): boolean {
+  const data = journal.getData();
+  if (
+    data.planId !== plan.id ||
+    path.resolve(data.storePath) !== path.resolve(plan.storePath) ||
+    data.reason !== plan.reason ||
+    data.allowUnknownIntegrityVersion !== plan.allowUnknownIntegrityVersion ||
+    data.groups.length !== plan.groups.length
+  ) {
+    return false;
+  }
+  return plan.groups.every((group, index) => {
+    const recorded = data.groups[index];
+    return (
+      recorded.id.libName === group.id.libName &&
+      recorded.id.commit === group.id.commit &&
+      recorded.platform === group.platform &&
+      (recorded.targetPath === undefined
+        ? group.targetPath === undefined
+        : group.targetPath !== undefined &&
+          path.resolve(recorded.targetPath) === path.resolve(group.targetPath)) &&
+      recorded.libraryKey === group.libraryKey &&
+      recorded.deleteKind === group.deleteKind &&
+      recorded.requireUnreferenced === group.requireUnreferenced &&
+      recorded.expectedRelease !== undefined &&
+      recorded.expectedRelease.bytes === group.expectedRelease.bytes &&
+      recorded.expectedRelease.basis === group.expectedRelease.basis &&
+      recorded.expectedRelease.quality === group.expectedRelease.quality &&
+      recorded.expectedRelease.observedAt === group.expectedRelease.observedAt &&
+      recorded.expectedRelease.capturedAt === group.expectedRelease.capturedAt &&
+      recorded.expectedRelease.reason === group.expectedRelease.reason &&
+      recorded.storeKeys.length === group.storeKeys.length &&
+      recorded.storeKeys.every((storeKey, keyIndex) => storeKey === group.storeKeys[keyIndex])
+    );
+  });
 }
 
 async function removeEmptyLibraryDirectory(storePath: string, libName: string): Promise<void> {
@@ -209,14 +254,50 @@ export class CleanupExecutor {
     };
   }
 
+  /** 在任何 Store 删除前持久化完整清理意图。 */
+  async prepare(
+    plan: CleanupPlan,
+    options: { deferredUntilProjectReferencesRemoved?: boolean } = {}
+  ): Promise<PreparedCleanupExecution> {
+    const journal = await CleanupJournal.create(plan, this.options.journalDir, options);
+    debug(
+      `[space] 清理计划已持久化: plan=${plan.id}, reason=${plan.reason}, ` +
+        `groups=${plan.groups.length}, ` +
+        `deferredUntilProjectReferencesRemoved=${options.deferredUntilProjectReferencesRemoved === true}`
+    );
+    return { plan, journal };
+  }
+
+  /** 项目事务回滚后取消尚未开始的清理计划。 */
+  async discardPrepared(prepared: PreparedCleanupExecution): Promise<void> {
+    const data = prepared.journal.getData();
+    if (data.groups.some((group) => group.state !== 'prepared')) {
+      throw new Error(`清理计划已经开始执行，拒绝取消: ${data.planId}`);
+    }
+    await prepared.journal.complete();
+    debug(`[space] 未执行清理计划已取消: plan=${data.planId}, state=discarded`);
+  }
+
   async execute(
     plan: CleanupPlan,
     executionOptions?: CleanupExecutionOptions
   ): Promise<CleanupExecutionResult> {
+    const prepared = await this.prepare(plan);
+    return this.executePrepared(prepared, executionOptions);
+  }
+
+  /** 执行已经持久化的清理计划，调用时不会创建第二份日志。 */
+  async executePrepared(
+    prepared: PreparedCleanupExecution,
+    executionOptions?: CleanupExecutionOptions
+  ): Promise<CleanupExecutionResult> {
+    const { plan, journal } = prepared;
+    if (!preparedPlanMatchesJournal(plan, journal)) {
+      throw new Error(`清理计划与持久日志不一致: ${plan.id}`);
+    }
     debug(
       `[space] 清理执行开始: plan=${plan.id}, reason=${plan.reason}, store=${plan.storePath}, groups=${plan.groups.length}, expected=${plan.expectedRelease.bytes}`
     );
-    const journal = await CleanupJournal.create(plan, this.options.journalDir);
     const succeeded: CleanupGroupResult[] = [];
     const failed: CleanupExecutionResult['failed'] = [];
 
@@ -359,13 +440,84 @@ export class CleanupExecutor {
         }
         if (group.state === 'registrySaved' || group.state === 'failed') continue;
         if (group.state === 'prepared') {
-          await journal.updateGroup(group.index, 'failed', '恢复时清理尚未开始，保留注册记录');
-          warn(
-            `[space] 清理恢复保留未执行组: plan=${data.planId}, index=${group.index}, ` +
-              `lib=${group.id.libName}, commit=${group.id.commit}, ` +
-              `platform=${group.platform ?? 'all'}, state=prepared, action=keep-registry`
+          const storeKeys = new Set(group.storeKeys);
+          const referencingProjects = this.registry.listProjects().filter(
+            (project) =>
+              project.dependencies.some(
+                (dependency) =>
+                  dependency.libName === group.id.libName &&
+                  dependency.commit === group.id.commit
+              ) ||
+              project.implicitStoreReferences?.some((reference) =>
+                reference.storeKeys.some((storeKey) => storeKeys.has(storeKey))
+              )
           );
-          continue;
+          if (
+            !data.deferredUntilProjectReferencesRemoved ||
+            referencingProjects.length > 0
+          ) {
+            await journal.updateGroup(
+              group.index,
+              'failed',
+              data.deferredUntilProjectReferencesRemoved
+                ? `项目提交未完成或仍有引用: ${referencingProjects.map((project) => project.path).join(',')}`
+                : '恢复时清理尚未开始，保留注册记录'
+            );
+            warn(
+              `[space] 清理恢复保留未执行组: plan=${data.planId}, index=${group.index}, ` +
+                `lib=${group.id.libName}, commit=${group.id.commit}, ` +
+                `platform=${group.platform ?? 'all'}, state=prepared, ` +
+                `projects=${referencingProjects.map((project) => project.path).join(',') || 'none'}, ` +
+                `action=keep-registry`
+            );
+            continue;
+          }
+          if (
+            group.deleteKind === undefined ||
+            group.requireUnreferenced === undefined ||
+            group.expectedRelease === undefined
+          ) {
+            await journal.updateGroup(
+              group.index,
+              'failed',
+              '清理日志缺少完整删除条件，保留 Store 与登记'
+            );
+            warn(
+              `[space] 清理恢复缺少删除条件: plan=${data.planId}, index=${group.index}, ` +
+                `lib=${group.id.libName}, commit=${group.id.commit}, ` +
+                `platform=${group.platform ?? 'all'}, state=prepared, action=keep-store-and-registry`
+            );
+            continue;
+          }
+          await this.validateGroup(
+            {
+              id: data.planId,
+              storePath: data.storePath,
+              reason: data.reason,
+              allowUnknownIntegrityVersion: data.allowUnknownIntegrityVersion === true,
+              createdAt: data.createdAt,
+              groups: [],
+              expectedRelease: group.expectedRelease,
+              warnings: [],
+            },
+            {
+              id: group.id,
+              deleteKind: group.deleteKind,
+              platform: group.platform,
+              targetPath: group.targetPath,
+              storeKeys: group.storeKeys,
+              libraryKey: group.libraryKey,
+              expectedRelease: group.expectedRelease,
+              requireUnreferenced: group.requireUnreferenced,
+              preconditions: [],
+            }
+          );
+          await journal.updateGroup(group.index, 'deleting');
+          debug(
+            `[space] 清理恢复确认项目提交: plan=${data.planId}, index=${group.index}, ` +
+              `lib=${group.id.libName}, commit=${group.id.commit}, ` +
+              `platform=${group.platform ?? 'all'}, state=deleting, projects=none`
+          );
         }
         const verificationPath =
           group.targetPath ?? this.registryOnlyPhysicalPath(group.id, group.platform);

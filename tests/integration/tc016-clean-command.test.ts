@@ -16,6 +16,8 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import path from 'path';
 import fs from 'fs/promises';
 import { CleanupExecutor } from '../../src/core/space/cleanup-executor.js';
+import { createCleanCommand } from '../../src/commands/clean.js';
+import { resetRegistry } from '../../src/core/registry.js';
 import {
   createTestEnv,
   createMockStoreDataV2,
@@ -363,8 +365,9 @@ describe('TC-016: clean 命令测试', () => {
   });
 
   describe('S-5.2.3: --dry-run 模式', () => {
-    it('should not delete anything in dry-run mode', async () => {
+    it('should not acquire the write lock or change data in dry-run mode', async () => {
       env = await createTestEnv();
+      resetRegistry();
       const recoverSpy = vi.spyOn(CleanupExecutor.prototype, 'recoverPending');
 
       const libName = 'libDryRun';
@@ -377,11 +380,17 @@ describe('TC-016: clean 命令测试', () => {
         platforms: ['macOS'],
         referencedBy: [],
       });
+      const registryBefore = await fs.readFile(path.join(env.homeDir, 'registry.json'), 'utf-8');
 
-      // 调用 clean 命令（dry-run 模式）
-      await runCommand('clean', { dryRun: true, force: true }, env);
+      // 从真实命令入口执行，覆盖 dry-run 的锁分支。
+      await createCleanCommand().parseAsync(['--dry-run', '--force'], { from: 'user' });
 
       expect(recoverSpy).not.toHaveBeenCalled();
+      await expect(fs.access(path.join(env.homeDir, 'tanmi-dock.lock'))).rejects.toThrow();
+      await expect(fs.access(path.join(env.homeDir, 'transactions'))).rejects.toThrow();
+      await expect(fs.access(path.join(env.homeDir, 'space-cleanups'))).rejects.toThrow();
+      await expect(fs.readFile(path.join(env.homeDir, 'registry.json'), 'utf-8'))
+        .resolves.toBe(registryBefore);
 
       // 验证库未被删除
       await verifyCleanResult(env, {

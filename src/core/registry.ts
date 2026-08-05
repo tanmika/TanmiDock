@@ -3,12 +3,11 @@
  * 注册表文件位置: ~/.tanmi-dock/registry.json
  */
 import fs from 'fs/promises';
-import path from 'path';
 import crypto from 'crypto';
 import { GENERAL_PLATFORM, getRegistryPath, SHARED_PLATFORM } from './platform.js';
-import { ensureConfigDir, getStorePath } from './config.js';
+import { ensureConfigDir } from './config.js';
 import { withFileLock } from '../utils/lock.js';
-import { getDirSize, isPathMissingError } from '../utils/fs-utils.js';
+import { isPathMissingError } from '../utils/fs-utils.js';
 import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import * as logger from '../utils/logger.js';
 import type { Registry, ProjectInfo, LibraryInfo, StoreEntry } from '../types/index.js';
@@ -127,8 +126,6 @@ class RegistryManager {
   /** 最近一次成功读取或写入的磁盘状态，用于文件事务暂时移走 Registry 时继续校验。 */
   private persistedRegistry: Registry = structuredClone(EMPTY_REGISTRY);
   private loaded = false;
-  private migrationsApplied = false;
-  private storeImportsRecovered = false;
 
   private constructor() {}
 
@@ -307,45 +304,19 @@ class RegistryManager {
     return RegistryManager.instance;
   }
 
-  /**
-   * 加载注册表（支持懒加载，多次调用只加载一次）
-   */
-  async load(
-    options: {
-      migrate?: boolean;
-      recoverStoreImports?: boolean;
-      recoverProjectTransactions?: boolean;
-    } = {}
-  ): Promise<void> {
-    const shouldMigrate = options.migrate !== false;
-    const shouldRecoverStoreImports = options.recoverStoreImports ?? shouldMigrate;
-    const shouldRecoverProjectTransactions = options.recoverProjectTransactions ?? shouldMigrate;
-    // 只读加载后，同一进程中的后续普通命令仍需补做迁移。
-    if (this.loaded) {
-      if (shouldRecoverStoreImports && !this.storeImportsRecovered) {
-        await this.recoverStoreImports();
-      }
-      if (shouldMigrate && !this.migrationsApplied) {
-        await this.migrateReferences();
-        await this.migrateSharedStores();
-        this.migrationsApplied = true;
-      }
-      return;
-    }
-
-    const { Transaction } = await import('./transaction.js');
-    if (shouldRecoverProjectTransactions) {
-      const recovered = await Transaction.recoverPendingTransactions();
-      logger.debug(`[registry] 项目事务前置恢复完成: recovered=${recovered}`);
-    } else {
-      await Transaction.assertNoPendingTransactions();
-    }
-
+  /** 读取并解析完整 Registry，成功后一次更新全部运行时状态。 */
+  private async readAndCommitRegistry(mode: 'load' | 'reload'): Promise<void> {
+    const registryPath = getRegistryPath();
+    logger.debug(
+      `[registry] Registry 读取开始: mode=${mode}, path=${registryPath}, ` +
+        `loadedBefore=${this.loaded}`
+    );
+    let nextRegistry: Registry;
+    let fileState: 'present' | 'missing' = 'present';
     try {
-      const registryPath = getRegistryPath();
       const content = await fs.readFile(registryPath, 'utf-8');
       const parsed = validateRegistryDocument(JSON.parse(content) as unknown);
-      this.registry = {
+      nextRegistry = {
         ...EMPTY_REGISTRY,
         ...parsed,
         projects: parsed.projects ?? {},
@@ -355,248 +326,40 @@ class RegistryManager {
       };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        this.registry = structuredClone(EMPTY_REGISTRY);
+        fileState = 'missing';
+        nextRegistry = structuredClone(EMPTY_REGISTRY);
       } else {
         logger.error(
-          `[registry] Registry 加载失败，原文件保持不变: path=${getRegistryPath()}, message=${(err as Error).message}`
+          `[registry] Registry 读取失败，内存状态保持不变: mode=${mode}, path=${registryPath}, ` +
+            `stage=read-or-parse, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+            `message=${(err as Error).message}, loadedAfter=${this.loaded}`
         );
         throw new Error(`Registry 无法安全加载: ${(err as Error).message}`);
       }
     }
-    // 标记为已加载，这样 migration 中调用的方法可以正常工作
+
+    this.registry = structuredClone(nextRegistry);
+    this.persistedRegistry = structuredClone(nextRegistry);
     this.loaded = true;
-    this.persistedRegistry = structuredClone(this.registry);
-    if (shouldRecoverStoreImports) {
-      await this.recoverStoreImports();
-    }
-    // 自动迁移旧版引用数据（如果有需要迁移的数据，会立即保存）
-    if (shouldMigrate) {
-      await this.migrateReferences();
-      // 迁移 _shared 目录到 StoreEntry（为现有平台库补充 _shared 记录）
-      await this.migrateSharedStores();
-      this.migrationsApplied = true;
-    }
+    logger.debug(
+      `[registry] Registry 读取完成: mode=${mode}, path=${registryPath}, file=${fileState}, ` +
+        `projects=${Object.keys(nextRegistry.projects).length}, ` +
+        `stores=${Object.keys(nextRegistry.stores).length}, loadedAfter=true`
+    );
   }
 
-  /**
-   * 解析 libKey 为 libName 和 commit
-   * 使用安全的方式处理可能包含冒号的 libName
-   */
-  private parseLibraryKey(libKey: string): { libName: string; commit: string } | null {
-    const colonIndex = libKey.lastIndexOf(':');
-    if (colonIndex === -1) return null;
-    return {
-      libName: libKey.slice(0, colonIndex),
-      commit: libKey.slice(colonIndex + 1),
-    };
-  }
-
-  /**
-   * 迁移 LibraryInfo.referencedBy 到 StoreEntry.usedBy
-   * 用于旧版数据兼容，迁移后立即保存避免数据丢失
-   * 只迁移有效的引用（项目存在且路径有效）
-   */
-  private async migrateReferences(): Promise<void> {
-    let migrated = false;
-
-    for (const [libKey, lib] of Object.entries(this.registry.libraries)) {
-      if (!lib.referencedBy || lib.referencedBy.length === 0) continue;
-
-      const parsed = this.parseLibraryKey(libKey);
-      if (!parsed) continue;
-
-      const { libName, commit } = parsed;
-      const storeKeys = this.getLibraryStoreKeys(libName, commit);
-
-      const unknownIntegrity = findUnknownIntegrityStores(this, libName, commit);
-      if (unknownIntegrity.length > 0) {
-        logger.debug(
-          `[registry] 引用迁移跳过未知完整性版本: lib=${libName}, commit=${commit}, ` +
-            `entries=${unknownIntegrity
-              .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
-              .join(',')}, action=keep-registry`
-        );
-        continue;
-      }
-
-      // 保护：如果没有对应的 StoreEntry，保留 referencedBy 数据避免丢失
-      if (storeKeys.length === 0) {
-        // 无法迁移，保留原数据（可能是孤立的 LibraryInfo，会被 clean 命令处理）
-        continue;
-      }
-
-      // 只迁移有效的引用（项目存在）
-      const validRefs: string[] = [];
-      for (const projectHash of lib.referencedBy) {
-        const project = this.registry.projects[projectHash];
-        if (project) {
-          validRefs.push(projectHash);
-        }
-      }
-
-      // 迁移到对应的 StoreEntry
-      for (const storeKey of storeKeys) {
-        const store = this.registry.stores[storeKey];
-        if (store) {
-          for (const projectHash of validRefs) {
-            if (!store.usedBy.includes(projectHash)) {
-              store.usedBy.push(projectHash);
-              migrated = true;
-            }
-          }
-          // 如果有引用，清除 unlinkedAt
-          if (store.usedBy.length > 0) {
-            delete store.unlinkedAt;
-          }
-        }
-      }
-
-      // 迁移成功后清空旧数据
-      lib.referencedBy = [];
-    }
-
-    // 迁移后立即保存，避免重复迁移
-    if (migrated) {
-      await this.save();
-    }
-  }
-
-  /**
-   * 迁移 _shared 目录到 StoreEntry
-   * 为现有的平台库补充 _shared 记录，解决空间统计不准确的问题
-   * 只处理有平台 StoreEntry 但没有 _shared StoreEntry 的库
-   */
-  private async migrateSharedStores(): Promise<void> {
-    const storePath = await getStorePath();
-    if (!storePath) return;
-    if (!this.registry.stores) return;
-
-    // 收集所有需要检查的 libName:commit 组合
-    const libCommitPairs = new Set<string>();
-    for (const storeKey of Object.keys(this.registry.stores)) {
-      // 解析 storeKey: libName:commit:platform
-      const lastColon = storeKey.lastIndexOf(':');
-      if (lastColon === -1) continue;
-      const platform = storeKey.slice(lastColon + 1);
-      // 跳过 _shared 和 general（general 库不需要 _shared）
-      if (platform === SHARED_PLATFORM || platform === 'general') continue;
-      const libCommit = storeKey.slice(0, lastColon);
-      libCommitPairs.add(libCommit);
-    }
-
-    let migrated = false;
-    for (const libCommit of libCommitPairs) {
-      const sharedKey = `${libCommit}:${SHARED_PLATFORM}`;
-      // 如果已有 _shared 记录，跳过
-      if (this.registry.stores[sharedKey]) continue;
-
-      // 解析 libName 和 commit
-      const colonIndex = libCommit.lastIndexOf(':');
-      if (colonIndex === -1) continue;
-      const libName = libCommit.slice(0, colonIndex);
-      const commit = libCommit.slice(colonIndex + 1);
-      const unknownIntegrity = findUnknownIntegrityStores(this, libName, commit);
-      if (unknownIntegrity.length > 0) {
-        logger.debug(
-          `[registry] shared 迁移跳过未知完整性版本: lib=${libName}, commit=${commit}, ` +
-            `entries=${unknownIntegrity
-              .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
-              .join(',')}, action=keep-registry`
-        );
-        continue;
-      }
-
-      // 检查磁盘上是否存在 _shared 目录
-      const sharedPath = path.join(storePath, libName, commit, '_shared');
-      try {
-        const stat = await fs.stat(sharedPath);
-        if (!stat.isDirectory()) continue;
-
-        // 检查目录是否有内容
-        const entries = await fs.readdir(sharedPath);
-        if (entries.length === 0) continue;
-
-        // 计算大小并创建 StoreEntry
-        const sharedSize = await getDirSize(sharedPath);
-
-        // 从已有的平台 StoreEntry 获取元数据
-        const platformKeys = this.getLibraryStoreKeys(libName, commit);
-        const firstPlatformEntry =
-          platformKeys.length > 0 ? this.registry.stores[platformKeys[0]] : null;
-
-        const now = new Date().toISOString();
-        this.registry.stores[sharedKey] = {
-          libName,
-          commit,
-          platform: SHARED_PLATFORM,
-          branch: firstPlatformEntry?.branch ?? '',
-          url: firstPlatformEntry?.url ?? '',
-          size: sharedSize,
-          usedBy: [], // _shared 不追踪引用，跟随平台
-          createdAt: firstPlatformEntry?.createdAt ?? now,
-          lastAccess: now,
-        };
-
-        const existingLibrary = this.registry.libraries[this.getLibraryKey(libName, commit)];
-        this.reconcileLibraryFromStores({
-          libName,
-          commit,
-          branch: existingLibrary?.branch || firstPlatformEntry?.branch || '',
-          url: existingLibrary?.url || firstPlatformEntry?.url || '',
-          createdAt: existingLibrary?.createdAt ?? firstPlatformEntry?.createdAt ?? now,
-          lastAccess: existingLibrary?.lastAccess ?? firstPlatformEntry?.lastAccess ?? now,
-        });
-
-        migrated = true;
-        logger.debug(
-          `[registry] shared 迁移完成: lib=${libName}, commit=${commit}, ` +
-            `sharedSize=${sharedSize}, action=register-and-reconcile-library`
-        );
-      } catch (err) {
-        if (isPathMissingError(err)) {
-          logger.debug(
-            `[registry] shared 迁移跳过缺失目录: lib=${libName}, commit=${commit}, ` +
-              `path=${sharedPath}, code=${(err as NodeJS.ErrnoException).code ?? 'ENOENT'}, ` +
-              'action=keep-registry'
-          );
-          continue;
-        }
-        logger.error(
-          `[registry] shared 迁移访问失败: lib=${libName}, commit=${commit}, ` +
-            `path=${sharedPath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
-            `message=${(err as Error).message}, action=stop-before-registry-save`
-        );
-        throw err;
-      }
-    }
-
-    if (migrated) {
-      await this.save();
-      logger.debug('_shared 迁移完成');
-    }
-  }
-
-  /**
-   * 强制重新加载（用于需要刷新数据的场景）
-   */
-  async reload(): Promise<void> {
-    this.loaded = false;
-    this.migrationsApplied = false;
-    this.storeImportsRecovered = false;
-    await this.load();
-  }
-
-  /** 所有正常读写命令在扫描 Store 前统一完成中断导入的前向恢复。 */
-  private async recoverStoreImports(): Promise<void> {
-    const storePath = await getStorePath();
-    if (!storePath) {
-      this.storeImportsRecovered = true;
+  /** 懒加载 Registry 文件；只读取、解析和更新内存状态。 */
+  async load(): Promise<void> {
+    if (this.loaded) {
+      logger.debug('[registry] Registry 读取跳过: mode=load, reason=already-loaded');
       return;
     }
-    const { StoreImportService } = await import('./store-import.js');
-    const recovered = await StoreImportService.recoverPending(this, storePath);
-    this.storeImportsRecovered = true;
-    logger.debug(`[registry] Store 导入恢复完成: recovered=${recovered}, store=${storePath}`);
+    await this.readAndCommitRegistry('load');
+  }
+
+  /** 强制重新读取 Registry 文件；只读取、解析和更新内存状态。 */
+  async reload(): Promise<void> {
+    await this.readAndCommitRegistry('reload');
   }
 
   /**
@@ -643,23 +406,51 @@ class RegistryManager {
    * 避免保存失败时当前进程继续使用只修改了一半的 Registry。
    */
   async mutateAtomically(
-    mutator: (draft: Registry) => void,
+    mutator: (draft: Registry) => void | Promise<void>,
     options: RegistryMutationAuthorization = {}
   ): Promise<void> {
     this.ensureLoaded();
     const draft = structuredClone(this.registry);
-    mutator(draft);
-    this.prepareRegistryDraft(this.registry, draft, options);
+    logger.debug(
+      `[registry] 原子修改开始: projects=${Object.keys(draft.projects).length}, ` +
+        `stores=${Object.keys(draft.stores).length}, reason=${options.reason ?? 'ordinary'}`
+    );
+    try {
+      await mutator(draft);
+      this.prepareRegistryDraft(this.registry, draft, options);
+    } catch (err) {
+      logger.error(
+        `[registry] 原子修改草案失败，内存与磁盘状态保持不变: stage=mutator-or-validation, ` +
+          `message=${(err as Error).message}`
+      );
+      throw err;
+    }
+    if (JSON.stringify(draft) === JSON.stringify(this.persistedRegistry)) {
+      logger.debug('[registry] 原子修改完成: changed=false, save=skipped');
+      return;
+    }
 
     await ensureConfigDir();
     const registryPath = getRegistryPath();
-    await withFileLock(registryPath, async () => {
-      const diskRegistry = await this.readRegistryForMutation(registryPath);
-      this.assertDiskUnknownIntegrityPreserved(diskRegistry, draft, options);
-      await writeTextFileAtomic(registryPath, JSON.stringify(draft, null, 2));
-    });
+    try {
+      await withFileLock(registryPath, async () => {
+        const diskRegistry = await this.readRegistryForMutation(registryPath);
+        this.assertDiskUnknownIntegrityPreserved(diskRegistry, draft, options);
+        await writeTextFileAtomic(registryPath, JSON.stringify(draft, null, 2));
+      });
+    } catch (err) {
+      logger.error(
+        `[registry] 原子修改保存失败，内存状态保持不变: stage=save, path=${registryPath}, ` +
+          `message=${(err as Error).message}`
+      );
+      throw err;
+    }
     this.registry = draft;
     this.persistedRegistry = structuredClone(draft);
+    logger.debug(
+      `[registry] 原子修改完成: changed=true, save=committed, ` +
+        `projects=${Object.keys(draft.projects).length}, stores=${Object.keys(draft.stores).length}`
+    );
   }
 
   /**

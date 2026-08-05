@@ -224,14 +224,41 @@ const registry = getRegistry();
 await registry.load();
 ```
 
+`getRegistry()` 只返回进程内单例。调用方应根据命令性质，通过下述 Registry 生命周期接口完成打开或写入准备。
+
 ### RegistryManager 类
 
 #### 加载/保存
 
 ```typescript
-await registry.load();   // 加载注册表
-await registry.save();   // 保存注册表（带文件锁）
+await registry.load();   // 首次读取；已经加载时保持当前内存状态
+await registry.reload(); // 强制从文件重新读取
+await registry.save();   // 保存当前内存状态（带文件锁）
 ```
+
+`load()` 和 `reload()` 均为纯读取接口，不执行项目事务恢复、Store 变更恢复或历史登记迁移。读取、解析或校验失败时，当前内存状态保持不变。
+
+#### 命令生命周期
+
+```typescript
+const registry = await openRegistryReadOnly({ command: 'status' });
+
+const preparation = await prepareRegistryForWrite({
+  command: 'link',
+  storeRoot,
+});
+```
+
+`openRegistryReadOnly()` 先检查待恢复项目事务，再读取 Registry；整个过程不修改项目、Store、Registry 或事务日志。
+
+`prepareRegistryForWrite()` 必须在全局锁内调用，并固定执行以下顺序：
+
+1. 恢复项目事务。
+2. 强制重新读取 Registry。
+3. 恢复 Store 变更。
+4. 执行历史 Registry 迁移。
+
+任一步骤失败后，后续步骤不会执行。空间清理日志仍由使用空间能力的命令自行恢复，Store 目录迁移仍由 `migrate` 命令负责。
 
 #### 项目管理
 

@@ -23,6 +23,8 @@ import { getDirectoryIntegrity } from '../../src/utils/fs-utils.js';
 import { Transaction } from '../../src/core/transaction.js';
 import RegistryManager, { getRegistry, resetRegistry } from '../../src/core/registry.js';
 import { SpaceService } from '../../src/core/space/service.js';
+import { CleanupExecutor } from '../../src/core/space/cleanup-executor.js';
+import { createSpaceAmount } from '../../src/core/space/types.js';
 import { StoreImportService } from '../../src/core/store-import.js';
 import { ProgressTracker } from '../../src/utils/progress.js';
 import {
@@ -39,6 +41,14 @@ import {
   type TestEnv,
 } from './setup.js';
 import { isSymlink, readLink } from '../../src/core/linker.js';
+import { CommandFailure, EXIT_CODES } from '../../src/utils/exit-codes.js';
+import { createLinkCommand } from '../../src/commands/link.js';
+import * as prompt from '../../src/utils/prompt.js';
+import {
+  acquireGlobalLock,
+  isGlobalLocked,
+  releaseGlobalLock,
+} from '../../src/utils/global-lock.js';
 
 /**
  * 创建测试项目结构
@@ -180,6 +190,34 @@ async function createLocalCodepacLibrary(
   }
 }
 
+async function prepareCapacityCleanupScenario(env: TestEnv): Promise<void> {
+  await createTestProject(env, []);
+  await createMockStoreDataV2(env, {
+    libName: 'libCapacityCleanup',
+    commit: 'capacitycleanup123456789012345678901',
+    platforms: ['macOS'],
+  });
+  const configPath = path.join(env.homeDir, 'config.json');
+  const runtimeConfig = JSON.parse(
+    await fs.readFile(configPath, 'utf-8')
+  ) as Record<string, unknown>;
+  runtimeConfig.cleanStrategy = 'capacity';
+  runtimeConfig.unreferencedThreshold = 1;
+  await fs.writeFile(configPath, JSON.stringify(runtimeConfig, null, 2), 'utf-8');
+}
+
+function forceInteractiveStdout(): () => void {
+  const descriptor = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+  return () => {
+    if (descriptor) {
+      Object.defineProperty(process.stdout, 'isTTY', descriptor);
+    } else {
+      delete (process.stdout as NodeJS.WriteStream & { isTTY?: boolean }).isTTY;
+    }
+  };
+}
+
 describe('TC-017: link 命令测试', () => {
   let env: TestEnv | null = null;
 
@@ -191,9 +229,332 @@ describe('TC-017: link 命令测试', () => {
     }
   });
 
+  it('命令入口在锁内失败时只输出一次最终错误并释放全局锁', async () => {
+    env = await createTestEnv();
+    process.env.TANMI_DOCK_HOME = env.homeDir;
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    const previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+
+    try {
+      await createLinkCommand().parseAsync([env.projectDir], { from: 'user' });
+
+      expect(errorSpy).toHaveBeenCalledOnce();
+      expect(errorSpy).toHaveBeenCalledWith('非交互模式下必须使用 -p 指定平台');
+      expect(process.exitCode).toBe(EXIT_CODES.MISUSE);
+      await expect(isGlobalLocked()).resolves.toBe(false);
+    } finally {
+      process.exitCode = previousExitCode;
+    }
+  });
+
+  it('命令入口在未初始化时设置 NOT_INITIALIZED 且不终止进程', async () => {
+    env = await createTestEnv();
+    await fs.rm(path.join(env.homeDir, 'config.json'));
+    const exitSpy = vi.spyOn(process, 'exit');
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    const previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+
+    try {
+      await createLinkCommand().parseAsync([env.projectDir, '-p', 'mac'], { from: 'user' });
+
+      expect(exitSpy).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledOnce();
+      expect(process.exitCode).toBe(EXIT_CODES.NOT_INITIALIZED);
+      await expect(isGlobalLocked()).resolves.toBe(false);
+    } finally {
+      process.exitCode = previousExitCode;
+    }
+  });
+
+  it('命令入口将锁竞争映射为 LOCK_HELD 且不释放其他进程持有的锁', async () => {
+    env = await createTestEnv();
+    expect(await acquireGlobalLock()).toBe(true);
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    const previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+
+    try {
+      await createLinkCommand().parseAsync([env.projectDir, '-p', 'mac'], { from: 'user' });
+
+      expect(errorSpy).toHaveBeenCalledOnce();
+      expect(process.exitCode).toBe(EXIT_CODES.LOCK_HELD);
+      await expect(isGlobalLocked()).resolves.toBe(true);
+    } finally {
+      await releaseGlobalLock();
+      process.exitCode = previousExitCode;
+    }
+    await expect(isGlobalLocked()).resolves.toBe(false);
+  });
+
+  describe('命令错误传播', () => {
+    it('should return MISUSE without terminating the process when platform is missing', async () => {
+      env = await createTestEnv();
+      const exitSpy = vi.spyOn(process, 'exit');
+      const debugSpy = vi.spyOn(logger, 'debug');
+
+      const failure = await runCommand(
+        'link',
+        { yes: true, download: false },
+        env,
+        env.projectDir
+      ).catch((err: unknown) => err);
+
+      expect(failure).toBeInstanceOf(CommandFailure);
+      expect(failure).toMatchObject({ exitCode: EXIT_CODES.MISUSE });
+      expect(exitSpy).not.toHaveBeenCalled();
+      expect(
+        debugSpy.mock.calls.some(
+          ([message]) =>
+            String(message).includes('命令执行开始') &&
+            String(message).includes(`inputProject=${env?.projectDir}`) &&
+            String(message).includes('platforms=interactive')
+        )
+      ).toBe(true);
+      expect(
+        debugSpy.mock.calls.some(
+          ([message]) =>
+            String(message).includes('命令执行失败') &&
+            String(message).includes('stage=select-platforms') &&
+            String(message).includes('failedOperation=resolve-requested-platforms') &&
+            String(message).includes(`finalExitCode=${EXIT_CODES.MISUSE}`)
+        )
+      ).toBe(true);
+    });
+
+    it('should roll back when deep configuration parsing fails after transaction start', async () => {
+      env = await createTestEnv();
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(path.join(thirdPartyDir, 'codepac-dep.json'), '{ invalid json', 'utf-8');
+      const rollbackSpy = vi.spyOn(Transaction.prototype, 'rollback');
+      const storeRecoverySpy = vi.spyOn(StoreImportService, 'recoverPending');
+      const debugSpy = vi.spyOn(logger, 'debug');
+
+      const failure = await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      ).catch((err: unknown) => err);
+
+      expect(failure).toBeInstanceOf(CommandFailure);
+      expect(failure).toMatchObject({ exitCode: EXIT_CODES.DATAERR });
+      expect(rollbackSpy).toHaveBeenCalledTimes(1);
+      expect(storeRecoverySpy).toHaveBeenCalled();
+      expect(
+        debugSpy.mock.calls.some(
+          ([message]) =>
+            String(message).includes('stage=parsing-scope') &&
+            String(message).includes('failedOperation=parse-dependencies:主项目') &&
+            String(message).includes('projectRegistryState=unchanged') &&
+            String(message).includes('rollback=completed')
+        )
+      ).toBe(true);
+      const registry = await loadRegistry(env);
+      expect(registry.projects).toEqual({});
+      const remainingTransactions = await fs
+        .readdir(path.join(env.homeDir, 'transactions'))
+        .catch(() => []);
+      expect(remainingTransactions).toEqual([]);
+    });
+
+    it('should report an incomplete rollback summary once', async () => {
+      env = await createTestEnv();
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(path.join(thirdPartyDir, 'codepac-dep.json'), '{ invalid json', 'utf-8');
+      vi.spyOn(Transaction.prototype, 'rollback').mockResolvedValue([
+        'simulated rollback failure',
+      ]);
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+
+      const failure = await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      ).catch((err: unknown) => err);
+
+      expect(failure).toMatchObject({ exitCode: EXIT_CODES.DATAERR });
+      expect(
+        errorSpy.mock.calls.filter(([message]) =>
+          String(message).startsWith('事务回滚未完成:')
+        )
+      ).toHaveLength(1);
+    });
+
+    it('should preserve old and duplicate project registrations when failure occurs after Store import', async () => {
+      env = await createTestEnv();
+      const libName = 'libImportedBeforeProjectFailure';
+      const commit = 'importedbeforeprojectfailure12345678901234';
+      const configPath = await createTestProject(env, [
+        { libName, commit, createLocal: true, localPlatforms: ['macOS'] },
+      ]);
+      const thirdPartyPath = path.dirname(configPath);
+      const duplicateProjectPath = path.join(env.tempDir, 'duplicate-project-record');
+      await fs.mkdir(duplicateProjectPath, { recursive: true });
+      const oldProjectHash = hashPath(thirdPartyPath);
+      const duplicateProjectHash = hashPath(duplicateProjectPath);
+      const registry = await loadRegistry(env);
+      registry.projects[oldProjectHash] = {
+        path: thirdPartyPath,
+        configPath: 'codepac-dep.json',
+        lastLinked: '2026-08-01T00:00:00.000Z',
+        platforms: ['macOS'],
+        dependencies: [],
+      };
+      registry.projects[duplicateProjectHash] = {
+        path: duplicateProjectPath,
+        configPath: path.relative(duplicateProjectPath, configPath),
+        lastLinked: '2026-08-02T00:00:00.000Z',
+        platforms: ['macOS'],
+        dependencies: [],
+      };
+      await saveRegistry(env, registry);
+      const projectsBefore = (await loadRegistry(env)).projects;
+      const prepareFileSnapshot = Transaction.prototype.prepareFileSnapshot;
+      vi.spyOn(Transaction.prototype, 'prepareFileSnapshot').mockImplementation(
+        async function (target, source) {
+          if (target === path.join(env!.homeDir, 'registry.json')) {
+            throw new Error('simulated project Registry transaction preparation failure');
+          }
+          return prepareFileSnapshot.call(this, target, source);
+        }
+      );
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          thirdPartyPath
+        )
+      ).rejects.toBeInstanceOf(CommandFailure);
+
+      const registryAfter = await loadRegistry(env);
+      expect(registryAfter.projects).toEqual(projectsBefore);
+      expect(getRegistry().getRaw().projects).toEqual(projectsBefore);
+      expect(registryAfter.stores[`${libName}:${commit}:macOS`]).toMatchObject({
+        libName,
+        commit,
+        usedBy: [],
+      });
+      await expect(
+        fs.readFile(path.join(env.storeDir, libName, commit, 'macOS', 'lib.a'), 'utf-8')
+      ).resolves.toBe('Local library for macOS');
+    });
+
+    it('容量清理计划持久化失败时保留已提交的项目登记', async () => {
+      env = await createTestEnv();
+      await prepareCapacityCleanupScenario(env);
+      const restoreTTY = forceInteractiveStdout();
+      vi.spyOn(prompt, 'selectOption').mockResolvedValue('all');
+      vi.spyOn(CleanupExecutor.prototype, 'prepare').mockRejectedValueOnce(
+        new Error('simulated capacity cleanup journal failure')
+      );
+      const rollbackSpy = vi.spyOn(Transaction.prototype, 'rollback');
+      const debugSpy = vi.spyOn(logger, 'debug');
+
+      try {
+        const failure = await runCommand(
+          'link',
+          { platform: ['macOS'], yes: false, download: false },
+          env,
+          env.projectDir
+        ).catch((err: unknown) => err);
+
+        expect(failure).toMatchObject({ exitCode: EXIT_CODES.GENERAL_ERROR });
+        expect(rollbackSpy).not.toHaveBeenCalled();
+        expect((await loadRegistry(env)).projects[hashPath(env.projectDir)]).toBeDefined();
+        expect(
+          debugSpy.mock.calls.some(
+            ([message]) =>
+              String(message).includes('failedOperation=persist-capacity-cleanup-plan') &&
+              String(message).includes('projectTransaction=committed') &&
+              String(message).includes('storeState=capacity-cleanup-plan-persisting')
+          )
+        ).toBe(true);
+      } finally {
+        restoreTTY();
+      }
+    });
+
+    it('容量清理执行中断时保留日志和已提交的项目登记', async () => {
+      env = await createTestEnv();
+      await prepareCapacityCleanupScenario(env);
+      const restoreTTY = forceInteractiveStdout();
+      vi.spyOn(prompt, 'selectOption').mockResolvedValue('all');
+      vi.spyOn(CleanupExecutor.prototype, 'executePrepared').mockRejectedValueOnce(
+        new Error('simulated capacity cleanup interruption')
+      );
+      const rollbackSpy = vi.spyOn(Transaction.prototype, 'rollback');
+
+      try {
+        await expect(
+          runCommand(
+            'link',
+            { platform: ['macOS'], yes: false, download: false },
+            env,
+            env.projectDir
+          )
+        ).rejects.toBeInstanceOf(CommandFailure);
+
+        expect(rollbackSpy).not.toHaveBeenCalled();
+        expect((await loadRegistry(env)).projects[hashPath(env.projectDir)]).toBeDefined();
+        expect(
+          await fs.readdir(path.join(env.homeDir, 'space-cleanups'))
+        ).toHaveLength(1);
+      } finally {
+        restoreTTY();
+      }
+    });
+
+    it('容量清理返回部分完成时报告 IOERR 并保留已提交的项目登记', async () => {
+      env = await createTestEnv();
+      await prepareCapacityCleanupScenario(env);
+      const restoreTTY = forceInteractiveStdout();
+      vi.spyOn(prompt, 'selectOption').mockResolvedValue('all');
+      vi.spyOn(CleanupExecutor.prototype, 'executePrepared').mockImplementationOnce(
+        async ({ plan }) => ({
+          planId: plan.id,
+          status: 'partial',
+          released: createSpaceAmount(0, 'allocated', 'exact'),
+          succeeded: [],
+          failed: [
+            {
+              id: plan.groups[0].id,
+              platform: plan.groups[0].platform,
+              state: 'prepared',
+              message: 'simulated capacity cleanup partial result',
+            },
+          ],
+        })
+      );
+      const rollbackSpy = vi.spyOn(Transaction.prototype, 'rollback');
+
+      try {
+        const failure = await runCommand(
+          'link',
+          { platform: ['macOS'], yes: false, download: false },
+          env,
+          env.projectDir
+        ).catch((err: unknown) => err);
+
+        expect(failure).toMatchObject({ exitCode: EXIT_CODES.IOERR });
+        expect(rollbackSpy).not.toHaveBeenCalled();
+        expect((await loadRegistry(env)).projects[hashPath(env.projectDir)]).toBeDefined();
+      } finally {
+        restoreTTY();
+      }
+    });
+  });
+
   describe('S-2.1.1: ABSORB - 本地目录吸收到 Store', () => {
     it('should absorb local directory to Store', async () => {
       env = await createTestEnv();
+      const debugSpy = vi.spyOn(logger, 'debug');
 
       const libName = 'libAbsorb';
       const commit = 'absorb123456789';
@@ -226,6 +587,15 @@ describe('TC-017: link 命令测试', () => {
 
       // 验证 Registry 记录
       await verifyProjectRegistry(env, libName, commit, ['macOS']);
+      expect(
+        debugSpy.mock.calls.some(
+          ([message]) =>
+            String(message).includes('命令执行完成') &&
+            String(message).includes('stage=completed') &&
+            String(message).includes('operation=link-project-completed') &&
+            String(message).includes('finalExitCode=0')
+        )
+      ).toBe(true);
     });
 
     it('should absorb multiple platforms from local directory', async () => {
@@ -851,7 +1221,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       await expect(fs.lstat(localPath)).rejects.toMatchObject({ code: 'ENOENT' });
       const registryAfter = await loadRegistry(env);
@@ -1980,7 +2350,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       expect(successSpy).toHaveBeenCalledWith('事务已回滚');
       const registry = await loadRegistry(env);
@@ -2018,7 +2388,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       await expect(fs.readFile(localWorkFile, 'utf-8')).resolves.toBe(
         'must survive cache failure'
@@ -2066,7 +2436,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       await expect(fs.readFile(extraPlatformFile, 'utf-8')).resolves.toBe(
         'restore this platform'
@@ -2120,7 +2490,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       expect(successSpy).not.toHaveBeenCalledWith('事务已回滚');
       expect(
@@ -2220,7 +2590,7 @@ describe('TC-017: link 命令测试', () => {
       vi.spyOn(SpaceService.prototype, 'buildSnapshot').mockRejectedValueOnce(
         new Error('simulated post-link space report failure')
       );
-      const errorSpy = vi.spyOn(logger, 'error');
+      const debugSpy = vi.spyOn(logger, 'debug');
       const successSpy = vi.spyOn(logger, 'success');
 
       await expect(
@@ -2230,12 +2600,15 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       expect(successSpy).not.toHaveBeenCalledWith('事务已回滚');
       expect(
-        errorSpy.mock.calls.some(([message]) =>
-          String(message).includes('链接事务提交后的处理失败')
+        debugSpy.mock.calls.some(
+          ([message]) =>
+            String(message).includes('stage=building-link-report') &&
+            String(message).includes('failedOperation=build-link-report') &&
+            String(message).includes('projectTransaction=committed')
         )
       ).toBe(true);
       const registry = await loadRegistry(env);
@@ -2264,7 +2637,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       const localLibDir = path.join(env.projectDir, '3rdparty', libName);
       await expect(fs.access(localLibDir)).rejects.toThrow();
@@ -2307,7 +2680,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       const localLibDir = path.join(env.projectDir, '3rdparty', libName);
       await expect(fs.access(localLibDir)).rejects.toThrow();
@@ -2328,7 +2701,7 @@ describe('TC-017: link 命令测试', () => {
       expect(remainingTransactions).toEqual([]);
     });
 
-    it('should leave a shared config link unchanged when action parsing fails', async () => {
+    it('should stop and restore the project when an action config is invalid', async () => {
       env = await createTestEnv();
 
       const parentLib = {
@@ -2394,21 +2767,20 @@ describe('TC-017: link 命令测试', () => {
         ),
         'utf-8'
       );
-      const warnSpy = vi.spyOn(logger, 'warn');
-
-      await runCommand(
-        'link',
-        { platform: ['macOS'], yes: true, download: false },
-        env,
-        env.projectDir
-      );
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        )
+      ).rejects.toMatchObject({ exitCode: EXIT_CODES.DATAERR });
 
       const projectConfigDir = path.join(thirdPartyDir, parentLib.libName, 'invalid-action');
-      expect((await fs.lstat(projectConfigDir)).isSymbolicLink()).toBe(true);
+      await expect(fs.lstat(projectConfigDir)).rejects.toMatchObject({ code: 'ENOENT' });
       expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrityBefore);
-      expect(
-        warnSpy.mock.calls.some(([message]) => String(message).includes('原因=解析配置失败'))
-      ).toBe(true);
+      const registryAfter = await loadRegistry(env);
+      expect(registryAfter.projects[hashPath(env.projectDir)]).toBeUndefined();
     });
 
     it('should restore the original project state when a later action target is rejected', async () => {
@@ -3338,6 +3710,273 @@ describe('TC-017: link 命令测试', () => {
       await expect(fs.access(path.join(thirdPartyDir, 'NestedTargetConfig', '.cache', 'codepac-dep.json'))).resolves.toBeUndefined();
     });
 
+    it('should stop conflicting Store content requests before starting the project transaction', async () => {
+      env = await createTestEnv();
+
+      const libName = 'libConflictingRequests';
+      const commit = 'conflictingrequests1111111111111111111111';
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      await fs.mkdir(path.join(thirdPartyDir, 'RequestA'), { recursive: true });
+      await fs.mkdir(path.join(thirdPartyDir, 'RequestB'), { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: { common: [] },
+          actions: {
+            common: [
+              { command: `codepac install ${libName} --configdir RequestA --targetdir OutputA` },
+              { command: `codepac install ${libName} --configdir RequestB --targetdir OutputB` },
+            ],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+      for (const [configDir, flavor] of [['RequestA', 'A'], ['RequestB', 'B']] as const) {
+        await fs.writeFile(
+          path.join(thirdPartyDir, configDir, 'codepac-dep.json'),
+          JSON.stringify({
+            version: '1.0.0',
+            vars: { FLAVOR: flavor },
+            repos: {
+              common: [
+                {
+                  url: `https://github.com/test/${libName}.git`,
+                  commit,
+                  branch: 'main',
+                  dir: libName,
+                },
+              ],
+            },
+          }, null, 2),
+          'utf-8'
+        );
+      }
+
+      const registryBefore = await loadRegistry(env);
+      const transactionBeginSpy = vi.spyOn(Transaction.prototype, 'begin');
+
+      await expect(runCommand(
+        'link',
+        { platform: ['macOS'], download: false, yes: true },
+        env,
+        env.projectDir
+      )).rejects.toMatchObject({
+        exitCode: EXIT_CODES.DATAERR,
+        message: expect.stringContaining('同一 Store 库版本存在不同下载内容配置'),
+      });
+
+      expect(transactionBeginSpy).not.toHaveBeenCalled();
+      expect(await loadRegistry(env)).toEqual(registryBefore);
+      await expect(fs.access(path.join(env.storeDir, libName, commit))).rejects.toThrow();
+      await expect(fs.access(path.join(thirdPartyDir, 'OutputA', libName))).rejects.toThrow();
+      await expect(fs.access(path.join(thirdPartyDir, 'OutputB', libName))).rejects.toThrow();
+    });
+
+    it('should roll back when a materialized action config introduces a conflicting Store request', async () => {
+      env = await createTestEnv();
+
+      const sharedLib = {
+        libName: 'libLateConflictingRequest',
+        commit: 'lateconflictingrequest11111111111111111111',
+      };
+      const parentLib = {
+        libName: 'libLateConflictParent',
+        commit: 'lateconflictparent2222222222222222222222',
+      };
+      await createMockStoreDataV2(env, {
+        ...sharedLib,
+        platforms: ['macOS'],
+      });
+      await createMockGeneralStoreData(env, parentLib.libName, parentLib.commit, {
+        registerInRegistry: true,
+      });
+
+      const parentSharedDir = path.join(
+        env.storeDir,
+        parentLib.libName,
+        parentLib.commit,
+        '_shared'
+      );
+      const actionConfigDir = path.join(parentSharedDir, 'action-config');
+      await fs.mkdir(actionConfigDir, { recursive: true });
+      await fs.writeFile(
+        path.join(actionConfigDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: { FLAVOR: 'B' },
+          repos: {
+            common: [
+              {
+                url: `https://github.com/test/${sharedLib.libName}.git`,
+                commit: sharedLib.commit,
+                branch: 'main',
+                dir: sharedLib.libName,
+              },
+            ],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+      const parentIntegrity = await getDirectoryIntegrity(parentSharedDir);
+      const registryWithParent = await loadRegistry(env);
+      registryWithParent.stores[`${parentLib.libName}:${parentLib.commit}:general`] = {
+        ...registryWithParent.stores[`${parentLib.libName}:${parentLib.commit}:general`],
+        ...parentIntegrity,
+      };
+      await saveRegistry(env, registryWithParent);
+
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: { FLAVOR: 'A' },
+          repos: {
+            common: [
+              {
+                url: `https://github.com/test/${sharedLib.libName}.git`,
+                commit: sharedLib.commit,
+                branch: 'main',
+                dir: sharedLib.libName,
+              },
+              {
+                url: `https://github.com/test/${parentLib.libName}.git`,
+                commit: parentLib.commit,
+                branch: 'main',
+                dir: parentLib.libName,
+              },
+            ],
+          },
+          actions: {
+            common: [
+              {
+                command:
+                  `codepac install ${sharedLib.libName} ` +
+                  `--configdir ${parentLib.libName}/action-config --targetdir Generated`,
+              },
+            ],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+
+      const registryBefore = await loadRegistry(env);
+      const sharedIntegrityBefore = await getDirectoryIntegrity(
+        path.join(env.storeDir, sharedLib.libName, sharedLib.commit)
+      );
+
+      await expect(runCommand(
+        'link',
+        { platform: ['macOS'], download: false, yes: true },
+        env,
+        env.projectDir
+      )).rejects.toMatchObject({
+        exitCode: EXIT_CODES.DATAERR,
+        message: expect.stringContaining('同一 Store 库版本存在不同下载内容配置'),
+      });
+
+      expect(await loadRegistry(env)).toEqual(registryBefore);
+      expect(await getDirectoryIntegrity(
+        path.join(env.storeDir, sharedLib.libName, sharedLib.commit)
+      )).toEqual(sharedIntegrityBefore);
+      expect(await getDirectoryIntegrity(parentSharedDir)).toEqual(parentIntegrity);
+      await expect(fs.access(path.join(thirdPartyDir, sharedLib.libName))).rejects.toThrow();
+      await expect(fs.access(path.join(thirdPartyDir, parentLib.libName))).rejects.toThrow();
+      await expect(fs.access(path.join(thirdPartyDir, 'Generated', sharedLib.libName))).rejects.toThrow();
+    });
+
+    it('should process an action cycle inside the project transaction and roll back', async () => {
+      env = await createTestEnv();
+
+      const loopLib = {
+        libName: 'libRecursiveActionCycle',
+        commit: 'recursiveactioncycle111111111111111111111',
+      };
+      await createMockStoreDataV2(env, {
+        ...loopLib,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const recursiveDir = path.join(thirdPartyDir, 'recursive');
+      await fs.mkdir(recursiveDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: { common: [] },
+          actions: {
+            common: [{
+              command:
+                `codepac install ${loopLib.libName} ` +
+                '--configdir recursive --targetdir recursive',
+            }],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(recursiveDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: {
+            common: [{
+              url: `https://github.com/test/${loopLib.libName}.git`,
+              commit: loopLib.commit,
+              branch: 'main',
+              dir: loopLib.libName,
+            }],
+          },
+          actions: {
+            common: [{
+              command: `codepac install ${loopLib.libName} --configdir . --targetdir .`,
+            }],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+
+      const registryBefore = await loadRegistry(env);
+      const storeIntegrityBefore = await getDirectoryIntegrity(
+        path.join(env.storeDir, loopLib.libName, loopLib.commit)
+      );
+      const transactionBeginSpy = vi.spyOn(Transaction.prototype, 'begin');
+      const transactionRollbackSpy = vi.spyOn(Transaction.prototype, 'rollback');
+      const debugSpy = vi.spyOn(logger, 'debug');
+
+      await expect(runCommand(
+        'link',
+        { platform: ['macOS'], download: false, yes: true },
+        env,
+        env.projectDir
+      )).rejects.toMatchObject({
+        exitCode: EXIT_CODES.DATAERR,
+        message: expect.stringContaining('检测到循环嵌套 action'),
+      });
+
+      expect(transactionBeginSpy).toHaveBeenCalledTimes(1);
+      expect(transactionRollbackSpy).toHaveBeenCalledTimes(1);
+      expect(debugSpy.mock.calls.some(([message]) =>
+        String(message).includes('action 循环终止')
+      )).toBe(true);
+      expect(debugSpy.mock.calls.some(([message]) =>
+        String(message).includes('嵌套依赖图解析失败') &&
+        String(message).includes('action=stop-and-rollback')
+      )).toBe(true);
+      expect(await loadRegistry(env)).toEqual(registryBefore);
+      expect(await getDirectoryIntegrity(
+        path.join(env.storeDir, loopLib.libName, loopLib.commit)
+      )).toEqual(storeIntegrityBefore);
+      await expect(fs.access(path.join(recursiveDir, loopLib.libName))).rejects.toThrow();
+      await expect(fs.access(path.join(recursiveDir, 'codepac-dep.json'))).resolves.toBeUndefined();
+    });
+
     it('should resolve multi-level action configdir and targetdir from each parent', async () => {
       env = await createTestEnv();
 
@@ -3525,6 +4164,7 @@ describe('TC-017: link 命令测试', () => {
   describe('S-2.3.1: --dry-run 模式', () => {
     it('should not create links in dry-run mode', async () => {
       env = await createTestEnv();
+      resetRegistry();
 
       const libName = 'libDryRun';
       const commit = 'dryrun123456789';
@@ -3545,9 +4185,13 @@ describe('TC-017: link 命令测试', () => {
           createLocal: false,
         },
       ]);
+      const registryBefore = await fs.readFile(path.join(env.homeDir, 'registry.json'), 'utf-8');
 
-      // 执行 link 命令（dry-run）
-      await runCommand('link', { platform: ['macOS'], yes: true, dryRun: true }, env, env.projectDir);
+      // 从真实命令入口执行，覆盖 dry-run 的锁分支。
+      await createLinkCommand().parseAsync(
+        [env.projectDir, '-p', 'mac', '-y', '--dry-run'],
+        { from: 'user' }
+      );
 
       // 本地目录不应该被创建
       const localPath = path.join(env.projectDir, '3rdparty', libName);
@@ -3563,8 +4207,11 @@ describe('TC-017: link 命令测试', () => {
       expect(registry.projects[projectHash]).toBeUndefined();
 
       // 预演不能创建事务或清理恢复日志目录。
+      await expect(fs.access(path.join(env.homeDir, 'tanmi-dock.lock'))).rejects.toThrow();
       await expect(fs.access(path.join(env.homeDir, 'transactions'))).rejects.toThrow();
       await expect(fs.access(path.join(env.homeDir, 'space-cleanups'))).rejects.toThrow();
+      await expect(fs.readFile(path.join(env.homeDir, 'registry.json'), 'utf-8'))
+        .resolves.toBe(registryBefore);
     });
   });
 
@@ -3987,7 +4634,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       expect(startSpy).toHaveBeenCalledTimes(1);
       expect(stopSpy).toHaveBeenCalledTimes(1);
@@ -4016,7 +4663,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       await expect(fs.readFile(path.join(localPath, 'macOS', 'lib.a'), 'utf-8')).resolves.toBe(
         'Local library for macOS'
@@ -4075,7 +4722,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       await expect(
         fs.access(path.join(env.projectDir, '3rdparty', libName))
@@ -4141,7 +4788,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       await expect(
         fs.access(path.join(env.storeDir, libName, commit, 'macOS'))
@@ -4218,7 +4865,7 @@ describe('TC-017: link 命令测试', () => {
           env,
           env.projectDir
         )
-      ).rejects.toThrow(/process\.exit/);
+      ).rejects.toBeInstanceOf(CommandFailure);
 
       expect(rollbackObservedDelayedCompletion).toBe(true);
       await Promise.all(tempDirs.map((tempDir) => expect(fs.access(tempDir)).rejects.toThrow()));

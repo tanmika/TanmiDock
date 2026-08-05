@@ -36,6 +36,39 @@ export const EXIT_CODES = {
 
 export type ExitCode = (typeof EXIT_CODES)[keyof typeof EXIT_CODES];
 
+export interface CommandFailureOptions {
+  exitCode: number;
+  message: string;
+  cause?: unknown;
+}
+
+/**
+ * 命令业务流程使用的失败类型。
+ * 业务层抛出错误，命令入口统一设置进程退出码，避免绕过锁释放和事务回滚。
+ */
+export class CommandFailure extends Error {
+  readonly exitCode: number;
+
+  constructor(options: CommandFailureOptions) {
+    super(options.message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.name = 'CommandFailure';
+    this.exitCode = options.exitCode;
+  }
+}
+
+/** 将未知异常转换为命令业务层可传播的失败。 */
+export function toCommandFailure(
+  err: unknown,
+  exitCode: number = EXIT_CODES.GENERAL_ERROR
+): CommandFailure {
+  if (err instanceof CommandFailure) return err;
+  return new CommandFailure({
+    exitCode,
+    message: err instanceof Error ? err.message : String(err),
+    cause: err,
+  });
+}
+
 /**
  * 退出码描述
  */
@@ -72,31 +105,6 @@ export function exit(code: ExitCode, message?: string): never {
     console.error(`${prefix} ${message}`);
   }
   process.exit(code);
-}
-
-/**
- * 根据错误类型获取退出码
- */
-export function getExitCodeFromError(err: Error): ExitCode {
-  const message = err.message.toLowerCase();
-
-  if (message.includes('permission') || message.includes('eacces')) {
-    return EXIT_CODES.NOPERM;
-  }
-  if (message.includes('enoent') || message.includes('not found') || message.includes('不存在')) {
-    return EXIT_CODES.NOINPUT;
-  }
-  if (message.includes('config') || message.includes('配置')) {
-    return EXIT_CODES.CONFIG;
-  }
-  if (message.includes('lock') || message.includes('锁')) {
-    return EXIT_CODES.LOCK_HELD;
-  }
-  if (message.includes('初始化') || message.includes('not initialized')) {
-    return EXIT_CODES.NOT_INITIALIZED;
-  }
-
-  return EXIT_CODES.GENERAL_ERROR;
 }
 
 export default EXIT_CODES;

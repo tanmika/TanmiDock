@@ -3,7 +3,7 @@ import path from 'path';
 import { GENERAL_PLATFORM, getConfigDir, SHARED_PLATFORM } from '../platform.js';
 import { writeTextFileAtomic } from '../../utils/atomic-file.js';
 import * as logger from '../../utils/logger.js';
-import type { CleanupPlan } from './types.js';
+import type { CleanupGroupPlan, CleanupPlan, SpaceAmount } from './types.js';
 
 export type CleanupJournalGroupState =
   | 'prepared'
@@ -20,6 +20,10 @@ export interface CleanupJournalGroup {
   targetPath?: string;
   storeKeys: string[];
   libraryKey?: string;
+  /** 以下删除条件由新日志完整保存；旧日志仅允许继续已经开始的操作。 */
+  deleteKind?: CleanupGroupPlan['deleteKind'];
+  requireUnreferenced?: boolean;
+  expectedRelease?: SpaceAmount;
   error?: string;
 }
 
@@ -30,6 +34,8 @@ export interface CleanupJournalData {
   reason: CleanupPlan['reason'];
   /** 缺失属于历史日志，按未授权处理。 */
   allowUnknownIntegrityVersion?: boolean;
+  /** 项目事务提交后才允许执行；恢复时以 Registry 引用是否移除判断提交结果。 */
+  deferredUntilProjectReferencesRemoved?: boolean;
   createdAt: number;
   groups: CleanupJournalGroup[];
 }
@@ -103,6 +109,11 @@ function validateGroup(
     (group.platform !== undefined && !isSafeRelativeIdentifier(group.platform, false)) ||
     !Array.isArray(group.storeKeys) ||
     new Set(group.storeKeys).size !== group.storeKeys.length ||
+    (group.deleteKind !== undefined &&
+      !['commit', 'platform', 'shared', 'registry-only'].includes(group.deleteKind)) ||
+    (group.requireUnreferenced !== undefined &&
+      typeof group.requireUnreferenced !== 'boolean') ||
+    (group.expectedRelease !== undefined && !validateSpaceAmount(group.expectedRelease)) ||
     (group.error !== undefined && typeof group.error !== 'string') ||
     (group.state === 'failed' ? !group.error : group.error !== undefined)
   ) return false;
@@ -137,6 +148,21 @@ function validateGroup(
   return true;
 }
 
+function validateSpaceAmount(amount: SpaceAmount): boolean {
+  return (
+    !!amount &&
+    Number.isFinite(amount.bytes) &&
+    amount.bytes >= 0 &&
+    ['allocated', 'logical', 'recorded', 'estimated'].includes(amount.basis) &&
+    ['exact', 'approximate', 'partial', 'stale'].includes(amount.quality) &&
+    Number.isFinite(amount.observedAt) &&
+    amount.observedAt >= 0 &&
+    (amount.capturedAt === undefined ||
+      (Number.isFinite(amount.capturedAt) && amount.capturedAt >= 0)) &&
+    (amount.reason === undefined || typeof amount.reason === 'string')
+  );
+}
+
 function validateJournal(data: CleanupJournalData, filePath?: string): boolean {
   if (
     !data ||
@@ -148,10 +174,22 @@ function validateJournal(data: CleanupJournalData, filePath?: string): boolean {
     (data.allowUnknownIntegrityVersion !== undefined &&
       typeof data.allowUnknownIntegrityVersion !== 'boolean') ||
     (data.allowUnknownIntegrityVersion === true && data.reason !== 'reset') ||
+    (data.deferredUntilProjectReferencesRemoved !== undefined &&
+      typeof data.deferredUntilProjectReferencesRemoved !== 'boolean') ||
+    (data.deferredUntilProjectReferencesRemoved === true &&
+      data.reason !== 'reset' &&
+      data.reason !== 'unlink') ||
     !Number.isFinite(data.createdAt) ||
     data.createdAt < 0 ||
     !Array.isArray(data.groups) ||
     !data.groups.every((group, index) => validateGroup(group, index, data.storePath)) ||
+    (data.deferredUntilProjectReferencesRemoved === true &&
+      !data.groups.every(
+        (group) =>
+          group.deleteKind !== undefined &&
+          group.requireUnreferenced !== undefined &&
+          group.expectedRelease !== undefined
+      )) ||
     (filePath !== undefined && path.basename(filePath) !== `${data.planId}.json`)
   ) return false;
   return true;
@@ -174,7 +212,8 @@ export class CleanupJournal {
   /** 创建前向恢复日志。journalDir 仅用于隔离测试或受控运行环境。 */
   static async create(
     plan: CleanupPlan,
-    journalDir: string = getDefaultJournalDir()
+    journalDir: string = getDefaultJournalDir(),
+    options: { deferredUntilProjectReferencesRemoved?: boolean } = {}
   ): Promise<CleanupJournal> {
     const data: CleanupJournalData = {
       version: 1,
@@ -182,6 +221,7 @@ export class CleanupJournal {
       storePath: plan.storePath,
       reason: plan.reason,
       allowUnknownIntegrityVersion: plan.allowUnknownIntegrityVersion,
+      deferredUntilProjectReferencesRemoved: options.deferredUntilProjectReferencesRemoved,
       createdAt: Date.now(),
       groups: plan.groups.map((group, index) => ({
         index,
@@ -191,6 +231,9 @@ export class CleanupJournal {
         targetPath: group.targetPath,
         storeKeys: [...group.storeKeys],
         libraryKey: group.libraryKey,
+        deleteKind: group.deleteKind,
+        requireUnreferenced: group.requireUnreferenced,
+        expectedRelease: { ...group.expectedRelease },
       })),
     };
     if (!validateJournal(data)) throw new Error(`清理日志计划不合法: ${plan.id}`);

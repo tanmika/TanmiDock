@@ -2,8 +2,8 @@
  * dashboard - 工作台首页
  * 直接运行 tanmi-dock 不带参数时显示
  */
-import { getRegistry } from '../core/registry.js';
 import type RegistryManager from '../core/registry.js';
+import { openRegistryReadOnly } from '../core/registry-lifecycle.js';
 import * as config from '../core/config.js';
 import { colorize, blank } from '../utils/logger.js';
 import { shrinkHome } from '../core/platform.js';
@@ -72,12 +72,7 @@ export async function showDashboard(): Promise<void> {
   let registry: RegistryManager | null = null;
   let registryError: string | null = null;
   try {
-    const reg = getRegistry();
-    await reg.load({
-      migrate: false,
-      recoverStoreImports: false,
-      recoverProjectTransactions: false,
-    });
+    const reg = await openRegistryReadOnly({ command: 'dashboard' });
     registry = reg;
   } catch (err) {
     registryError = (err as Error).message;

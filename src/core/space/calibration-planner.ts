@@ -198,6 +198,76 @@ function comparableAction(action: CalibrationAction): unknown {
   return action;
 }
 
+function comparableUnregisteredTarget(target: CalibrationUnregisteredTarget): unknown {
+  return {
+    id: target.id,
+    platform: target.platform,
+    physicalPath: target.physicalPath,
+    measuredBytes: target.measured.bytes,
+    measuredBasis: target.measured.basis,
+    measuredQuality: target.measured.quality,
+    measuredReason: target.measured.reason,
+    referenceStatus: target.referenceStatus,
+    projectRefs: [...target.projectRefs].sort(),
+    referenceWarnings: [...target.referenceWarnings].sort(),
+  };
+}
+
+function findItemsOutsideAuthorizedScope<T>(
+  authorized: T[],
+  current: T[],
+  signature: (item: T) => string
+): T[] {
+  const remaining = new Map<string, number>();
+  for (const item of authorized) {
+    const key = signature(item);
+    remaining.set(key, (remaining.get(key) ?? 0) + 1);
+  }
+
+  const outside: T[] = [];
+  for (const item of current) {
+    const key = signature(item);
+    const count = remaining.get(key) ?? 0;
+    if (count === 0) outside.push(item);
+    else remaining.set(key, count - 1);
+  }
+  return outside;
+}
+
+export interface CalibrationPlanScopeComparison {
+  allowed: boolean;
+  unauthorizedActions: CalibrationAction[];
+  unauthorizedTargets: CalibrationUnregisteredTarget[];
+}
+
+/**
+ * 检查重新扫描后的计划是否仍处于用户确认的范围内。
+ * 已确认项目可以因并发变化而减少；新增项目或任一关键属性变化都需要重新确认。
+ */
+export function compareCalibrationPlanScope(
+  authorized: SpaceCalibrationPlan,
+  current: SpaceCalibrationPlan,
+  options: { includeUnregisteredTargets: boolean }
+): CalibrationPlanScopeComparison {
+  const unauthorizedActions = findItemsOutsideAuthorizedScope(
+    authorized.actions,
+    current.actions,
+    (action) => JSON.stringify(comparableAction(action))
+  );
+  const unauthorizedTargets = options.includeUnregisteredTargets
+    ? findItemsOutsideAuthorizedScope(
+        authorized.unregistered.targets,
+        current.unregistered.targets,
+        (target) => JSON.stringify(comparableUnregisteredTarget(target))
+      )
+    : [];
+  return {
+    allowed: unauthorizedActions.length === 0 && unauthorizedTargets.length === 0,
+    unauthorizedActions,
+    unauthorizedTargets,
+  };
+}
+
 /** 用于执行前确认目录、容量和引用状态没有在交互期间发生变化。 */
 export function calibrationPlanSignature(plan: SpaceCalibrationPlan): string {
   return JSON.stringify({
@@ -208,17 +278,7 @@ export function calibrationPlanSignature(plan: SpaceCalibrationPlan): string {
         a.platform.localeCompare(b.platform)
       ),
     })),
-    unregistered: plan.unregistered.targets.map((target) => ({
-      id: target.id,
-      platform: target.platform,
-      physicalPath: target.physicalPath,
-      measuredBytes: target.measured.bytes,
-      measuredBasis: target.measured.basis,
-      measuredQuality: target.measured.quality,
-      referenceStatus: target.referenceStatus,
-      projectRefs: target.projectRefs,
-      referenceWarnings: target.referenceWarnings,
-    })),
+    unregistered: plan.unregistered.targets.map(comparableUnregisteredTarget),
     ignoredArtifactCount: plan.summary.ignoredArtifactCount,
   });
 }

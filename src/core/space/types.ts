@@ -70,9 +70,20 @@ export interface SpaceIssue {
   kind: SpaceIssueKind;
   id: StoreCommitId;
   platform?: string;
+  /** 仅 reference-mismatch 使用，用于限定用户确认后的引用修复目标。 */
+  projectHash?: string;
+  /** 仅 reference-mismatch 使用，指向发现真实链接的项目路径。 */
+  evidencePath?: string;
   message: string;
   registeredBytes?: number;
   measuredBytes?: number;
+}
+
+export interface ProjectReferenceRepairTarget {
+  id: StoreCommitId;
+  platform: string;
+  projectHash: string;
+  evidencePath: string;
 }
 
 export interface StoreSpaceTotals {

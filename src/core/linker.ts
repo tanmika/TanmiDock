@@ -5,11 +5,19 @@
  */
 import fs from 'fs/promises';
 import path from 'path';
-import { isWindows, KNOWN_PLATFORM_VALUES, isPlatformDir, normalizePlatformValue } from './platform.js';
+import {
+  GENERAL_PLATFORM,
+  SHARED_PLATFORM,
+  isWindows,
+  KNOWN_PLATFORM_VALUES,
+  isPlatformDir,
+  normalizePlatformValue,
+} from './platform.js';
 import { copyDir, isPathMissingError } from '../utils/fs-utils.js';
 import * as logger from '../utils/logger.js';
 import * as config from './config.js';
 import { createManagedGeneralProjectDirectory } from './store-write-protection.js';
+import type { Transaction } from './transaction.js';
 
 const PROJECT_MUTABLE_SHARED_DIRECTORIES = new Set(['.cache']);
 
@@ -256,6 +264,370 @@ export async function restoreMultiPlatform(localPath: string): Promise<void> {
     }
     // 非符号链接的文件/目录保持不变（如 _shared 复制过来的文件）
   }
+}
+
+export interface ProjectLinkRestorationPlan {
+  kind: 'top-level' | 'multi-platform' | 'none';
+  localPath: string;
+  entries: Array<{ linkPath: string; sourcePath: string }>;
+}
+
+export interface ManagedProjectLinkRemovalPlan {
+  kind: 'top-level' | 'multi-platform' | 'none';
+  localPath: string;
+  linkPaths: string[];
+}
+
+export interface ProjectLinkIdentity {
+  libName: string;
+  commit: string;
+  platforms: string[];
+}
+
+function isInsidePath(parentPath: string, childPath: string): boolean {
+  const relative = path.relative(parentPath, childPath);
+  return (
+    relative.length > 0 &&
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+}
+
+function expectedConcretePlatforms(identity: ProjectLinkIdentity): Set<string> {
+  return new Set(identity.platforms.filter((platform) => platform !== GENERAL_PLATFORM));
+}
+
+type ManagedSourceIdentity =
+  | { kind: 'expected'; segments: string[] }
+  | { kind: 'other-store-content' }
+  | { kind: 'outside-store' };
+
+function classifyManagedSourcePath(
+  storeRoot: string,
+  sourcePath: string,
+  identity: ProjectLinkIdentity
+): ManagedSourceIdentity {
+  const relative = path.relative(storeRoot, sourcePath);
+  if (
+    relative.length === 0 ||
+    relative === '..' ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    return { kind: 'outside-store' };
+  }
+  const segments = relative.split(path.sep);
+  if (segments[0] !== identity.libName || segments[1] !== identity.commit) {
+    return { kind: 'other-store-content' };
+  }
+  return { kind: 'expected', segments: segments.slice(2) };
+}
+
+async function inspectManagedSourceForRemoval(
+  sourcePath: string,
+  storePath: string,
+  identity: ProjectLinkIdentity
+): Promise<ManagedSourceIdentity> {
+  const storeLogicalRoot = path.resolve(storePath);
+  const storeRealRoot = await fs.realpath(storePath);
+  const logicalIdentity = classifyManagedSourcePath(
+    storeLogicalRoot,
+    path.resolve(sourcePath),
+    identity
+  );
+  const realRootIdentity = classifyManagedSourcePath(
+    storeRealRoot,
+    path.resolve(sourcePath),
+    identity
+  );
+  const missingSourceIdentity =
+    logicalIdentity.kind === 'expected'
+      ? logicalIdentity
+      : realRootIdentity.kind === 'expected'
+        ? realRootIdentity
+        : logicalIdentity.kind === 'other-store-content' ||
+            realRootIdentity.kind === 'other-store-content'
+          ? { kind: 'other-store-content' as const }
+          : { kind: 'outside-store' as const };
+
+  let sourceRealPath: string;
+  try {
+    sourceRealPath = await fs.realpath(sourcePath);
+  } catch (err) {
+    if (!isPathMissingError(err)) throw err;
+    return missingSourceIdentity;
+  }
+
+  if (!isInsidePath(storeRealRoot, sourceRealPath)) {
+    if (logicalIdentity.kind === 'outside-store') return logicalIdentity;
+    throw new Error(`项目链接来源越出 Store 物理目录: ${sourcePath}`);
+  }
+  return classifyManagedSourcePath(storeRealRoot, sourceRealPath, identity);
+}
+
+function assertTopLevelSourceSegments(
+  sourcePath: string,
+  segments: string[],
+  identity: ProjectLinkIdentity
+): void {
+  const concretePlatforms = expectedConcretePlatforms(identity);
+  // 顶层平台链接仅适用于单平台依赖；多平台布局必须在项目目录内逐个平台链接。
+  const isRegisteredPlatform =
+    concretePlatforms.size === 1 && segments.length === 1 && concretePlatforms.has(segments[0]);
+  const isShared = segments.length === 1 && segments[0] === SHARED_PLATFORM;
+  if (!isRegisteredPlatform && !(identity.platforms.includes(GENERAL_PLATFORM) && isShared)) {
+    throw new Error(
+      `项目顶层链接平台与登记不一致: expected=${identity.platforms.join(',')}, source=${sourcePath}`
+    );
+  }
+}
+
+function assertNestedSourceSegments(
+  entryName: string,
+  sourcePath: string,
+  segments: string[],
+  identity: ProjectLinkIdentity
+): void {
+  const concretePlatforms = expectedConcretePlatforms(identity);
+
+  if (concretePlatforms.has(entryName)) {
+    const matchesCurrentLayout = segments.length === 1 && segments[0] === entryName;
+    if (matchesCurrentLayout) return;
+    throw new Error(
+      `项目平台链接与登记依赖不一致: entry=${entryName}, ` +
+        `expected=${identity.libName}@${identity.commit}/${entryName}, source=${sourcePath}`
+    );
+  }
+
+  const matchesSharedLayout =
+    segments.length === 2 && segments[0] === SHARED_PLATFORM && segments[1] === entryName;
+  if (matchesSharedLayout) return;
+
+  throw new Error(
+    `项目目录内链接与登记依赖不一致: entry=${entryName}, expected=${identity.libName}@${identity.commit}[${identity.platforms.join(',')}], source=${sourcePath}`
+  );
+}
+
+async function inspectRestorationSource(
+  sourcePath: string,
+  storePath: string,
+  identity: ProjectLinkIdentity
+): Promise<{ sourceRealPath: string; commitRealPath: string } | null> {
+  const storeRealPath = await fs.realpath(storePath);
+  const sourceIsLexicallyInStore = isInsidePath(path.resolve(storePath), path.resolve(sourcePath));
+  let sourceRealPath: string;
+  try {
+    sourceRealPath = await fs.realpath(sourcePath);
+  } catch (err) {
+    if (!sourceIsLexicallyInStore && isPathMissingError(err)) return null;
+    throw err;
+  }
+  if (!isInsidePath(storeRealPath, sourceRealPath)) {
+    if (!sourceIsLexicallyInStore) return null;
+    throw new Error(`项目链接来源越出 Store 物理目录: ${sourcePath}`);
+  }
+
+  const commitPath = path.join(storePath, identity.libName, identity.commit);
+  const commitRealPath = await fs.realpath(commitPath);
+  const stat = await fs.stat(sourcePath);
+  if (
+    !stat.isDirectory() ||
+    (sourceRealPath !== commitRealPath && !isInsidePath(commitRealPath, sourceRealPath))
+  ) {
+    throw new Error(
+      `项目链接来源与登记依赖不一致: expected=${identity.libName}@${identity.commit}, source=${sourcePath}`
+    );
+  }
+  return { sourceRealPath, commitRealPath };
+}
+
+function assertTopLevelRestorationSource(
+  sourcePath: string,
+  sourceRealPath: string,
+  commitRealPath: string,
+  identity: ProjectLinkIdentity
+): void {
+  const relative = path.relative(commitRealPath, sourceRealPath);
+  assertTopLevelSourceSegments(sourcePath, relative.split(path.sep), identity);
+}
+
+function assertNestedRestorationSource(
+  entryName: string,
+  sourcePath: string,
+  sourceRealPath: string,
+  commitRealPath: string,
+  identity: ProjectLinkIdentity
+): void {
+  const relative = path.relative(commitRealPath, sourceRealPath);
+  assertNestedSourceSegments(entryName, sourcePath, relative.split(path.sep), identity);
+}
+
+/**
+ * 检查 reset 可以删除的受管链接。来源内容已经损坏或缺失时仍按登记身份识别，
+ * 但指向 Store 外、其他库或其他提交的链接始终保留并报告错误。
+ */
+export async function inspectManagedProjectLinksForRemoval(
+  localPath: string,
+  storePath: string,
+  identity: ProjectLinkIdentity
+): Promise<ManagedProjectLinkRemovalPlan> {
+  if (await isSymlink(localPath)) {
+    const target = await readLink(localPath);
+    if (!target) throw new Error(`无法读取项目链接目标: ${localPath}`);
+    const sourcePath = path.resolve(path.dirname(localPath), target);
+    const source = await inspectManagedSourceForRemoval(sourcePath, storePath, identity);
+    if (source.kind === 'outside-store') {
+      throw new Error(`项目顶层链接不属于 Store 登记依赖: ${localPath} -> ${sourcePath}`);
+    }
+    if (source.kind === 'other-store-content') {
+      throw new Error(
+        `项目链接来源与登记依赖不一致: expected=${identity.libName}@${identity.commit}, source=${sourcePath}`
+      );
+    }
+    assertTopLevelSourceSegments(sourcePath, source.segments, identity);
+    return { kind: 'top-level', localPath, linkPaths: [localPath] };
+  }
+
+  let entries;
+  try {
+    entries = await fs.readdir(localPath, { withFileTypes: true });
+  } catch (err) {
+    if (isPathMissingError(err)) return { kind: 'none', localPath, linkPaths: [] };
+    throw err;
+  }
+
+  const linkPaths: string[] = [];
+  for (const entry of entries) {
+    const entryPath = path.join(localPath, entry.name);
+    if (!(await isSymlink(entryPath))) continue;
+    const target = await readLink(entryPath);
+    if (!target) throw new Error(`无法读取多平台项目链接目标: ${entryPath}`);
+    const sourcePath = path.resolve(path.dirname(entryPath), target);
+    const source = await inspectManagedSourceForRemoval(sourcePath, storePath, identity);
+    if (source.kind === 'outside-store') {
+      logger.debug(
+        `[linker] reset 保留非受管项目链接: local=${localPath}, entry=${entry.name}, source=${sourcePath}`
+      );
+      continue;
+    }
+    if (source.kind === 'other-store-content') {
+      throw new Error(
+        `项目目录内链接与登记依赖不一致: entry=${entry.name}, ` +
+          `expected=${identity.libName}@${identity.commit}, source=${sourcePath}`
+      );
+    }
+    assertNestedSourceSegments(entry.name, sourcePath, source.segments, identity);
+    linkPaths.push(entryPath);
+  }
+
+  return {
+    kind: linkPaths.length > 0 ? 'multi-platform' : 'none',
+    localPath,
+    linkPaths,
+  };
+}
+
+/**
+ * 只读检查待还原项目路径。所有链接来源在事务开始前固定下来，避免多平台目录
+ * 执行到一半才发现后续条目不可读取。
+ */
+export async function inspectProjectLinkRestoration(
+  localPath: string,
+  storePath: string,
+  identity: ProjectLinkIdentity
+): Promise<ProjectLinkRestorationPlan> {
+  if (await isSymlink(localPath)) {
+    const target = await readLink(localPath);
+    if (!target) throw new Error(`无法读取项目链接目标: ${localPath}`);
+    const sourcePath = path.resolve(path.dirname(localPath), target);
+    const source = await inspectRestorationSource(sourcePath, storePath, identity);
+    if (!source) {
+      throw new Error(`项目顶层链接不属于 Store 登记依赖: ${localPath} -> ${sourcePath}`);
+    }
+    assertTopLevelRestorationSource(
+      sourcePath,
+      source.sourceRealPath,
+      source.commitRealPath,
+      identity
+    );
+    return {
+      kind: 'top-level',
+      localPath,
+      entries: [
+        {
+          linkPath: localPath,
+          sourcePath,
+        },
+      ],
+    };
+  }
+
+  let entries;
+  try {
+    entries = await fs.readdir(localPath, { withFileTypes: true });
+  } catch (err) {
+    if (isPathMissingError(err)) return { kind: 'none', localPath, entries: [] };
+    throw err;
+  }
+
+  const linkedEntries: ProjectLinkRestorationPlan['entries'] = [];
+  for (const entry of entries) {
+    const entryPath = path.join(localPath, entry.name);
+    if (!(await isSymlink(entryPath))) continue;
+    const target = await readLink(entryPath);
+    if (!target) throw new Error(`无法读取多平台项目链接目标: ${entryPath}`);
+    const sourcePath = path.resolve(path.dirname(entryPath), target);
+    const source = await inspectRestorationSource(sourcePath, storePath, identity);
+    if (!source) {
+      logger.debug(
+        `[linker] 保留非受管项目链接: local=${localPath}, entry=${entry.name}, source=${sourcePath}`
+      );
+      continue;
+    }
+    assertNestedRestorationSource(
+      entry.name,
+      sourcePath,
+      source.sourceRealPath,
+      source.commitRealPath,
+      identity
+    );
+    linkedEntries.push({
+      linkPath: entryPath,
+      sourcePath,
+    });
+  }
+
+  return {
+    kind: linkedEntries.length > 0 ? 'multi-platform' : 'none',
+    localPath,
+    entries: linkedEntries,
+  };
+}
+
+/**
+ * 按只读检查得到的计划还原项目链接。每个目标在复制前由同一项目事务备份，
+ * 任意条目失败后，调用方可以一次回滚全部已处理路径。
+ */
+export async function restoreProjectLinksTransactionally(
+  plan: ProjectLinkRestorationPlan,
+  transaction: Transaction
+): Promise<boolean> {
+  if (plan.kind === 'none') return false;
+
+  for (const entry of plan.entries) {
+    await transaction.preparePathReplacement(entry.linkPath, entry.sourcePath);
+    logger.debug(
+      `[linker] 项目链接还原复制开始: transaction=${transaction.id}, kind=${plan.kind}, ` +
+        `source=${entry.sourcePath}, target=${entry.linkPath}, state=copying`
+    );
+    await copyDir(entry.sourcePath, entry.linkPath, { preserveSymlinks: true });
+    logger.debug(
+      `[linker] 项目链接还原复制完成: transaction=${transaction.id}, kind=${plan.kind}, ` +
+        `source=${entry.sourcePath}, target=${entry.linkPath}, state=restored`
+    );
+  }
+  return true;
 }
 
 /**

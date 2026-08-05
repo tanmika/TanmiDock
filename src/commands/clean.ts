@@ -3,7 +3,10 @@
  */
 import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
-import { getRegistry } from '../core/registry.js';
+import {
+  openRegistryReadOnly,
+  prepareRegistryForWrite,
+} from '../core/registry-lifecycle.js';
 import * as config from '../core/config.js';
 import { SpaceService } from '../core/space/service.js';
 import { getUnknownIntegrityCommitKeys } from '../core/store-integrity.js';
@@ -29,7 +32,8 @@ export function createCleanCommand(): Command {
     .action(async (options) => {
       await ensureInitialized();
       try {
-        await withGlobalLock(() => cleanLibraries(options));
+        if (options.dryRun) await cleanLibraries(options);
+        else await withGlobalLock(() => cleanLibraries(options));
       } catch (err) {
         error((err as Error).message);
         process.exit(1);
@@ -245,11 +249,17 @@ export async function cleanLibraries(options: CleanOptions): Promise<void> {
   if (options.dryRun && config.checkConfigVersion(cfg) === 'migrate') {
     throw new Error('配置需要迁移；dry-run 不会修改配置，请先运行一次普通命令完成迁移');
   }
-  const registry = getRegistry();
-  await registry.load({ migrate: !options.dryRun });
   const cleanStrategy = cfg.cleanStrategy ?? 'unreferenced';
   const unusedDays = cfg.unusedDays ?? 30;
   const storePath = cfg.storePath;
+  const registry = options.dryRun
+    ? await openRegistryReadOnly({ command: 'clean-dry-run' })
+    : (
+        await prepareRegistryForWrite({
+          command: 'clean',
+          storeRoot: storePath,
+        })
+      ).registry;
   const spaceService = new SpaceService(registry, storePath);
   const executor = spaceService.createCleanupExecutor();
 

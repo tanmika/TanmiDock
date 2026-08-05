@@ -242,6 +242,27 @@ function assertOperationValid(log: TransactionLog, op: Operation, index: number)
     return;
   }
 
+  if (op.source === 'project-file-removal') {
+    const expectedBackup = expectedReplacementBackup(op.target, log.id, index, 'file');
+    const expectedSnapshotTemp = `${expectedBackup}.copying`;
+    if (!isProjectTarget(log, op.target)) {
+      throw new Error(`项目文件快照目标超出项目范围: ${op.target}`);
+    }
+    if (op.targetExisted) {
+      if (
+        !op.backup ||
+        !transactionPathsEqual(op.backup, expectedBackup) ||
+        !op.temp ||
+        !transactionPathsEqual(op.temp, expectedSnapshotTemp)
+      ) {
+        throw new Error(`项目文件快照操作 ${index} 的备份关系无效`);
+      }
+    } else if (op.backup !== undefined || op.temp !== undefined) {
+      throw new Error(`缺失项目文件的快照操作 ${index} 不应包含备份产物`);
+    }
+    return;
+  }
+
   if (
     path.basename(path.dirname(op.target)) !== '.cache' ||
     !op.source ||
@@ -785,6 +806,14 @@ export class Transaction {
       );
     }
     await this.markCompleted(operationIndex);
+  }
+
+  /**
+   * 在删除项目内的管理标记前保存文件快照。该接口只允许项目范围内的文件，
+   * 回滚时恢复原内容，提交后清理快照产物。
+   */
+  async prepareProjectFileRemoval(target: string): Promise<void> {
+    await this.prepareFileSnapshot(target, 'project-file-removal');
   }
 
   private async prepareReplacementBackup(

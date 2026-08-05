@@ -1,4 +1,4 @@
-import { getRegistry } from '../registry.js';
+import { openRegistryReadOnly } from '../registry-lifecycle.js';
 import * as store from '../store.js';
 import {
   buildCleanupCandidates,
@@ -17,6 +17,7 @@ import type {
   CleanupCandidate,
   CleanupPlan,
   ProjectSpaceReport,
+  ProjectReferenceRepairTarget,
   SharingSpaceReport,
   SpaceCalibrationPlan,
   SpaceSnapshotProgress,
@@ -93,8 +94,8 @@ export class SpaceService {
     return buildCalibrationPlan(snapshot);
   }
 
-  repairProjectReferences() {
-    return repairRecordedProjectReferences(this.registry, this.storePath);
+  repairProjectReferences(targets: ProjectReferenceRepairTarget[]) {
+    return repairRecordedProjectReferences(this.registry, this.storePath, targets);
   }
 
   createCalibrationExecutor(): CalibrationExecutor {
@@ -103,8 +104,7 @@ export class SpaceService {
 }
 
 export async function createSpaceService(): Promise<SpaceService> {
-  const registry = getRegistry();
-  await registry.load();
+  const registry = await openRegistryReadOnly({ command: 'space-service' });
   const storePath = await store.getStorePath();
   return new SpaceService(registry, storePath);
 }
@@ -114,7 +114,11 @@ export { measureDirectory, isPathInsideStore, pathExists } from './meter.js';
 export { estimateDownloadSpace, estimateMigrationSpace } from './estimator.js';
 export { CleanupExecutor } from './cleanup-executor.js';
 export { CalibrationExecutor } from './calibration-executor.js';
-export { buildCalibrationPlan, calibrationPlanSignature } from './calibration-planner.js';
+export {
+  buildCalibrationPlan,
+  calibrationPlanSignature,
+  compareCalibrationPlanScope,
+} from './calibration-planner.js';
 export {
   buildUnreferencedSelectionSummary,
   buildHalfCleanupSelectionSummary,

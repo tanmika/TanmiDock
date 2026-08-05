@@ -11,6 +11,7 @@ import {
   releaseGlobalLock,
   withGlobalLock,
 } from '../../src/utils/global-lock.js';
+import { CommandFailure, EXIT_CODES } from '../../src/utils/exit-codes.js';
 
 interface ChildMessage {
   event: 'ready' | 'acquired' | 'released' | 'error';
@@ -260,6 +261,9 @@ describe.sequential('global lock', () => {
     await expect(acquireGlobalLock()).resolves.toBe(true);
 
     const error = await withGlobalLock(async () => undefined).catch((reason: unknown) => reason);
+
+    expect(error).toBeInstanceOf(CommandFailure);
+    expect(error).toMatchObject({ exitCode: EXIT_CODES.LOCK_HELD });
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toContain('异常终止的锁会在 30 秒后自动过期');
     expect((error as Error).message).not.toContain('rm -rf');
