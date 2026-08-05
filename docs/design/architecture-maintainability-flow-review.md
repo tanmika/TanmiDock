@@ -17,13 +17,13 @@
 ## 二、当前状态
 
 - 当前分支：`develop`
-- 当前提交：`52a9e04`
+- 当前提交：`1721ee2`
 - 软件包版本：`1.1.0-beta`
 - 配置版本：`1.2.0`
 - `v1.0.3..HEAD`：11 个提交，101 个文件发生变化
 - 生产代码：约 35,093 行
 - 测试代码：约 39,852 行
-- 最近验证：73 个测试文件，1,241 项通过，2 项跳过
+- 最近验证：80 个测试文件，1,303 项通过，2 项跳过
 - 本轮开始时工作区存在四个未跟踪本地资料和 `log.txt`，实施过程不得删除或覆盖
 
 ## 三、总体判断
@@ -187,8 +187,8 @@ flowchart TD
 | 0 | 记录架构评审、范围和验收条件 | 完成 | 主代理 | 主代理交叉核对 | 通过 |
 | 1 | 事务错误传播与失败提交条件 | 完成 | `phase1_integrity_fixes` 等 | `phase1_final_arch_review` | 通过 |
 | 2 | 统一项目依赖图 | 完成 | `phase2_core_review_tests`、`phase2_status_unavailable`、主代理 | `phase2_final_arch_review` 等三轮复核 | 通过 |
-| 3 | 分离 Registry 读取、迁移与恢复 | 待复核 | `phase3_registry_core`、`phase3_check_workflow`、`phase3_write_command_tests`、主代理 | `phase3_final_arch_review` 执行中 | 实施与完整验证通过 |
-| 4 | 拆分 Store 变更协调与操作处理 | 未开始 | 待分配 | 待执行 | 待执行 |
+| 3 | 分离 Registry 读取、迁移与恢复 | 完成 | `phase3_registry_core`、`phase3_check_workflow`、`phase3_write_command_tests`、主代理 | `phase3_final_arch_review` | 通过 |
+| 4 | 拆分 Store 变更协调与操作处理 | 完成 | 主代理、`phase4_test_structure` | `phase4_final_quality_review`、`phase4_replacement_regression_review` | 通过 |
 | 5 | 拆分 `link`、`check`、`migrate` 应用协调 | 未开始 | 待分配 | 待执行 | 待执行 |
 | 6 | 拆分 CodePac 客户端与下载执行 | 未开始 | 待分配 | 待执行 | 待执行 |
 | 7 | 整理日志基础能力、类型和测试接口 | 未开始 | 待分配 | 待执行 | 待执行 |
@@ -731,6 +731,256 @@ interface RegistryMigrationResult {
 - 各操作共享 Store 根目录校验、内容身份和 Registry 访问能力。
 - 各日志继续保留自身状态规则。
 
+#### 12.1 调查范围与现状
+
+本阶段已完成三组独立只读调查：
+
+- 普通导入与已登记内容替换。
+- 平台转 General 与 General 转平台。
+- 四类 Store 变更日志的恢复协调、状态规则和测试覆盖。
+
+调查确认 `StoreImportService` 当前共 3,253 行，同时承担以下职责：
+
+- 平台导入、General 导入和本地嵌套库导入的入口协调。
+- 父库预检、嵌套依赖处理、循环检查和同库同版本串行。
+- 普通导入来源规划、暂存、提升、Registry 提交和前向恢复。
+- 历史完整性内容及显式损坏目标的整项替换、旧快照恢复和提交后清理。
+- 两个方向的布局转换规划、执行、外层项目事务协作、恢复和清理。
+- 四类 Store 变更日志的检查、固定顺序恢复和数量汇总。
+- Store 实体根目录、写入边界、内容身份和 Registry 快照比较。
+
+四个日志模块合计 1,614 行。它们虽然存在重复的文件读写和路径校验，但分别维护不同的
+阶段、目标状态和恢复判断。本阶段不统一日志文件基础设施，也不合并日志状态模型。
+
+当前直接调用关系保持清楚：
+
+```mermaid
+flowchart TD
+    LINK[link 项目事务] --> FACADE[StoreImportService]
+    LIFE[Registry 写入准备] --> FACADE
+    CHECK[check 只读报告] --> J1[普通导入日志]
+    CHECK --> J2[替换日志]
+    CHECK --> J3[平台转 General 日志]
+    CHECK --> J4[General 转平台日志]
+
+    FACADE --> IMPORT[普通导入]
+    FACADE --> REPLACE[内容替换]
+    FACADE --> P2G[平台转 General]
+    FACADE --> G2P[General 转平台]
+    FACADE --> RECOVERY[恢复协调]
+
+    RECOVERY --> P2G
+    RECOVERY --> G2P
+    RECOVERY --> REPLACE
+    RECOVERY --> IMPORT
+```
+
+#### 12.2 必须保持的业务语义
+
+普通导入继续采用前向恢复：
+
+- 父库在嵌套依赖前完成第一次预检。
+- 嵌套依赖在父库取得串行队列前处理，避免交叉依赖互相等待。
+- 父库进入同库同版本队列后再次预检，识别排队期间的 Store 和 Registry 变化。
+- `prepared` 或 `staging` 中断放弃未提升内容；`staged` 或 `promoting` 中断继续提升；
+  `promoted` 补充 Registry；`registry-saved` 核验后清理日志。
+- Registry 保存失败时保留已经验证的缓存，由后续恢复补充登记。
+
+已登记内容替换继续采用旧快照恢复：
+
+- 同批包含缺失平台和替换平台时，先提交缺失平台，再开始替换旧内容。
+- 所有新内容暂存并验证完成后，才逐项备份旧内容。
+- `_shared` 作为整目录替换，旧文件不会混入新内容。
+- 新 Registry、新库级登记和磁盘内容全部匹配时完成清理；其他可确认状态恢复旧目录和旧
+  Registry；快照之外的变化保留现场并停止。
+
+两个布局转换继续采用各自的独立协议：
+
+- 平台转 General 逐项备份旧平台及已有 `_shared`，提升单一 General 内容。
+- General 转平台整体备份旧 `_shared`，再逐项提升平台内容和新的 `_shared`。
+- 转换只处理父库，不重复导入嵌套依赖。
+- Registry 的完整旧快照或完整新快照决定恢复方向，日志阶段只表示操作进度。
+- 外层项目事务提交后执行 `finalize()`；外层 Registry 恢复后再根据日志恢复 Store。
+- 新旧混合登记、无项目登记依据的新增引用、重复引用、异常 `unlinkedAt`、库级登记变化或
+  外部磁盘内容变化均保留日志和备份并停止。
+
+四类操作共同保持以下保护：
+
+- Store 配置根目录可以是符号链接；进入实体根目录后的待写入父级必须是实体目录。
+- 日志记录的 Store 实体目录必须与当前 Store 一致。
+- 同一库版本出现未知完整性版本时保护整个版本。
+- 下载来源保留同文件系统移动和跨文件系统复制行为；本地来源始终保留。
+- 自定义日志目录的现有位置规则保持不变。
+- 现有命令参数、用户交互、Store 布局、Registry 格式和恢复数量含义保持不变。
+
+#### 12.3 恢复协调问题
+
+当前 `recoverPending()` 按以下固定顺序处理：
+
+1. 平台转 General。
+2. General 转平台。
+3. 已登记内容替换。
+4. 普通导入。
+
+该顺序符合现有目录转换与内容恢复关系，需要保持。同一类型内部继续按日志创建时间处理，
+不增加跨类型全局时间排序规则。
+
+现有实现会完成前一类恢复后才检查下一类日志。如果后一类存在损坏日志，前一类可能已经修改
+Store 或 Registry，最终命令虽然失败，系统状态已经部分变化。阶段四需要把恢复协调分为两段：
+
+1. 只读检查全部四类日志，汇总损坏文件，并验证 Store 实体目录、恢复路径和未知完整性版本
+   等执行前条件。任一类型无法安全处理时，不开始任何 Store 恢复。
+2. 全部检查通过后按现有固定顺序恢复。每项执行前重新核验 Registry 快照和磁盘内容，避免
+   使用检查阶段的过期判断；执行中断继续由该操作自己的日志规则处理。
+
+这项变化只修正恢复入口的部分执行问题，不改变任何单类日志的恢复方向和状态规则。
+
+#### 12.4 修改边界
+
+允许修改：
+
+- `src/core/store-import.ts`：保留公开入口，移出具体操作和恢复实现。
+- 新增阶段四内部模块，分别承接普通导入、替换、两个布局方向、恢复协调和 Store 变更共享
+  能力。
+- 四个现有 Store 日志模块只补充操作模块需要的窄接口、注释和日志；不改变数据格式、版本、
+  阶段和目标状态。
+- `tests/core/store-import.test.ts` 保留公开入口回归，并将具体操作测试迁移到对应模块。
+- 新增恢复协调顺序、全量检查和零恢复保护测试。
+- `tests/integration/tc017-link-command.test.ts`、`tc022-store-integrity.test.ts` 只补充阶段四行为
+  回归，不拆分命令流程。
+
+保持不变：
+
+- `link` 的依赖计划、下载、项目目录预检、项目事务、Registry 保存、项目事务提交、转换清理
+  和结果展示顺序。
+- `check` 的问题模型、交互和修复流程。
+- `RegistryManager` 已有原子导入、替换恢复和双向布局转换接口。
+- 项目事务与 Store 事务的独立提交边界。
+- 日志文件通用仓库、日志目录枚举基础能力和进程日志状态，留到阶段七。
+- 软件包版本、配置版本、发布内容和 `gitLightweightDownload`。
+
+#### 12.5 范围核对结果
+
+三组调查均确认，阶段四可以在上述范围内完成职责拆分，不需要进入阶段五的命令应用协调，
+也不需要修改 Registry 或日志持久化架构。当前需要用户核对的边界只有两项：
+
+- `StoreImportService` 继续作为唯一公开入口，现有调用方保持不变。
+- 四类恢复增加“全部只读检查通过后再开始执行”的统一准备阶段。
+
+#### 12.6 内部模块与接口
+
+阶段四使用七个内部模块，不增加新的命令层或 Registry 包装层：
+
+| 模块 | 职责 |
+|---|---|
+| `store-mutation-support.ts` | Store 实体根目录、写入边界、内容身份、快照比较和来源复制核验 |
+| `store-import-planner.ts` | 将下载或本地来源解释为平台目标、共享目标和跳过目标 |
+| `store-import-operation.ts` | 普通导入的暂存、提升、Registry 提交、结束处理和前向恢复 |
+| `store-replacement-operation.ts` | 已登记内容替换、旧快照恢复、提交判断、结束处理和恢复 |
+| `store-platform-to-general-conversion.ts` | 平台转 General 的规划、执行、回滚、结束处理和恢复 |
+| `store-general-to-platform-conversion.ts` | General 转平台的规划、执行、回滚、结束处理和恢复 |
+| `store-recovery-coordinator.ts` | 四类日志统一只读检查、固定顺序执行、数量汇总和整体日志 |
+
+`store-import.ts` 继续导出当前公开类型和 `StoreImportService`。公开方法的参数、返回值和异常
+语义保持不变，内部通过以下窄接口协作：
+
+```ts
+interface StoreImportPlanner {
+  validateLibraryRequest(
+    options: StoreImportOptions,
+    platforms: string[]
+  ): Promise<Set<string>>;
+  validateGeneralRequest(options: StoreImportOptions): Promise<GeneralImportValidation>;
+  plan(
+    options: StoreImportOptions,
+    platforms: string[],
+    includeExisting: boolean,
+    includeShared: boolean
+  ): Promise<PlannedImport>;
+}
+
+interface OrdinaryStoreImportOperation {
+  execute(request: OrdinaryStoreImportRequest): Promise<PlannedTarget[]>;
+  inspectPending(): Promise<StoreImportRecoveryInspection>;
+  validatePending(inspection: StoreImportRecoveryInspection): Promise<void>;
+  recoverPending(inspection: StoreImportRecoveryInspection): Promise<number>;
+}
+
+interface StoreReplacementOperation {
+  execute(request: StoreReplacementRequest): Promise<void>;
+  inspectPending(): Promise<StoreReplacementRecoveryInspection>;
+  validatePending(inspection: StoreReplacementRecoveryInspection): Promise<void>;
+  recoverPending(inspection: StoreReplacementRecoveryInspection): Promise<number>;
+}
+
+interface StoreLayoutConversionOperation<TOptions> {
+  validate(options: TOptions): Promise<void>;
+  convert(options: TOptions): Promise<StoreLayoutConversionResult>;
+  inspectPending(): Promise<StoreLayoutRecoveryInspection>;
+  validatePending(inspection: StoreLayoutRecoveryInspection): Promise<void>;
+  recoverPending(inspection: StoreLayoutRecoveryInspection): Promise<number>;
+}
+```
+
+上述接口为职责约束，实施时允许根据 TypeScript 类型推导减少重复声明，但不得把具体恢复状态
+判断移入恢复协调器，也不得让操作模块反向依赖 `StoreImportService`。
+
+恢复协调器显式保存四类固定顺序，不建立动态插件机制：
+
+```ts
+class StoreRecoveryCoordinator {
+  async recoverPending(): Promise<number>;
+}
+```
+
+`recoverPending()` 先取得四类检查结果并完成只读验证，再依次调用两个转换方向、替换和普通
+导入的恢复接口。任一只读验证失败时，四类执行接口均不调用。执行阶段任一项失败时停止后续
+恢复，保留已经完成的独立事务和失败事务日志，并记录各类完成数量。
+
+#### 12.7 实施顺序
+
+1. 提取 Store 变更共享安全能力和来源规划，保持现有调用结果；先运行普通导入和双向转换
+   规划测试。
+2. 提取普通导入操作和替换操作，保留 `StoreImportService` 的策略判断及两类操作顺序；运行
+   导入、替换、嵌套依赖和并发测试。
+3. 分别提取两个布局转换方向，保留现有 `StoreLayoutConversionResult` 及外层项目事务协作；
+   运行两个方向的核心和 `link` 集成测试。
+4. 新增恢复协调器，先检查四类日志再按固定顺序执行；运行恢复顺序、损坏日志零恢复和
+   Registry 生命周期测试。
+5. 补齐关键日志、接口注释和测试分层，删除 `store-import.ts` 中已经迁出的重复实现。
+6. 执行独立架构复核、完整测试、构建、代码检查和差异检查；复核通过后更新阶段状态。
+
+每一步只迁移一组完整职责及其测试。不得通过保留旧实现分支维持两套实现，也不得在同一步
+顺带调整 `link`、`check` 或 Registry 的应用流程。
+
+#### 12.8 验证与日志要求
+
+| 验证项 | 方法 | 预期 |
+|---|---|---|
+| 公开入口 | `tests/core/store-import.test.ts` | 参数、返回值、异常和调用顺序保持不变 |
+| 普通导入 | 操作模块测试 | 六个日志阶段、前向恢复、来源变化和 Registry 失败行为保持 |
+| 内容替换 | 操作模块测试 | 暂存、备份、提升、回滚、提交后清理和快照保护保持 |
+| 双向转换 | 两个方向的模块测试 | 规划、执行、旧/新快照判断、外部内容和再次中断全部覆盖 |
+| 恢复协调 | 协调器测试 | 四类先检查、固定顺序、后一类损坏时零恢复、失败后停止 |
+| 外层事务 | `tc017-link-command.test.ts` | 项目提交后结束处理，项目恢复后恢复 Store，第二项失败可恢复 |
+| 完整性 | `tc022-store-integrity.test.ts` | 未知完整性版本、损坏日志和 Store 目录边界保持保护 |
+| 生命周期 | `registry-lifecycle.test.ts` | 项目事务恢复、重新读取 Registry、Store 恢复顺序保持 |
+| 整体回归 | 构建、代码检查、完整测试 | 无类型、规范和行为变化 |
+| 差异检查 | `git diff --check` | 无空白错误和无关文件修改 |
+
+操作模块日志继续使用现有四类名称，并覆盖请求来源、库、版本、平台、事务编号、当前阶段、
+暂存与目标、内容身份、Registry 调用及返回、恢复方向、现场保留状态和最终结果。
+
+恢复协调器新增以下整体日志：
+
+- 开始时记录 Store、日志目录和固定处理顺序。
+- 只读检查完成时记录每类待处理数、损坏数和阻止执行的类型。
+- 每类执行前后记录输入数量、完成数量和累计完成数量。
+- 失败时记录类型、事务、阶段、已完成数量、现场保留状态和停止后续处理。
+- 成功时记录四类完成数量和总数。
+
+不增加新的持久日志文件，不修改用户可见成功文案。
+
 ### 阶段五：应用协调
 
 - `link` 分为计划、下载、Store 处理、项目目录处理、登记提交和结果展示。
@@ -884,9 +1134,50 @@ interface RegistryMigrationResult {
 - 最终验证：`npm run build`、`npm run lint` 和 `git diff --check` 通过。完整 `npm test` 共
   75 个测试文件、1,279 项通过、2 项按设计跳过，没有失败。
 
-### 阶段 4 至阶段 8
+### 阶段 4
 
-- 状态：未开始
+- 状态：完成。
+- 职责拆分：`StoreImportService` 从 3,253 行降至 931 行，继续作为唯一生产入口，保留嵌套
+  依赖处理、同库同版本串行和公开类型。普通导入、内容替换、平台转 General、General 转平台、
+  来源规划、共享安全能力和恢复协调分别进入七个内部模块，没有保留第二套实现。
+- 恢复协调：四类日志先全部检查并完成只读验证，全部通过后再按“平台转 General、General 转
+  平台、内容替换、普通导入”的固定顺序执行。每类实际执行前重新验证；损坏日志和验证失败
+  日志均包含操作类型、事务编号、阶段、累计完成数量和现场状态。
+- 内容安全：内容替换和双向布局转换在回滚或结束处理删除任何正式目录、备份或暂存目录前，
+  都验证路径归属与内容身份。备份变化、正式位置出现外部内容、Registry 新旧快照混合、未知
+  完整性版本及非空事务暂存目录均保留现场和日志并停止。
+- Registry 提交快照：高风险集成测试发现库级预览的 `lastAccess` 会被导入条目或待删除旧条目
+  覆盖，导致成功替换被误判为未提交。Registry 原子导入在内存和磁盘分支统一采用“显式库级
+  预览、新导入条目、待删除旧条目”的元数据优先级；内容替换在生成新条目时确定无引用时间
+  标记，使事务日志、库级预览和真实写入使用同一完整快照。严格的新旧快照判断、外部变化
+  保护和 Registry 格式保持不变。
+- 测试职责：`store-import.test.ts` 只保留公开入口、嵌套依赖、串行和跨模块行为；普通导入、
+  内容替换、两个布局方向及恢复协调分别使用独立测试文件。迁移前 111 项相关测试完整保留，
+  并增加只读验证后状态再次变化、Registry 快照回调失败、项目平台引用分配和分类日志检查
+  失败、普通合并多删除失败原子性及无引用时间标记一致性测试，共 123 项。
+- 独立复核：首轮高强度复核发现内容替换回滚、三个结束处理、事务暂存目录及恢复协调失败
+  日志存在保护缺口；修正后补充备份身份、正式目录归属、完整 Registry 快照和分类日志测试。
+  测试拆分代理确认没有遗漏或重复。真实 Registry 复核随后发现并定位上述提交快照偏差，修正
+  后 10 项失败全部恢复通过。
+- 第二轮独立复核：发现双向转换测试替身在 Registry 快照回调失败时会留下部分状态，且没有
+  按项目实际平台分配引用；同时发现内容替换快照不一致日志无法指出完整字段差异，恢复协调的
+  分类日志检查异常缺少类型信息。修正后，测试替身使用临时草案并在回调成功后一次替换状态，
+  按项目直接依赖和隐式引用分配平台引用；内容替换日志输出完整 StoreEntry 和 LibraryInfo
+  差异字段，分类日志检查记录操作类型、异常和未修改状态。
+- 测试替身复核：普通合并分别生成当前内存与持久化结果，保留两边原有引用和时间信息；双向
+  转换同时验证持久化旧 Store 快照与当前项目迁移状态，只把参与迁移的项目快照写入持久化
+  项目。快照回调、多个删除目标或项目预检任一失败时，当前状态与持久化状态均保持不变。
+- 主代理复核：生产调用方仍只依赖 `StoreImportService`；四类日志格式、状态规则、Store 布局、
+  Registry 格式、命令流程和用户交互保持不变。`package.json`、`package-lock.json`、`README.md`、
+  `CHANGELOG.md`、`.gitignore`、软件包版本、配置版本和 `gitLightweightDownload` 均未修改。
+- 最终验证：`npm run build`、`npm run lint` 和 `git diff --check` 通过；`tc017-link-command` 与
+  `tc022-store-integrity` 共 132 项通过；完整测试共 80 个测试文件、1,308 项通过、2 项按设计
+  跳过，没有失败。`format:check` 仍报告仓库既有的 114 个文件格式差异，本阶段没有执行全项目
+  格式化。
+
+### 阶段 5 至阶段 8
+
+- 状态：未开始。
 - 每阶段进入实施时追加独立记录，禁止一次性标记完成。
 
 ## 十五、最终验收

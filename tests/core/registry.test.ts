@@ -914,7 +914,7 @@ describe('registry', () => {
             isGeneral: false,
             referencedBy: [],
             createdAt: '2026-01-01',
-            lastAccess: '2026-01-01',
+            lastAccess: '2026-01-02',
           },
         ]
       );
@@ -929,6 +929,7 @@ describe('registry', () => {
       expect(persisted.libraries['mylib:commit1']).toMatchObject({
         platforms: ['macOS'],
         referencedBy: [],
+        lastAccess: '2026-01-02',
       });
       expect(registry.getProjectByPath('/pending-project')).toBeDefined();
     });
@@ -1594,6 +1595,58 @@ describe('registry', () => {
         size: 33,
         isGeneral: false,
       });
+    });
+
+    it('keeps explicit library metadata when one import adds entries and removes an old layout', async () => {
+      const oldGeneral = {
+        libName: 'mylib',
+        commit: 'commit1',
+        platform: 'general',
+        branch: 'old-branch',
+        url: 'https://old.test/mylib.git',
+        size: 10,
+        usedBy: [],
+        createdAt: '2025-01-01',
+        lastAccess: '2025-01-02',
+      };
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: { 'mylib:commit1:general': oldGeneral },
+          manualUnavailablePlatforms: {},
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+      const importedEntry = {
+        ...oldGeneral,
+        platform: 'macOS',
+        branch: 'new-branch',
+        url: 'https://new.test/mylib.git',
+        size: 20,
+        createdAt: '2026-01-01',
+        lastAccess: '2026-01-02',
+      };
+      const preview = registry.previewLibraryFromStores(
+        { ...importedEntry, lastAccess: '2026-01-03' },
+        [importedEntry],
+        ['mylib:commit1:general']
+      );
+      expect(preview).not.toBeNull();
+
+      await registry.mergeImportedStoresAtomically(
+        [importedEntry],
+        [preview!],
+        ['mylib:commit1:general']
+      );
+
+      expect(registry.getLibrary('mylib:commit1')).toEqual(preview);
+      const diskRegistry = JSON.parse(String(fsMock.writeFile.mock.calls.at(-1)?.[0]));
+      expect(diskRegistry.libraries['mylib:commit1']).toEqual(preview);
     });
 
     it('syncs linked library metadata from all Store entries and counts shared once', async () => {

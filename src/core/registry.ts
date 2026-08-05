@@ -465,11 +465,8 @@ class RegistryManager {
     this.ensureLoaded();
     if (entries.length === 0 && libraries.length === 0 && removeStoreKeys.length === 0) return;
 
-    const metadataByCommit = new Map<string, LibraryInfoMetadata>();
-    const rememberMetadata = (metadata: LibraryInfoMetadata): void => {
-      metadataByCommit.set(JSON.stringify([metadata.libName, metadata.commit]), metadata);
-    };
-    for (const library of libraries) rememberMetadata(library);
+    const metadataKey = (metadata: LibraryInfoMetadata): string =>
+      JSON.stringify([metadata.libName, metadata.commit]);
     for (const entry of entries) {
       if (hasUnknownIntegrityVersion(entry)) {
         throw new Error(
@@ -477,12 +474,22 @@ class RegistryManager {
             `${entry.platform}:v${entry.integrityVersion}`
         );
       }
-      rememberMetadata(entry);
     }
-    for (const key of removeStoreKeys) {
-      const current = this.registry.stores[key];
-      if (current) rememberMetadata(current);
-    }
+    /**
+     * 同一提交可能同时包含旧条目删除、新条目导入和显式库级预览。
+     * 元数据按旧条目、新条目、显式预览依次覆盖，保证事务预览与最终登记使用同一份库级信息。
+     */
+    const collectMetadata = (targetRegistry: Registry): Map<string, LibraryInfoMetadata> => {
+      const collected = new Map<string, LibraryInfoMetadata>();
+      for (const key of removeStoreKeys) {
+        const current = targetRegistry.stores[key];
+        if (current) collected.set(metadataKey(current), current);
+      }
+      for (const entry of entries) collected.set(metadataKey(entry), entry);
+      for (const library of libraries) collected.set(metadataKey(library), library);
+      return collected;
+    };
+    const metadataByCommit = collectMetadata(this.registry);
     for (const metadata of metadataByCommit.values()) {
       this.assertCommitMutationAllowed(this.registry, metadata.libName, metadata.commit);
     }
@@ -515,13 +522,7 @@ class RegistryManager {
     await ensureConfigDir();
     await withFileLock(registryPath, async () => {
       const diskRegistry = await this.readRegistryForMutation(registryPath);
-      const diskMetadata = new Map(metadataByCommit);
-      for (const key of removeStoreKeys) {
-        const current = diskRegistry.stores[key];
-        if (current) {
-          diskMetadata.set(JSON.stringify([current.libName, current.commit]), current);
-        }
-      }
+      const diskMetadata = collectMetadata(diskRegistry);
       for (const metadata of diskMetadata.values()) {
         this.assertCommitMutationAllowed(diskRegistry, metadata.libName, metadata.commit);
       }
@@ -557,7 +558,7 @@ class RegistryManager {
     logger.debug(
       `[registry] Store 导入登记保存完成: entries=${entries.length}, libraries=${libraries.length}, removed=${removeStoreKeys.join(',') || 'none'}, keys=${entries
         .map((entry) => this.getStoreKey(entry.libName, entry.commit, entry.platform))
-        .join(',')}`
+        .join(',')}, metadataPriority=library>entry>removed`
     );
   }
 
