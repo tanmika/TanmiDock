@@ -17,13 +17,13 @@
 ## 二、当前状态
 
 - 当前分支：`develop`
-- 当前提交：`1721ee2`
+- 本批基准提交：`44c5a2d`
 - 软件包版本：`1.1.0-beta`
 - 配置版本：`1.2.0`
-- `v1.0.3..HEAD`：11 个提交，101 个文件发生变化
-- 生产代码：约 35,093 行
-- 测试代码：约 39,852 行
-- 最近验证：80 个测试文件，1,303 项通过，2 项跳过
+- `v1.0.3..44c5a2d`：14 个提交，138 个文件发生变化
+- 当前生产代码：约 44,922 行
+- 当前测试代码：约 54,132 行
+- 最近验证：83 个测试文件，1,515 项通过，2 项跳过
 - 本轮开始时工作区存在四个未跟踪本地资料和 `log.txt`，实施过程不得删除或覆盖
 
 ## 三、总体判断
@@ -189,7 +189,7 @@ flowchart TD
 | 2 | 统一项目依赖图 | 完成 | `phase2_core_review_tests`、`phase2_status_unavailable`、主代理 | `phase2_final_arch_review` 等三轮复核 | 通过 |
 | 3 | 分离 Registry 读取、迁移与恢复 | 完成 | `phase3_registry_core`、`phase3_check_workflow`、`phase3_write_command_tests`、主代理 | `phase3_final_arch_review` | 通过 |
 | 4 | 拆分 Store 变更协调与操作处理 | 完成 | 主代理、`phase4_test_structure` | `phase4_final_quality_review`、`phase4_replacement_regression_review` | 通过 |
-| 5 | 拆分 `link`、`check`、`migrate` 应用协调 | 执行中 | `phase5_link_investigation`、`phase5_check_investigation` | 待执行 | 设计已复核 |
+| 5 | 拆分 `link`、`check`、`migrate` 应用协调 | 执行中 | `phase5_link_investigation`、`phase5_check_investigation`、主代理 | `phase5_planning_cancel_final`、`phase5_store_git_final` 及交叉复核 | 第一批通过 |
 | 6 | 拆分 CodePac 客户端与下载执行 | 未开始 | 待分配 | 待执行 | 待执行 |
 | 7 | 整理日志基础能力、类型和测试接口 | 未开始 | 待分配 | 待执行 | 待执行 |
 | 8 | 完整回归与最终架构复核 | 未开始 | 待分配 | 待执行 | 待执行 |
@@ -1385,8 +1385,9 @@ class StoreMigrationCoordinator {
 ### 阶段 5
 
 - 状态：执行中。`migrate`、`check`、空间校准、清理恢复和 Registry 生命周期的实施、独立
-  复核与复核修正均已完成；`link` 的计划、下载、Store、项目目录、Registry 提交和总协调器
-  尚未开始。
+  复核与复核修正均已完成；`link` 第一批计划服务、取消恢复、General 跨版本切换、历史登记
+  分类和 Store 根 Git 元数据处理已经完成。下载、Store、项目目录、Registry 提交和总协调器
+  仍按阶段五设计继续实施。
 - 独立调查：分别完成 `link`、`check` 和 `migrate` 的职责、调用关系、事务边界、恢复规则、
   日志和测试调查；三项调查均未修改代码。
 - 设计记录：确定命令层只保留参数、交互和展示；核心协调器分别承担链接阶段顺序、检查计划
@@ -1513,6 +1514,36 @@ class StoreMigrationCoordinator {
   临时目录，沙盒内因权限限制失败，在沙盒外单独运行 13 项全部通过。
 - 保护项核对：软件包版本、配置版本、命令参数、用户文案、Store 布局、Registry 格式、
   `gitLightweightDownload`、README、CHANGELOG、`.gitignore` 和四份本地资料均未修改。
+- `link` 第一批计划能力：新增 `LinkPlanningService`，统一完整项目、单个范围和运行中 action
+  展开。初始计划与运行中计划共用依赖图规则；缓存记录全部配置文件修订信息，命中前重新核对，
+  文件变化、并发变化或修订读取失败均重新解析。修订读取失败日志记录计划类型、具体文件、错误
+  码、异常和处理动作，计划结果使用深层副本隔离调用方修改。
+- `link` 取消恢复：额外平台选择取消形成结构化取消结果，并由取消恢复协调器依次执行项目事务
+  回滚、Registry 内存恢复、General 临时目录清理和平台临时目录清理。单项恢复失败不会遮蔽
+  其他恢复结果；最终结果记录取消范围、阶段、事务、各参与者数量和项目提交状态。
+- General 与历史引用处理：General 受管项目副本支持同库跨版本切换。历史登记对应目录已经消失
+  或指向其他 Store 版本时按失效登记处理，只记录诊断日志并移除旧登记；权限、I/O 和程序异常
+  继续停止链接。最终用户可见错误仍由命令入口统一输出，成功链接不再提前显示误导性错误。
+- 临时目录处理：平台布局转换第一次清理旧下载目录失败时，将新旧目录共同保留到最终严格清理；
+  最终阶段再次清理并报告真实结果，避免已完成 Store 转换遗留下载目录。
+- 根 Git 元数据修正：根 `.git` 从共享业务内容比较中分离，只用于提交身份核对。普通平台导入
+  和 General 转平台均在嵌套处理前及进入同库串行队列后核对来源与 Store 两侧身份；支持完整
+  哈希和至少七位短哈希，并拒绝相同短前缀对应的不同完整提交。`dependencies/.git` 继续作为
+  普通共享业务内容严格比较。
+- 根 Git 元数据保持规则：Registry 中同库同提交的 Store 记录或真实平台目录均可证明版本已经
+  形成。版本形成后保持首次根 `.git` 的存在或缺失状态；明确整体替换 `_shared` 时按来源增加、
+  删除或替换根 `.git`。没有新增 Registry 字段、标记文件或其他持久状态，`_shared` Registry
+  登记只由实际写入或已经存在的共享内容形成。
+- 根 Git 双轮复核：第一轮身份检查失败时，父库、嵌套 Store 和 Registry 均未写入；第二轮重新
+  读取等待期间形成的 Store 状态，并据此在导入和保留模式之间重新选择。General 两轮预检日志
+  分别记录 `before-nested` 和 `after-queue`，失败动作与当时真实业务阶段一致。
+- 第一批专项验证：计划、取消、链接辅助、Store 导入、写保护和相关集成测试共 271 项通过；
+  Store 导入与 General 转平台最终专项共 74 项通过。独立复核发现并修正 General 转平台身份
+  检查遗漏、第二轮预检日志阶段偏差和计划修订读取日志上下文不足，修正后的两轮交叉复核通过。
+- 第一批最终验证：TypeScript 构建、完整 ESLint、`git diff --check` 和发布保护项差异检查通过；
+  完整测试共 83 个测试文件、1,515 项通过、2 项按设计跳过，没有失败。软件包版本、配置版本、
+  `package.json`、`package-lock.json`、README、CHANGELOG、`.gitignore`、`gitLightweightDownload`、
+  Git sparse、Git LFS、CodePac minisize 和四份本地资料均保持原状。
 
 ### 阶段 6 至阶段 8
 

@@ -21,6 +21,7 @@ import type {
   StoreImportTargetIntegrity,
 } from './store-import-journal.js';
 import { findUnknownIntegrityStores } from './store-integrity.js';
+import { commitHashesIdentifySameRevision, detectLocalCommit } from '../utils/git.js';
 
 export interface StoreMutationRequest {
   libDir: string;
@@ -41,6 +42,14 @@ export interface DirectoryContentIdentity {
 }
 
 const KNOWN_IMPORT_PLATFORMS = new Set(KNOWN_PLATFORM_VALUES);
+export const STORE_REPOSITORY_METADATA_ENTRY = '.git';
+
+export interface RepositoryMetadataIdentity {
+  sourcePresent: boolean;
+  targetPresent: boolean;
+  sourceCommit?: string;
+  targetCommit?: string;
+}
 
 export function sameStringMembers(left: string[], right: string[]): boolean {
   if (left.length !== right.length) return false;
@@ -317,6 +326,135 @@ export async function assertSameContent(sourcePath: string, targetPath: string):
   if (!storeImportContentsEqual(sourceIntegrity, targetIntegrity)) {
     throw new Error(`Store 目标已存在且内容不同，拒绝覆盖: ${targetPath}`);
   }
+}
+
+/**
+ * 共享业务内容必须完全一致；Git 工作区元数据只用于证明来源版本，不属于共享业务内容。
+ * 同一 Store 版本补充平台时保留首次导入的元数据，避免稀疏平台改变 Git 配置后触发冲突。
+ */
+export async function assertSameSharedContent(
+  sourcePath: string,
+  targetPath: string,
+  expectedCommit: string
+): Promise<{
+  repositoryMetadata:
+    | 'verified-and-preserved'
+    | 'source-only-ignored'
+    | 'target-only-preserved'
+    | 'absent';
+}> {
+  const [sourceEntries, targetEntries] = await Promise.all([
+    fs.readdir(sourcePath),
+    fs.readdir(targetPath),
+  ]);
+  const sourceBusinessEntries = sourceEntries
+    .filter((entry) => entry !== STORE_REPOSITORY_METADATA_ENTRY)
+    .sort();
+  const targetBusinessEntries = targetEntries
+    .filter((entry) => entry !== STORE_REPOSITORY_METADATA_ENTRY)
+    .sort();
+  const sourceHasRepositoryMetadata = sourceEntries.includes(
+    STORE_REPOSITORY_METADATA_ENTRY
+  );
+  const targetHasRepositoryMetadata = targetEntries.includes(
+    STORE_REPOSITORY_METADATA_ENTRY
+  );
+  await assertRepositoryMetadataIdentity(sourcePath, targetPath, expectedCommit);
+  if (!sameStringMembers(sourceBusinessEntries, targetBusinessEntries)) {
+    throw new Error(`Store 目标已存在且共享业务内容不同，拒绝覆盖: ${targetPath}`);
+  }
+  for (const entry of sourceBusinessEntries) {
+    await assertSameContent(path.join(sourcePath, entry), path.join(targetPath, entry));
+  }
+  const repositoryMetadata = sourceHasRepositoryMetadata
+    ? targetHasRepositoryMetadata
+      ? 'verified-and-preserved'
+      : 'source-only-ignored'
+    : targetHasRepositoryMetadata
+      ? 'target-only-preserved'
+      : 'absent';
+  return { repositoryMetadata };
+}
+
+/** 同一 Store 版本只复用提交身份一致的 Git 元数据，Git 配置、索引和日志差异不参与比较。 */
+export async function assertMatchingRepositoryMetadata(
+  sourceRoot: string,
+  targetRoot: string,
+  expectedCommit: string
+): Promise<{ sourceCommit: string; targetCommit: string }> {
+  const [sourceCommit, targetCommit] = await Promise.all([
+    assertRepositoryMetadataCommit(sourceRoot, expectedCommit, 'source'),
+    assertRepositoryMetadataCommit(targetRoot, expectedCommit, 'target'),
+  ]);
+  if (!commitHashesIdentifySameRevision(sourceCommit, targetCommit)) {
+    throw new Error(
+      `Store Git 元数据提交身份不一致: expected=${expectedCommit}, ` +
+      `sourceCommit=${sourceCommit}, targetCommit=${targetCommit}`
+    );
+  }
+  return { sourceCommit, targetCommit };
+}
+
+/**
+ * 独立核对来源和 Store 两侧的根 Git 元数据。任一侧存在时都必须能够表示请求提交；
+ * 两侧同时存在时还必须表示同一个完整提交，避免短提交前缀掩盖身份冲突。
+ */
+export async function assertRepositoryMetadataIdentity(
+  sourceRoot: string,
+  targetRoot: string,
+  expectedCommit: string
+): Promise<RepositoryMetadataIdentity> {
+  const [sourcePresent, targetPresent] = await Promise.all([
+    pathExists(path.join(sourceRoot, STORE_REPOSITORY_METADATA_ENTRY)),
+    pathExists(path.join(targetRoot, STORE_REPOSITORY_METADATA_ENTRY)),
+  ]);
+  if (sourcePresent && targetPresent) {
+    const { sourceCommit, targetCommit } = await assertMatchingRepositoryMetadata(
+      sourceRoot,
+      targetRoot,
+      expectedCommit
+    );
+    return { sourcePresent, targetPresent, sourceCommit, targetCommit };
+  }
+  if (sourcePresent) {
+    const sourceCommit = await assertRepositoryMetadataCommit(
+      sourceRoot,
+      expectedCommit,
+      'source'
+    );
+    return { sourcePresent, targetPresent, sourceCommit };
+  }
+  if (targetPresent) {
+    const targetCommit = await assertRepositoryMetadataCommit(
+      targetRoot,
+      expectedCommit,
+      'target'
+    );
+    return { sourcePresent, targetPresent, targetCommit };
+  }
+  return { sourcePresent, targetPresent };
+}
+
+/** 读取一侧 Git 元数据并确认其提交能够表示请求版本。 */
+export async function assertRepositoryMetadataCommit(
+  repositoryRoot: string,
+  expectedCommit: string,
+  role: 'source' | 'target'
+): Promise<string> {
+  const actualCommit = await detectLocalCommit(repositoryRoot);
+  if (!actualCommit) {
+    throw new Error(
+      `无法确认 Store Git 元数据提交身份: role=${role}, expected=${expectedCommit}, ` +
+      `root=${repositoryRoot}, actual=unknown`
+    );
+  }
+  if (!commitHashesIdentifySameRevision(actualCommit, expectedCommit)) {
+    throw new Error(
+      `Store Git 元数据提交身份不一致: role=${role}, expected=${expectedCommit}, ` +
+      `actual=${actualCommit}`
+    );
+  }
+  return actualCommit;
 }
 
 /** 复制单个 Store 来源节点并以内容身份复核，布局转换和内容替换共用该能力。 */

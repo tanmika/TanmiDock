@@ -18,8 +18,570 @@ import {
 import type {
   RegistryManager,
 } from './store-import-test-fixture.js';
+import * as logger from '../../src/utils/logger.js';
+
+async function writeGitMetadata(
+  libraryRoot: string,
+  commit: string,
+  configContent: string
+): Promise<void> {
+  await fs.mkdir(path.join(libraryRoot, '.git'), { recursive: true });
+  await fs.writeFile(path.join(libraryRoot, '.git', 'commit_hash'), commit);
+  await fs.writeFile(path.join(libraryRoot, '.git', 'config'), configContent);
+}
 
 describe('StoreImportService', () => {
+  it('补充平台时保留同一 Store 版本已有的 Git 元数据', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await fs.writeFile(path.join(context.sourcePath, 'shared.txt'), 'shared-content');
+    await writeGitMetadata(context.sourcePath, commit, 'platform=macOS');
+
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+
+    const supplementSource = path.join(context.root, 'source', 'libA-android');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await fs.writeFile(path.join(supplementSource, 'shared.txt'), 'shared-content');
+    await writeGitMetadata(supplementSource, commit, 'platform=android');
+
+    await expect(context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'local',
+    })).resolves.toMatchObject({ skippedPlatforms: [] });
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, 'android', 'lib.a'),
+      'utf8'
+    )).resolves.toBe('android-content');
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, '_shared', '.git', 'config'),
+      'utf8'
+    )).resolves.toBe('platform=macOS');
+    expect(context.registry.stores.get(`libA:${commit}:android`)).toBeDefined();
+  });
+
+  it('补充平台时拒绝复用提交身份不一致的来源 Git 元数据', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await writeGitMetadata(context.sourcePath, commit, 'platform=macOS');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+
+    const supplementSource = path.join(context.root, 'source', 'libA-android-mismatch');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await writeGitMetadata(supplementSource, 'bbbbbbbb', 'platform=android');
+
+    await expect(context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'local',
+    })).rejects.toThrow('Store Git 元数据提交身份不一致');
+
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', commit, 'android')
+    )).rejects.toThrow();
+    expect(context.registry.stores.has(`libA:${commit}:android`)).toBe(false);
+  });
+
+  it('补充平台时拒绝复用提交身份不一致的 Store Git 元数据', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await writeGitMetadata(context.sourcePath, commit, 'platform=macOS');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+    await fs.writeFile(
+      path.join(context.storePath, 'libA', commit, '_shared', '.git', 'commit_hash'),
+      'bbbbbbbb'
+    );
+
+    const supplementSource = path.join(context.root, 'source', 'libA-store-mismatch');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await writeGitMetadata(supplementSource, commit, 'platform=android');
+
+    await expect(context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'local',
+    })).rejects.toThrow('Store Git 元数据提交身份不一致');
+
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', commit, 'android')
+    )).rejects.toThrow();
+    expect(context.registry.stores.has(`libA:${commit}:android`)).toBe(false);
+  });
+
+  it('补充平台来源缺少 Git 元数据时仍拒绝错误的 Store Git 元数据', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await writeGitMetadata(context.sourcePath, commit, 'platform=macOS');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+    await fs.writeFile(
+      path.join(context.storePath, 'libA', commit, '_shared', '.git', 'commit_hash'),
+      'bbbbbbbb'
+    );
+
+    const supplementSource = path.join(context.root, 'source', 'libA-android-without-git');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+
+    await expect(context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'download',
+    })).rejects.toThrow('Store Git 元数据提交身份不一致');
+
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', commit, 'android')
+    )).rejects.toThrow();
+    expect(context.registry.stores.has(`libA:${commit}:android`)).toBe(false);
+  });
+
+  it('补充平台来源缺少 Git 元数据时核对并保留正确的 Store Git 元数据', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await writeGitMetadata(context.sourcePath, commit, 'platform=macOS');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+
+    const supplementSource = path.join(context.root, 'source', 'libA-android-without-git');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+
+    await expect(context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'download',
+    })).resolves.toMatchObject({ skippedPlatforms: [] });
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, '_shared', '.git', 'config'),
+      'utf8'
+    )).resolves.toBe('platform=macOS');
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, 'android', 'lib.a'),
+      'utf8'
+    )).resolves.toBe('android-content');
+  });
+
+  it('补充平台时仍拒绝覆盖内容不同的共享业务文件', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await fs.writeFile(path.join(context.sourcePath, 'shared.txt'), 'original-shared');
+    await writeGitMetadata(context.sourcePath, commit, 'platform=macOS');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+
+    const supplementSource = path.join(context.root, 'source', 'libA-shared-conflict');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await fs.writeFile(path.join(supplementSource, 'shared.txt'), 'changed-shared');
+    await writeGitMetadata(supplementSource, commit, 'platform=android');
+
+    await expect(context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'local',
+    })).rejects.toThrow('Store 目标已存在且内容不同');
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, '_shared', 'shared.txt'),
+      'utf8'
+    )).resolves.toBe('original-shared');
+  });
+
+  it('补充平台时保留首次导入缺失 Git 元数据的状态', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await fs.writeFile(path.join(context.sourcePath, 'shared.txt'), 'shared-content');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+
+    const supplementSource = path.join(context.root, 'source', 'libA-android-source-git');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await fs.writeFile(path.join(supplementSource, 'shared.txt'), 'shared-content');
+    await writeGitMetadata(supplementSource, commit, 'platform=android');
+
+    await expect(context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'download',
+    })).resolves.toMatchObject({ skippedPlatforms: [] });
+
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', commit, '_shared', '.git')
+    )).rejects.toThrow();
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, 'android', 'lib.a'),
+      'utf8'
+    )).resolves.toBe('android-content');
+  });
+
+  it('首次导入没有共享内容和 Git 元数据时补充平台仍保持元数据缺失', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', commit, '_shared')
+    )).rejects.toThrow();
+    expect(context.registry.stores.has(`libA:${commit}:_shared`)).toBe(false);
+
+    const supplementSource = path.join(context.root, 'source', 'libA-android-source-git-only');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await writeGitMetadata(supplementSource, commit, 'platform=android');
+
+    await expect(context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'download',
+    })).resolves.toMatchObject({ skippedPlatforms: [] });
+
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', commit, '_shared', '.git')
+    )).rejects.toThrow();
+    expect(context.registry.stores.has(`libA:${commit}:_shared`)).toBe(false);
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, 'android', 'lib.a'),
+      'utf8'
+    )).resolves.toBe('android-content');
+  });
+
+  it('仅 Registry 记录能够保持首次导入的 Git 元数据缺失状态', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+    await fs.rm(path.join(context.storePath, 'libA', commit, 'macOS'), {
+      recursive: true,
+      force: true,
+    });
+
+    const supplementSource = path.join(context.root, 'source', 'libA-registry-only');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await writeGitMetadata(supplementSource, commit, 'platform=android');
+
+    await context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'download',
+    });
+
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', commit, '_shared', '.git')
+    )).rejects.toThrow();
+  });
+
+  it('仅物理平台目录能够保持首次导入的 Git 元数据缺失状态', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+    context.registry.stores.delete(`libA:${commit}:macOS`);
+    context.registry.libraries.delete(`libA:${commit}`);
+
+    const supplementSource = path.join(context.root, 'source', 'libA-physical-only');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await writeGitMetadata(supplementSource, commit, 'platform=android');
+
+    await context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'download',
+    });
+
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', commit, '_shared', '.git')
+    )).rejects.toThrow();
+  });
+
+  it('平台父库 Git 身份错误时在任何嵌套 Store 或 Registry 写入前停止', async () => {
+    const context = await createContext();
+    const parentCommit = 'aaaaaaaa';
+    const errorSpy = vi.spyOn(logger, 'error');
+    const nestedCommit = await writeGeneralWithNestedPlatform(context);
+    await writePlatform(context.sourcePath, 'parent-platform');
+    await writeGitMetadata(context.sourcePath, 'bbbbbbbb', 'platform=macOS');
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: parentCommit,
+      platforms: ['macOS'],
+      sourceKind: 'download',
+    })).rejects.toThrow('Store Git 元数据提交身份不一致');
+
+    await expectNestedImportAbsent(context, nestedCommit);
+    expect(context.registry.stores.size).toBe(0);
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', parentCommit)
+    )).rejects.toThrow();
+    expect(errorSpy.mock.calls.some(([message]) =>
+      String(message).includes('round=before-nested') &&
+      String(message).includes('action=stop-before-nested-import')
+    )).toBe(true);
+  });
+
+  it('整体替换 shared 时按来源增加、替换并删除根 Git 元数据', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await fs.writeFile(path.join(context.sourcePath, 'shared.txt'), 'shared-v1');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+
+    const replaceShared = async (
+      sourceName: string,
+      sharedContent: string,
+      gitConfig?: string
+    ): Promise<void> => {
+      const source = path.join(context.root, 'source', sourceName);
+      await fs.mkdir(path.join(source, 'macOS'), { recursive: true });
+      await fs.writeFile(path.join(source, 'macOS', 'lib.a'), 'mac-content');
+      await fs.writeFile(path.join(source, 'shared.txt'), sharedContent);
+      if (gitConfig !== undefined) await writeGitMetadata(source, commit, gitConfig);
+      await context.service.importLibrary({
+        libDir: source,
+        libName: 'libA',
+        commit,
+        platforms: ['macOS'],
+        sourceKind: 'download',
+        replaceIntegrityTargets: ['_shared'],
+      });
+    };
+
+    const storeGit = path.join(context.storePath, 'libA', commit, '_shared', '.git');
+    await replaceShared('libA-shared-add-git', 'shared-v2', 'config-v2');
+    await expect(fs.readFile(path.join(storeGit, 'config'), 'utf8')).resolves.toBe('config-v2');
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, '_shared', 'shared.txt'),
+      'utf8'
+    )).resolves.toBe('shared-v2');
+
+    await replaceShared('libA-shared-replace-git', 'shared-v3', 'config-v3');
+    await expect(fs.readFile(path.join(storeGit, 'config'), 'utf8')).resolves.toBe('config-v3');
+
+    await replaceShared('libA-shared-delete-git', 'shared-v4');
+    await expect(fs.access(storeGit)).rejects.toThrow();
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, '_shared', 'shared.txt'),
+      'utf8'
+    )).resolves.toBe('shared-v4');
+    expect(context.registry.stores.get(`libA:${commit}:_shared`)).toMatchObject({
+      integrityVersion: 2,
+    });
+  });
+
+  it('Store 缺少 Git 元数据时仍核对补充平台的来源提交', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await fs.writeFile(path.join(context.sourcePath, 'shared.txt'), 'shared-content');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+
+    const supplementSource = path.join(context.root, 'source', 'libA-android-wrong-source-git');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await fs.writeFile(path.join(supplementSource, 'shared.txt'), 'shared-content');
+    await writeGitMetadata(supplementSource, 'bbbbbbbb', 'platform=android');
+
+    await expect(context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'download',
+    })).rejects.toThrow('Store Git 元数据提交身份不一致');
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', commit, 'android')
+    )).rejects.toThrow();
+  });
+
+  it('补充平台时仍严格比较 dependencies 下名为 .git 的普通共享目录', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    await writeGitMetadata(context.sourcePath, commit, 'platform=macOS');
+    await fs.mkdir(path.join(context.sourcePath, 'dependencies', '.git'), { recursive: true });
+    await fs.writeFile(
+      path.join(context.sourcePath, 'dependencies', '.git', 'config'),
+      'original-nested-content'
+    );
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+
+    const supplementSource = path.join(context.root, 'source', 'libA-nested-dot-git-conflict');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await writeGitMetadata(supplementSource, commit, 'platform=android');
+    await fs.mkdir(path.join(supplementSource, 'dependencies', '.git'), { recursive: true });
+    await fs.writeFile(
+      path.join(supplementSource, 'dependencies', '.git', 'config'),
+      'changed-nested-content'
+    );
+
+    await expect(context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'download',
+    })).rejects.toThrow('Store 目标已存在且内容不同');
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, '_shared', 'dependencies', '.git', 'config'),
+      'utf8'
+    )).resolves.toBe('original-nested-content');
+  });
+
+  it('短请求提交不能让两个不同的完整提交身份互相复用', async () => {
+    const context = await createContext();
+    const commit = 'abcdef0';
+    const firstFullCommit = `${commit}${'1'.repeat(33)}`;
+    const secondFullCommit = `${commit}${'2'.repeat(33)}`;
+    await writePlatform(context.sourcePath, 'mac-content');
+    await writeGitMetadata(context.sourcePath, firstFullCommit, 'platform=macOS');
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+
+    const supplementSource = path.join(context.root, 'source', 'libA-ambiguous-short-commit');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await writeGitMetadata(supplementSource, secondFullCommit, 'platform=android');
+
+    await expect(context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'download',
+    })).rejects.toThrow('Store Git 元数据提交身份不一致');
+  });
+
+  it('导入根 Git 元数据时拒绝无效的请求提交标识', async () => {
+    const context = await createContext();
+    await writePlatform(context.sourcePath, 'mac-content');
+    await writeGitMetadata(context.sourcePath, 'aaaaaaaa', 'platform=macOS');
+
+    await expect(context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'a',
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    })).rejects.toThrow('Store Git 元数据提交身份不一致');
+  });
+
   it('同一库版本的重复升级在进程内串行执行', async () => {
     const context = await createContext();
     await seedLegacyEntry(context, 'macOS', 'old-content');
@@ -37,6 +599,73 @@ describe('StoreImportService', () => {
       context.service.importLibrary(options),
     ])).resolves.toHaveLength(2);
     expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBe(2);
+  });
+
+  it('排队期间形成 Store 版本时第二轮改为保留首次 Git 元数据状态', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await writePlatform(context.sourcePath, 'mac-content');
+    const supplementSource = path.join(context.root, 'source', 'libA-android-queued');
+    await fs.mkdir(path.join(supplementSource, 'android'), { recursive: true });
+    await fs.writeFile(path.join(supplementSource, 'android', 'lib.a'), 'android-content');
+    await writeGitMetadata(supplementSource, commit, 'platform=android');
+
+    const platformTarget = path.join(context.storePath, 'libA', commit, 'macOS');
+    const originalRename = fs.rename.bind(fs);
+    let releasePromotion!: () => void;
+    const promotionReleased = new Promise<void>((resolve) => { releasePromotion = resolve; });
+    let notifyPromotionBlocked!: () => void;
+    const promotionBlocked = new Promise<void>((resolve) => { notifyPromotionBlocked = resolve; });
+    vi.spyOn(fs, 'rename').mockImplementation(async (source, target) => {
+      if (String(target) === platformTarget) {
+        notifyPromotionBlocked();
+        await promotionReleased;
+      }
+      return originalRename(source, target);
+    });
+
+    let notifySecondQueued!: () => void;
+    const secondQueued = new Promise<void>((resolve) => { notifySecondQueued = resolve; });
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation((message) => {
+      if (
+        message.includes(`source=${supplementSource}`) &&
+        message.includes('queuedBehindPrevious=true')
+      ) notifySecondQueued();
+    });
+
+    const firstImport = context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      platforms: ['macOS'],
+      sourceKind: 'local',
+    });
+    await promotionBlocked;
+    const secondImport = context.service.importLibrary({
+      libDir: supplementSource,
+      libName: 'libA',
+      commit,
+      platforms: ['android'],
+      sourceKind: 'download',
+    });
+    await secondQueued;
+    releasePromotion();
+    await Promise.all([firstImport, secondImport]);
+
+    const supplementValidationLogs = debugSpy.mock.calls
+      .map(([message]) => message)
+      .filter((message) => message.includes(`source=${supplementSource}`));
+    expect(supplementValidationLogs.some((message) =>
+      message.includes('round=before-nested') && message.includes('metadataMode=import')
+    )).toBe(true);
+    expect(supplementValidationLogs.some((message) =>
+      message.includes('round=after-queue') && message.includes('metadataMode=preserve')
+    )).toBe(true);
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', commit, '_shared', '.git')
+    )).rejects.toThrow();
+    expect(context.registry.stores.has(`libA:${commit}:_shared`)).toBe(false);
+    expect(context.registry.stores.has(`libA:${commit}:android`)).toBe(true);
   });
 
   it('交叉嵌套的并行导入不会形成跨库等待环', async () => {
@@ -110,6 +739,166 @@ describe('StoreImportService', () => {
     }]);
     expect(context.registry.stores.get('libA:commitA:general')?.integrityVersion).toBe(2);
     expect(context.registry.stores.get(`nestedLib:${nestedCommit}:macOS`)?.integrityVersion).toBe(2);
+  });
+
+  it('重复导入 General 时按提交身份复用已有 Git 元数据', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await fs.writeFile(path.join(context.sourcePath, 'shared.txt'), 'shared-content');
+    await writeGitMetadata(context.sourcePath, commit, 'platform=macOS');
+
+    await context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      sourceKind: 'local',
+    });
+
+    const repeatedSource = path.join(context.root, 'source', 'libA-general-repeat');
+    await fs.mkdir(repeatedSource, { recursive: true });
+    await fs.writeFile(path.join(repeatedSource, 'shared.txt'), 'shared-content');
+    await writeGitMetadata(repeatedSource, commit, 'platform=iOS');
+
+    await expect(context.service.importGeneral({
+      libDir: repeatedSource,
+      libName: 'libA',
+      commit,
+      sourceKind: 'download',
+    })).resolves.toMatchObject({ added: false });
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, '_shared', '.git', 'config'),
+      'utf8'
+    )).resolves.toBe('platform=macOS');
+  });
+
+  it('General 首次导入时拒绝来源 Git 元数据与请求提交不一致', async () => {
+    const context = await createContext();
+    await fs.writeFile(path.join(context.sourcePath, 'shared.txt'), 'shared-content');
+    await writeGitMetadata(context.sourcePath, 'bbbbbbbb', 'platform=macOS');
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'aaaaaaaa',
+      sourceKind: 'download',
+    })).rejects.toThrow('Store Git 元数据提交身份不一致');
+
+    await expect(fs.access(
+      path.join(context.storePath, 'libA', 'aaaaaaaa', '_shared')
+    )).rejects.toThrow();
+    expect(context.registry.stores.has('libA:aaaaaaaa:general')).toBe(false);
+  });
+
+  it('General 整体替换前拒绝来源 Git 元数据与请求提交不一致', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await fs.writeFile(path.join(context.sourcePath, 'shared.txt'), 'old-content');
+    await context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      sourceKind: 'local',
+    });
+
+    const replacementSource = path.join(context.root, 'source', 'libA-general-wrong-replacement');
+    await fs.mkdir(replacementSource, { recursive: true });
+    await fs.writeFile(path.join(replacementSource, 'shared.txt'), 'new-content');
+    await writeGitMetadata(replacementSource, 'bbbbbbbb', 'platform=iOS');
+
+    await expect(context.service.importGeneral({
+      libDir: replacementSource,
+      libName: 'libA',
+      commit,
+      sourceKind: 'download',
+      replaceIntegrityTargets: ['general'],
+    })).rejects.toThrow('Store Git 元数据提交身份不一致');
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, '_shared', 'shared.txt'),
+      'utf8'
+    )).resolves.toBe('old-content');
+  });
+
+  it('重复导入 General 时仍拒绝内容不同的共享业务文件', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await fs.writeFile(path.join(context.sourcePath, 'shared.txt'), 'original-shared');
+    await writeGitMetadata(context.sourcePath, commit, 'platform=macOS');
+    await context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      sourceKind: 'local',
+    });
+
+    const repeatedSource = path.join(context.root, 'source', 'libA-general-conflict');
+    await fs.mkdir(repeatedSource, { recursive: true });
+    await fs.writeFile(path.join(repeatedSource, 'shared.txt'), 'changed-shared');
+    await writeGitMetadata(repeatedSource, commit, 'platform=iOS');
+
+    await expect(context.service.importGeneral({
+      libDir: repeatedSource,
+      libName: 'libA',
+      commit,
+      sourceKind: 'download',
+    })).rejects.toThrow('Store 目标已存在且内容不同');
+
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, '_shared', 'shared.txt'),
+      'utf8'
+    )).resolves.toBe('original-shared');
+  });
+
+  it.each([
+    ['来源缺少 Git 元数据', true, false],
+    ['Store 缺少 Git 元数据', false, true],
+  ])('重复导入 General 时保留既有 Store 元数据状态：%s', async (
+    _caseName,
+    targetHasGit,
+    sourceHasGit
+  ) => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await fs.writeFile(path.join(context.sourcePath, 'shared.txt'), 'shared-content');
+    if (targetHasGit) {
+      await writeGitMetadata(context.sourcePath, commit, 'platform=macOS');
+    }
+    await context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      sourceKind: 'local',
+    });
+
+    const repeatedSource = path.join(context.root, 'source', 'libA-general-metadata-mismatch');
+    await fs.mkdir(repeatedSource, { recursive: true });
+    await fs.writeFile(path.join(repeatedSource, 'shared.txt'), 'shared-content');
+    if (sourceHasGit) {
+      await writeGitMetadata(repeatedSource, commit, 'platform=iOS');
+    }
+
+    await expect(context.service.importGeneral({
+      libDir: repeatedSource,
+      libName: 'libA',
+      commit,
+      sourceKind: 'download',
+    })).resolves.toMatchObject({ added: false });
+
+    const storeGitPath = path.join(
+      context.storePath,
+      'libA',
+      commit,
+      '_shared',
+      '.git'
+    );
+    if (targetHasGit) {
+      await expect(fs.readFile(path.join(storeGitPath, 'config'), 'utf8')).resolves.toBe(
+        'platform=macOS'
+      );
+    } else {
+      await expect(fs.access(storeGitPath)).rejects.toThrow();
+    }
   });
 
   it('General 父库存在未知完整性版本时在嵌套导入前停止', async () => {
@@ -198,6 +987,7 @@ describe('StoreImportService', () => {
 
   it('General 嵌套导入期间父库状态变化时由队列内预检停止父库写入', async () => {
     const context = await createContext();
+    const errorSpy = vi.spyOn(logger, 'error');
     const nestedCommit = await writeGeneralWithNestedPlatform(context);
     const mergeImportedStores = context.registry.mergeImportedStoresAtomically.bind(
       context.registry
@@ -233,10 +1023,15 @@ describe('StoreImportService', () => {
     await expect(
       fs.access(path.join(context.storePath, 'libA', 'commitA', '_shared'))
     ).rejects.toThrow();
+    expect(errorSpy.mock.calls.some(([message]) =>
+      String(message).includes('round=after-queue') &&
+      String(message).includes('action=stop-before-parent-write')
+    )).toBe(true);
   });
 
   it('平台嵌套导入期间父库状态变化时由队列内预检停止父库写入', async () => {
     const context = await createContext();
+    const errorSpy = vi.spyOn(logger, 'error');
     await writePlatform(context.sourcePath, 'parent-platform');
     const nestedCommit = await writeGeneralWithNestedPlatform(context);
     await fs.rm(path.join(context.sourcePath, 'general.txt'));
@@ -275,6 +1070,10 @@ describe('StoreImportService', () => {
     await expect(
       fs.access(path.join(context.storePath, 'libA', 'commitA', 'macOS'))
     ).rejects.toThrow();
+    expect(errorSpy.mock.calls.some(([message]) =>
+      String(message).includes('round=after-queue') &&
+      String(message).includes('action=stop-before-parent-write')
+    )).toBe(true);
   });
 
   it('嵌套依赖声明父库同一版本时在进入串行队列前停止', async () => {

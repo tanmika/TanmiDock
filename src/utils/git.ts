@@ -16,6 +16,16 @@ const MIN_COMMIT_LENGTH = 7;
 /** commit hash 格式校验 */
 const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,40}$/i;
 
+/** 判断两个完整或缩写 Git 哈希是否能够表示同一个提交。 */
+export function commitHashesIdentifySameRevision(left: string, right: string): boolean {
+  if (!COMMIT_HASH_PATTERN.test(left) || !COMMIT_HASH_PATTERN.test(right)) return false;
+  const normalizedLeft = left.toLowerCase();
+  const normalizedRight = right.toLowerCase();
+  return normalizedLeft === normalizedRight ||
+    normalizedLeft.startsWith(normalizedRight) ||
+    normalizedRight.startsWith(normalizedLeft);
+}
+
 export type VerifyReason = 'match' | 'mismatch' | 'no_git';
 export type LocalCommitSource = 'commit_hash' | 'git_rev_parse' | 'none';
 export type GitPathKind = 'directory' | 'file' | 'missing' | 'invalid';

@@ -1207,6 +1207,7 @@ describe('TC-017: link 命令测试', () => {
       const localPlatformPath = path.join(localPath, 'macOS');
       const originalReadlink = fs.readlink.bind(fs);
       const errorSpy = vi.spyOn(logger, 'error');
+      const debugSpy = vi.spyOn(logger, 'debug');
       vi.spyOn(fs, 'readlink').mockImplementation(async (target, options) => {
         if (String(target) === localPlatformPath) {
           throw Object.assign(new Error('simulated permission denied'), { code: 'EACCES' });
@@ -1228,7 +1229,8 @@ describe('TC-017: link 命令测试', () => {
       const projectHash = hashPath(env.projectDir);
       expect(registryAfter.projects[projectHash]).toBeUndefined();
       expect(registryAfter.stores[`${libName}:${commit}:macOS`].usedBy).toEqual([]);
-      expect(errorSpy).toHaveBeenCalledWith(
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(debugSpy).toHaveBeenCalledWith(
         expect.stringContaining(
           `无法确认项目真实平台: lib=${libName}, commit=${commit}, local=${localPath}, store=${path.join(env.storeDir, libName, commit)}, detail=simulated permission denied`
         )
@@ -1335,6 +1337,136 @@ describe('TC-017: link 命令测试', () => {
 
       expect(await isSymlink(path.join(localPath, 'macOS'))).toBe(true);
       await expect(fs.lstat(path.join(localPath, 'android'))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('额外平台选择取消时回滚整个 link 且不保存项目登记', async () => {
+      env = await createTestEnv();
+      const libName = 'libCancelExtraPlatforms';
+      const commit = 'cancelextraplatform123456789012345678';
+      await createTestProject(env, [{
+        libName,
+        commit,
+        createLocal: true,
+        localPlatforms: ['macOS', 'android'],
+      }]);
+
+      const submodulePath = path.join(env.projectDir, 'modules', 'CancelSubmodule');
+      const submoduleConfigPath = path.join(submodulePath, '3rdparty', 'codepac-dep.json');
+      await fs.mkdir(path.dirname(submoduleConfigPath), { recursive: true });
+      await fs.writeFile(submoduleConfigPath, JSON.stringify({
+        version: '1.0.0',
+        vars: {},
+        repos: { common: [] },
+      }));
+      await fs.writeFile(path.join(env.projectDir, '.gitmodules'), [
+        '[submodule "CancelSubmodule"]',
+        '\tpath = modules/CancelSubmodule',
+        '\turl = https://example.test/CancelSubmodule.git',
+        '',
+      ].join('\n'));
+
+      const registryWithUnavailable = await loadRegistry(env);
+      registryWithUnavailable.libraries[`${libName}:${commit}`] = {
+        libName,
+        commit,
+        branch: 'main',
+        url: `https://github.com/test/${libName}.git`,
+        platforms: [],
+        size: 0,
+        isGeneral: false,
+        referencedBy: [],
+        unavailablePlatforms: ['android'],
+        createdAt: new Date().toISOString(),
+        lastAccess: new Date().toISOString(),
+      };
+      await saveRegistry(env, registryWithUnavailable);
+
+      const registryBefore = structuredClone(await loadRegistry(env));
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      resetRegistry();
+      await getRegistry().load();
+      const registryMemoryBefore = getRegistry().getRaw();
+      const localPath = path.join(env.projectDir, '3rdparty', libName);
+      const restoreTTY = forceInteractiveStdout();
+      const promptSpy = vi
+        .spyOn(prompt, 'checkboxWithCancel')
+        .mockResolvedValueOnce(['modules/CancelSubmodule'])
+        .mockResolvedValueOnce(prompt.PROMPT_CANCELLED);
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+      const infoSpy = vi.spyOn(logger, 'info');
+      const debugSpy = vi.spyOn(logger, 'debug');
+      try {
+        await runCommand(
+          'link',
+          { platform: ['macOS'], yes: false, download: false },
+          env,
+          env.projectDir
+        );
+      } finally {
+        restoreTTY();
+      }
+
+      expect(promptSpy).toHaveBeenCalledTimes(2);
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(infoSpy.mock.calls.some(([message]) =>
+        String(message).includes('链接子模块: CancelSubmodule')
+      )).toBe(false);
+      expect(await loadRegistry(env)).toEqual(registryBefore);
+      expect(getRegistry().getRaw()).toEqual(registryMemoryBefore);
+      expect(getRegistry().getRaw().libraries[`${libName}:${commit}`].unavailablePlatforms)
+        .toEqual(['android']);
+      expect((await fs.lstat(path.join(localPath, 'macOS'))).isDirectory()).toBe(true);
+      expect((await fs.lstat(path.join(localPath, 'android'))).isDirectory()).toBe(true);
+      await expect(fs.access(path.join(env.storeDir, libName, commit))).rejects.toThrow();
+      await expect(Transaction.getPendingTransactions()).resolves.toEqual([]);
+      expect(debugSpy.mock.calls.some(([message]) =>
+        String(message).includes('命令执行完成') &&
+        String(message).includes('output=cancelled') &&
+        String(message).includes('finalExitCode=0')
+      )).toBe(true);
+    });
+
+    it('额外平台取消时回滚直接抛出异常仍恢复 Registry 并返回 IOERR', async () => {
+      env = await createTestEnv();
+      const libName = 'libCancelRollbackThrows';
+      const commit = 'cancelrollbackthrows123456789012345678';
+      await createTestProject(env, [{
+        libName,
+        commit,
+        createLocal: true,
+        localPlatforms: ['macOS', 'android'],
+      }]);
+      const registryBefore = await loadRegistry(env);
+      const restoreTTY = forceInteractiveStdout();
+      vi.spyOn(prompt, 'checkboxWithCancel').mockResolvedValue(prompt.PROMPT_CANCELLED);
+      const rollbackSpy = vi.spyOn(Transaction.prototype, 'rollback').mockRejectedValue(
+        new Error('simulated cancellation rollback throw')
+      );
+      const debugSpy = vi.spyOn(logger, 'debug');
+      let failure: unknown;
+      try {
+        failure = await runCommand(
+          'link',
+          { platform: ['macOS'], yes: false, download: false },
+          env,
+          env.projectDir
+        ).catch((err: unknown) => err);
+      } finally {
+        restoreTTY();
+      }
+
+      expect(failure).toMatchObject({ exitCode: EXIT_CODES.IOERR });
+      expect(rollbackSpy).toHaveBeenCalledOnce();
+      expect(await loadRegistry(env)).toEqual(registryBefore);
+      expect(debugSpy.mock.calls.some(([message]) =>
+        String(message).includes('项目事务回滚异常') &&
+        String(message).includes('detail=simulated cancellation rollback throw') &&
+        String(message).includes('action=preserve-transaction-log-and-continue-recovery')
+      )).toBe(true);
+      expect(debugSpy.mock.calls.some(([message]) =>
+        String(message).includes('Registry 内存恢复完成') &&
+        String(message).includes('registrySaved=false')
+      )).toBe(true);
     });
   });
 
@@ -4562,6 +4694,241 @@ describe('TC-017: link 命令测试', () => {
       await verifySymlink(path.join(localPath, 'macOS'), newTarget);
     });
 
+    it('项目切换 Store 版本时移除旧引用且不输出错误信息', async () => {
+      env = await createTestEnv();
+      const libName = 'libVersionSwitchWithoutError';
+      const oldCommit = 'oldversionswitch12345678901234567890';
+      const newCommit = 'newversionswitch12345678901234567890';
+      await createMockStoreDataV2(env, {
+        libName,
+        commit: oldCommit,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      await createMockStoreDataV2(env, {
+        libName,
+        commit: newCommit,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      await createTestProject(env, [{ libName, commit: oldCommit, createLocal: false }]);
+      await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+
+      await createTestProject(env, [{ libName, commit: newCommit, createLocal: false }]);
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+      await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+
+      expect(errorSpy).not.toHaveBeenCalled();
+      const registryAfter = await loadRegistry(env);
+      const projectHash = hashPath(env.projectDir);
+      expect(registryAfter.projects[projectHash].dependencies).toContainEqual(
+        expect.objectContaining({ libName, commit: newCommit, platform: 'macOS' })
+      );
+      expect(registryAfter.stores[`${libName}:${oldCommit}:macOS`].usedBy).toEqual([]);
+      expect(registryAfter.stores[`${libName}:${newCommit}:macOS`].usedBy).toContain(projectHash);
+    });
+
+    it('General 项目切换 Store 版本时移除旧引用且不输出错误信息', async () => {
+      env = await createTestEnv();
+      const libName = 'libGeneralVersionSwitchWithoutError';
+      const oldCommit = '1111111111111111111111111111111111111111';
+      const newCommit = '2222222222222222222222222222222222222222';
+      await createMockGeneralStoreData(env, libName, oldCommit, { registerInRegistry: true });
+      await createMockGeneralStoreData(env, libName, newCommit, { registerInRegistry: true });
+      await createTestProject(env, [{ libName, commit: oldCommit, createLocal: false }]);
+      await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+
+      await createTestProject(env, [{ libName, commit: newCommit, createLocal: false }]);
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+      await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+
+      expect(errorSpy).not.toHaveBeenCalled();
+      const registryAfter = await loadRegistry(env);
+      const projectHash = hashPath(env.projectDir);
+      expect(registryAfter.projects[projectHash].dependencies).toContainEqual(
+        expect.objectContaining({ libName, commit: newCommit, platform: 'general' })
+      );
+      expect(registryAfter.stores[`${libName}:${oldCommit}:general`].usedBy).toEqual([]);
+      expect(registryAfter.stores[`${libName}:${newCommit}:general`].usedBy).toContain(projectHash);
+    });
+
+    it.each([
+      { code: 'EACCES', exitCode: EXIT_CODES.NOPERM, classification: 'permission-error' },
+      { code: 'EPERM', exitCode: EXIT_CODES.NOPERM, classification: 'permission-error' },
+      { code: 'EIO', exitCode: EXIT_CODES.IOERR, classification: 'io-error' },
+      { code: undefined, exitCode: EXIT_CODES.SOFTWARE, classification: 'program-error' },
+    ])(
+      '平台历史引用核对发生 $classification 时停止提交并保留旧引用',
+      async ({ code, exitCode, classification }) => {
+        env = await createTestEnv();
+        const libName = `libPlatformReferenceFailure${classification}`;
+        const commit = '3333333333333333333333333333333333333333';
+        await createMockStoreDataV2(env, {
+          libName,
+          commit,
+          platforms: ['macOS'],
+          referencedBy: [],
+        });
+        const configPath = await createTestProject(env, [{
+          libName,
+          commit,
+          createLocal: false,
+        }]);
+        await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+        const registryBefore = await loadRegistry(env);
+        await fs.writeFile(configPath, JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: { common: [] },
+        }));
+
+        const localPlatformPath = path.join(env.projectDir, '3rdparty', libName, 'macOS');
+        const originalReadlink = fs.readlink.bind(fs);
+        vi.spyOn(fs, 'readlink').mockImplementation(async (target, options) => {
+          if (String(target) === localPlatformPath) {
+            const failure = new Error(`simulated ${classification}`) as NodeJS.ErrnoException;
+            if (code) failure.code = code;
+            throw failure;
+          }
+          return originalReadlink(target, options as never) as never;
+        });
+        const errorSpy = vi.spyOn(logger, 'error');
+        const debugSpy = vi.spyOn(logger, 'debug');
+
+        const failure = await runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        ).catch((err: unknown) => err);
+
+        expect(failure).toMatchObject({ exitCode });
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(await loadRegistry(env)).toEqual(registryBefore);
+        expect(getRegistry().getRaw()).toEqual(registryBefore);
+        expect(debugSpy.mock.calls.some(([message]) =>
+          String(message).includes('真实平台核对未通过') &&
+          String(message).includes(`classification=${classification}`) &&
+          String(message).includes(`code=${code ?? 'none'}`) &&
+          String(message).includes('action=propagate-and-stop')
+        )).toBe(true);
+      }
+    );
+
+    it.each([
+      { code: 'EACCES', exitCode: EXIT_CODES.NOPERM, classification: 'permission-error' },
+      { code: 'EPERM', exitCode: EXIT_CODES.NOPERM, classification: 'permission-error' },
+      { code: 'EIO', exitCode: EXIT_CODES.IOERR, classification: 'io-error' },
+      { code: undefined, exitCode: EXIT_CODES.SOFTWARE, classification: 'program-error' },
+    ])(
+      'General 历史引用核对发生 $classification 时停止提交并保留旧引用',
+      async ({ code, exitCode, classification }) => {
+        env = await createTestEnv();
+        const libName = `libGeneralReferenceFailure${classification}`;
+        const commit = '4444444444444444444444444444444444444444';
+        await createMockGeneralStoreData(env, libName, commit, { registerInRegistry: true });
+        const configPath = await createTestProject(env, [{
+          libName,
+          commit,
+          createLocal: false,
+        }]);
+        await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+        const registryBefore = await loadRegistry(env);
+        await fs.writeFile(configPath, JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: { common: [] },
+        }));
+
+        const markerPath = path.join(
+          env.projectDir,
+          '3rdparty',
+          libName,
+          '.tanmi-dock-materialized.json'
+        );
+        const originalReadFile = fs.readFile.bind(fs);
+        vi.spyOn(fs, 'readFile').mockImplementation(async (target, options) => {
+          if (String(target) === markerPath) {
+            const failure = new Error(`simulated ${classification}`) as NodeJS.ErrnoException;
+            if (code) failure.code = code;
+            throw failure;
+          }
+          return originalReadFile(target, options as never) as never;
+        });
+        const errorSpy = vi.spyOn(logger, 'error');
+        const debugSpy = vi.spyOn(logger, 'debug');
+
+        const failure = await runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: false },
+          env,
+          env.projectDir
+        ).catch((err: unknown) => err);
+
+        expect(failure).toMatchObject({ exitCode });
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(await loadRegistry(env)).toEqual(registryBefore);
+        expect(getRegistry().getRaw()).toEqual(registryBefore);
+        expect(debugSpy.mock.calls.some(([message]) =>
+          String(message).includes('General 链接核对异常') &&
+          String(message).includes(`classification=${classification}`) &&
+          String(message).includes(`code=${code ?? 'none'}`) &&
+          String(message).includes(`finalExitCode=${exitCode}`) &&
+          String(message).includes('action=propagate-and-stop')
+        )).toBe(true);
+      }
+    );
+
+    it('命令入口只输出一次 General 历史引用核对的最终错误', async () => {
+      env = await createTestEnv();
+      const libName = 'libGeneralReferenceEntryFailure';
+      const commit = '5555555555555555555555555555555555555555';
+      await createMockGeneralStoreData(env, libName, commit, { registerInRegistry: true });
+      const configPath = await createTestProject(env, [{
+        libName,
+        commit,
+        createLocal: false,
+      }]);
+      await runCommand('link', { platform: ['macOS'], yes: true }, env, env.projectDir);
+      await fs.writeFile(configPath, JSON.stringify({
+        version: '1.0.0',
+        vars: {},
+        repos: { common: [] },
+      }));
+
+      const markerPath = path.join(
+        env.projectDir,
+        '3rdparty',
+        libName,
+        '.tanmi-dock-materialized.json'
+      );
+      const originalReadFile = fs.readFile.bind(fs);
+      vi.spyOn(fs, 'readFile').mockImplementation(async (target, options) => {
+        if (String(target) === markerPath) {
+          throw Object.assign(new Error('simulated command entry permission failure'), {
+            code: 'EACCES',
+          });
+        }
+        return originalReadFile(target, options as never) as never;
+      });
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+      const previousExitCode = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        await createLinkCommand().parseAsync(
+          [env.projectDir, '-p', 'mac'],
+          { from: 'user' }
+        );
+        expect(process.exitCode).toBe(EXIT_CODES.NOPERM);
+        expect(errorSpy).toHaveBeenCalledOnce();
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining('simulated command entry permission failure')
+        );
+      } finally {
+        process.exitCode = previousExitCode;
+      }
+    });
+
     it('should backfill library metadata when relink repairs wrong commit link', async () => {
       env = await createTestEnv();
 
@@ -4750,13 +5117,23 @@ describe('TC-017: link 命令测试', () => {
     it('补充平台后项目失败时保留原平台和新平台的无引用登记', async () => {
       env = await createTestEnv();
       const libName = 'libSupplementBeforeProjectFailure';
-      const commit = 'supplementbeforeprojectfailure12345678';
+      const commit = 'abababababababababababababababababababab';
       await createMockStoreDataV2(env, {
         libName,
         commit,
         platforms: ['macOS'],
         referencedBy: [],
       });
+      const storeGitPath = path.join(env.storeDir, libName, commit, '_shared', '.git');
+      await fs.mkdir(storeGitPath, { recursive: true });
+      await fs.writeFile(path.join(storeGitPath, 'commit_hash'), commit);
+      await fs.writeFile(path.join(storeGitPath, 'config'), 'platform=macOS');
+      const registryWithGitMetadata = await loadRegistry(env);
+      Object.assign(
+        registryWithGitMetadata.stores[`${libName}:${commit}:_shared`],
+        await getDirectoryIntegrity(path.dirname(storeGitPath))
+      );
+      await saveRegistry(env, registryWithGitMetadata);
       await createTestProject(env, [{ libName, commit, createLocal: false }]);
       const invalidCacheTarget = path.join(
         env.projectDir,
@@ -4771,12 +5148,15 @@ describe('TC-017: link 命令测试', () => {
         const libDir = path.join(downloadTempDir, libName);
         await fs.mkdir(path.join(libDir, 'iOS'), { recursive: true });
         await fs.writeFile(path.join(libDir, 'iOS', 'lib.a'), 'iOS cache', 'utf-8');
+        await fs.mkdir(path.join(libDir, '.git'), { recursive: true });
+        await fs.writeFile(path.join(libDir, '.git', 'commit_hash'), commit);
+        await fs.writeFile(path.join(libDir, '.git', 'config'), 'platform=iOS');
         return {
           tempDir: downloadTempDir,
           libDir,
           allPlatformDirs: ['iOS'],
           platformDirs: ['iOS'],
-          sharedFiles: [],
+          sharedFiles: ['.git'],
           cleanedPlatforms: [],
         };
       });
@@ -4796,6 +5176,9 @@ describe('TC-017: link 命令测试', () => {
       await expect(
         fs.readFile(path.join(env.storeDir, libName, commit, 'iOS', 'lib.a'), 'utf-8')
       ).resolves.toBe('iOS cache');
+      await expect(fs.readFile(path.join(storeGitPath, 'config'), 'utf-8')).resolves.toBe(
+        'platform=macOS'
+      );
       await expect(fs.access(downloadTempDir)).rejects.toThrow();
       const registryData = await loadRegistry(env);
       expect(registryData.projects).toEqual({});

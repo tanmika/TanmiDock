@@ -5,8 +5,11 @@ import { detectLocalCommit } from '../utils/git.js';
 import { isPlatformDir, normalizePlatformValue } from './platform.js';
 import type { StoreImportTargetKind } from './store-import-journal.js';
 import {
+  assertRepositoryMetadataIdentity,
+  assertRepositoryMetadataCommit,
   assertSameContent,
   pathExists,
+  STORE_REPOSITORY_METADATA_ENTRY,
   type StoreMutationRequest,
 } from './store-mutation-support.js';
 
@@ -22,6 +25,8 @@ export interface PlannedStoreImport {
   skippedTargets: PlannedStoreImportTarget[];
 }
 
+export type RootRepositoryMetadataMode = 'import' | 'preserve' | 'replace';
+
 /** 将下载或本地来源解释为平台目标、共享目标和可复用目标，不执行任何 Store 写入。 */
 export class StoreImportPlanner {
   constructor(private readonly storePath: string) {}
@@ -30,15 +35,23 @@ export class StoreImportPlanner {
     options: StoreMutationRequest,
     platforms: string[],
     allowExisting = false,
-    includeShared = true
+    includeShared = true,
+    rootRepositoryMetadataMode: RootRepositoryMetadataMode = 'import'
   ): Promise<PlannedStoreImport> {
     debug(
       `[store-import] 来源规划开始: lib=${options.libName}, commit=${options.commit}, ` +
       `source=${options.libDir}, platforms=${platforms.join(',') || 'general'}, ` +
-      `allowExisting=${allowExisting}, includeShared=${includeShared}`
+      `allowExisting=${allowExisting}, includeShared=${includeShared}, ` +
+      `rootRepositoryMetadataMode=${rootRepositoryMetadataMode}`
     );
     try {
-      const result = await this.buildPlan(options, platforms, allowExisting, includeShared);
+      const result = await this.buildPlan(
+        options,
+        platforms,
+        allowExisting,
+        includeShared,
+        rootRepositoryMetadataMode
+      );
       debug(
         `[store-import] 来源规划完成: lib=${options.libName}, commit=${options.commit}, ` +
         `targets=${result.targets.length}, skipped=${result.skippedTargets.length}, ` +
@@ -59,7 +72,8 @@ export class StoreImportPlanner {
     options: StoreMutationRequest,
     platforms: string[],
     allowExisting: boolean,
-    includeShared: boolean
+    includeShared: boolean,
+    rootRepositoryMetadataMode: RootRepositoryMetadataMode
   ): Promise<PlannedStoreImport> {
     const baseDir = path.join(this.storePath, options.libName, options.commit);
     const sharedDir = path.join(baseDir, '_shared');
@@ -114,7 +128,61 @@ export class StoreImportPlanner {
 
     const newTargets: PlannedStoreImportTarget[] = [];
     for (const target of targets) {
-      if (await pathExists(target.targetPath)) {
+      const isRootRepositoryMetadata =
+        target.kind === 'shared-entry' &&
+        path.resolve(target.sourcePath) ===
+          path.resolve(options.libDir, STORE_REPOSITORY_METADATA_ENTRY) &&
+        path.resolve(target.targetPath) ===
+          path.resolve(sharedDir, STORE_REPOSITORY_METADATA_ENTRY);
+      const targetExists = await pathExists(target.targetPath);
+      if (isRootRepositoryMetadata) {
+        const metadata = await assertRepositoryMetadataIdentity(
+          options.libDir,
+          sharedDir,
+          options.commit
+        );
+        const sourceCommit = metadata.sourceCommit ?? await assertRepositoryMetadataCommit(
+          options.libDir,
+          options.commit,
+          'source'
+        );
+        if (rootRepositoryMetadataMode === 'preserve') {
+          skippedTargets.push(target);
+          debug(
+            `[store-import] 保留首次导入的 Git 元数据状态: lib=${options.libName}, ` +
+            `commit=${options.commit}, source=${target.sourcePath}, target=${target.targetPath}, ` +
+            `sourceCommit=${sourceCommit}, targetPresent=${metadata.targetPresent}, ` +
+            `targetCommit=${metadata.targetCommit ?? 'missing'}, ` +
+            'identity=verified-commit, action=preserve-initial-repository-metadata-state'
+          );
+          continue;
+        }
+        if (!targetExists) {
+          debug(
+            `[store-import] 新增 Git 元数据身份确认完成: lib=${options.libName}, ` +
+            `commit=${options.commit}, source=${target.sourcePath}, target=${target.targetPath}, ` +
+            `sourceCommit=${sourceCommit}, action=import-repository-metadata`
+          );
+        } else if (rootRepositoryMetadataMode === 'replace') {
+          debug(
+            `[store-import] 替换 Git 元数据来源身份确认完成: lib=${options.libName}, ` +
+            `commit=${options.commit}, source=${target.sourcePath}, target=${target.targetPath}, ` +
+            `sourceCommit=${sourceCommit}, action=replace-repository-metadata`
+          );
+        } else {
+          skippedTargets.push(target);
+          debug(
+            `[store-import] 保留已有 Git 元数据: lib=${options.libName}, ` +
+            `commit=${options.commit}, source=${target.sourcePath}, target=${target.targetPath}, ` +
+            `sourceCommit=${sourceCommit}, targetCommit=${metadata.targetCommit ?? 'missing'}, ` +
+            'identity=verified-commit, action=preserve-existing-repository-metadata'
+          );
+          continue;
+        }
+        newTargets.push(target);
+        continue;
+      }
+      if (targetExists) {
         if (allowExisting) {
           newTargets.push(target);
           continue;

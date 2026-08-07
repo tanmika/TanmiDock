@@ -74,6 +74,29 @@ export interface ResolveProjectGraphInput {
   configPath: string;
   platforms: string[];
   selection: ProjectDependencySelection;
+  recorder?: DependencyResolutionRecorder;
+}
+
+/** 完整图遍历可选地记录本次已经解析的范围和 action，供命令执行阶段复用。 */
+export interface DependencyResolutionRecorder {
+  beginScope?(
+    request: ResolveDependencyScopeInput,
+    configPaths: string[]
+  ): Promise<unknown>;
+  recordScope(
+    request: ResolveDependencyScopeInput,
+    result: DependencyScopeResult,
+    observation?: unknown
+  ): Promise<void>;
+  beginAction?(
+    request: ResolveDependencyActionInput,
+    configPaths: string[]
+  ): Promise<unknown>;
+  recordAction(
+    request: ResolveDependencyActionInput,
+    result: DependencyActionResult,
+    observation?: unknown
+  ): Promise<void>;
 }
 
 /** 将 Registry 中保存的项目选择转换为声明图输入；未登记项目读取全部子模块。 */
@@ -368,7 +391,7 @@ function createNode(params: {
  * 解析一个主配置及其已选可选配置。该接口不展开 action，供 link 在父依赖
  * 就绪后继续分步解析，也作为完整项目遍历的共同入口。
  */
-export async function resolveDependencyScope(
+async function resolveDependencyScopeInternal(
   input: ResolveDependencyScopeInput
 ): Promise<DependencyScopeResult> {
   const codepacPlatforms = input.codepacPlatforms ?? normalizedCodepacPlatforms(input.linkPlatforms);
@@ -494,6 +517,20 @@ export async function resolveDependencyScope(
   };
 }
 
+/** 解析前后通知记录器，使缓存只保存与同一文件状态对应的解析结果。 */
+export async function resolveDependencyScope(
+  input: ResolveDependencyScopeInput,
+  recorder?: DependencyResolutionRecorder
+): Promise<DependencyScopeResult> {
+  const observation = await recorder?.beginScope?.(input, [
+    input.configPath,
+    ...(input.optionalConfigs ?? []).map((item) => item.path),
+  ]);
+  const result = await resolveDependencyScopeInternal(input);
+  await recorder?.recordScope(input, result, observation);
+  return result;
+}
+
 function actionVisitKey(
   plan: ActionExecutionPlan,
   effectiveLinkPlatforms: string[]
@@ -508,8 +545,10 @@ function actionVisitKey(
 }
 
 /** 展开一个 action，并返回下一层 action；文件写入和依赖处理仍由调用方负责。 */
-export async function resolveDependencyAction(
-  input: ResolveDependencyActionInput
+async function resolveDependencyActionInternal(
+  input: ResolveDependencyActionInput,
+  recorder?: DependencyResolutionRecorder,
+  recording?: { observation?: unknown }
 ): Promise<DependencyActionResult> {
   const { candidate } = input;
   const emptyResult = (
@@ -558,6 +597,10 @@ export async function resolveDependencyAction(
         `reason=${diagnostics[0].message}`
     );
     return emptyResult('diagnostic', diagnostics);
+  }
+
+  if (recording) {
+    recording.observation = await recorder?.beginAction?.(input, [plan.nestedConfigPath]);
   }
 
   const effectiveLinkPlatforms = plan.parsed.hasExplicitPlatform
@@ -681,6 +724,17 @@ export async function resolveDependencyAction(
   };
 }
 
+/** action 的业务解析保持唯一入口；记录器只观察解析边界，不参与继承或筛选规则。 */
+export async function resolveDependencyAction(
+  input: ResolveDependencyActionInput,
+  recorder?: DependencyResolutionRecorder
+): Promise<DependencyActionResult> {
+  const recording: { observation?: unknown } = {};
+  const result = await resolveDependencyActionInternal(input, recorder, recording);
+  await recorder?.recordAction(input, result, recording.observation);
+  return result;
+}
+
 async function resolveOptionalConfigSelection(
   configPath: string,
   names: string[],
@@ -720,9 +774,10 @@ async function expandActions(params: {
   nodes: Map<string, ProjectDependencyNode>;
   requests: DependencyRequestTracker;
   diagnostics: DependencyDiagnostic[];
+  recorder?: DependencyResolutionRecorder;
 }): Promise<void> {
   for (const candidate of params.actions) {
-    const result = await resolveDependencyAction({
+    const request: ResolveDependencyActionInput = {
       projectRoot: params.projectRoot,
       candidate,
       inheritedCodepacPlatforms: params.codepacPlatforms,
@@ -730,7 +785,8 @@ async function expandActions(params: {
       inheritedVars: params.vars,
       ancestry: params.ancestry,
       skipActionNames: params.skipActionNames,
-    });
+    };
+    const result = await resolveDependencyAction(request, params.recorder);
     params.diagnostics.push(...result.diagnostics);
     for (const node of result.nodes) {
       appendNode(params.nodes, params.requests, node, params.diagnostics);
@@ -781,13 +837,14 @@ export async function resolveProjectDependencyGraph(
     undefined
   );
   diagnostics.push(...mainOptional.diagnostics);
-  const mainScope = await resolveDependencyScope({
+  const mainScopeRequest: ResolveDependencyScopeInput = {
     projectRoot,
     configPath: input.configPath,
     optionalConfigs: mainOptional.configs,
     linkPlatforms,
     codepacPlatforms,
-  });
+  };
+  const mainScope = await resolveDependencyScope(mainScopeRequest, input.recorder);
   diagnostics.push(...mainScope.diagnostics);
   for (const node of mainScope.nodes) appendNode(nodes, requests, node, diagnostics);
   await expandActions({
@@ -800,6 +857,7 @@ export async function resolveProjectDependencyGraph(
     nodes,
     requests,
     diagnostics,
+    recorder: input.recorder,
   });
 
   const discoveredSubmodules = await findSubmoduleConfigs(projectRoot, '', 0, codepacPlatforms);
@@ -832,7 +890,7 @@ export async function resolveProjectDependencyGraph(
       selection.relativePath
     );
     diagnostics.push(...optional.diagnostics);
-    const scope = await resolveDependencyScope({
+    const scopeRequest: ResolveDependencyScopeInput = {
       projectRoot,
       configPath: submodule.configPath,
       optionalConfigs: optional.configs,
@@ -840,7 +898,8 @@ export async function resolveProjectDependencyGraph(
       codepacPlatforms,
       scope: selection.relativePath,
       source: 'submodule',
-    });
+    };
+    const scope = await resolveDependencyScope(scopeRequest, input.recorder);
     diagnostics.push(...scope.diagnostics);
     for (const node of scope.nodes) appendNode(nodes, requests, node, diagnostics);
     await expandActions({
@@ -853,6 +912,7 @@ export async function resolveProjectDependencyGraph(
       nodes,
       requests,
       diagnostics,
+      recorder: input.recorder,
     });
   }
 

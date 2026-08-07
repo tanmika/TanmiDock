@@ -19,8 +19,6 @@ import {
   DependencyRequestTracker,
   dependencyRequestIdentity,
   hasGraphErrors,
-  resolveDependencyAction,
-  resolveDependencyScope,
   resolveProjectDependencyGraph,
   type DependencyScopeAction,
 } from '../core/project-dependency-graph.js';
@@ -87,10 +85,18 @@ import { CommandFailure, EXIT_CODES, toCommandFailure } from '../utils/exit-code
 import {
   assertPathOutsideStore,
   inspectGeneralProjectDirectory,
+  inspectMaterializedStoreReference,
   inspectPlatformProjectDirectory,
-  isMaterializedStoreDirectory,
   prepareWritableDirectory,
 } from '../core/store-write-protection.js';
+import { LinkPlanningService } from '../core/link/planning-service.js';
+import {
+  StaleLinkedDependencyError,
+  type LinkScopeCancelledResult,
+  type LinkScopeCompletedResult,
+  type LinkScopeExecutionResult,
+} from '../core/link/types.js';
+import { recoverCancelledLink } from '../core/link/cancellation-coordinator.js';
 
 /**
  * 创建 link 命令
@@ -143,9 +149,13 @@ interface DownloadTempCleanupContext {
   libName: string;
   commit: string;
   stage: string;
+  failureMode?: 'warn' | 'throw';
 }
 
-/** 下载产物完成导入后仅清理临时目录；清理失败不会撤销已经验证并登记的 Store。 */
+/**
+ * 下载产物完成导入后清理临时目录。默认只告警并保留已经登记的 Store；取消恢复
+ * 使用严格模式传播失败，以便保留待清理状态并返回明确退出码。
+ */
 export async function cleanupDownloadTempDir(
   tempDir: string,
   context: DownloadTempCleanupContext
@@ -162,6 +172,7 @@ export async function cleanupDownloadTempDir(
     warn(
       `[link-download] 临时目录清理失败，Store 缓存保持有效: stage=${context.stage}, lib=${context.libName}, commit=${context.commit}, temp=${tempDir}, message=${(err as Error).message}`
     );
+    if (context.failureMode === 'throw') throw err;
   }
 }
 
@@ -201,24 +212,8 @@ interface LinkScopeParams {
   generalLayoutConversions: GeneralLayoutConversionQueue;
   platformLayoutConversions: PlatformLayoutConversionQueue;
   dependencyRequests: DependencyRequestTracker;
+  planningService: LinkPlanningService;
   reportStage?: (stage: string, operation: string) => void;
-}
-
-interface LinkScopeResult {
-  linkedDeps: DependencyRef[];
-  nestedLinkedDeps: NestedLinkedDep[];
-  implicitStoreReferences: ImplicitStoreReference[];
-  downloadedLibs: string[];
-  savedBytes: number;
-  finalLinkPlatforms: string[];
-  stats: {
-    linked: number;
-    relink: number;
-    replace: number;
-    absorb: number;
-    missing: number;
-    linkNew: number;
-  };
 }
 
 interface ImplicitStoreReferenceAccumulatorEntry {
@@ -296,6 +291,40 @@ function errorCauseHasCode(errorValue: unknown, codes: Set<string>): boolean {
   return false;
 }
 
+function errorCauseCode(errorValue: unknown): string | undefined {
+  let current: unknown = errorValue;
+  while (current instanceof Error) {
+    const code = (current as NodeJS.ErrnoException).code;
+    if (code) return code;
+    current = current.cause;
+  }
+  return undefined;
+}
+
+function classifyLinkedReferenceFailure(errorValue: unknown): {
+  code?: string;
+  classification: 'permission-error' | 'io-error' | 'program-error';
+  exitCode: number;
+} {
+  const code = errorCauseCode(errorValue);
+  if (code === 'EACCES' || code === 'EPERM') {
+    return { code, classification: 'permission-error', exitCode: EXIT_CODES.NOPERM };
+  }
+  if (code === 'EIO') {
+    return { code, classification: 'io-error', exitCode: EXIT_CODES.IOERR };
+  }
+  return { code, classification: 'program-error', exitCode: EXIT_CODES.SOFTWARE };
+}
+
+function linkedReferenceCommandFailure(message: string, cause: unknown): CommandFailure {
+  const classification = classifyLinkedReferenceFailure(cause);
+  return new CommandFailure({
+    exitCode: classification.exitCode,
+    message,
+    cause,
+  });
+}
+
 async function retainExistingLinkedDependencies(
   project: ProjectInfo | undefined,
   currentDependencies: DependencyRef[],
@@ -350,10 +379,21 @@ async function retainExistingLinkedDependencies(
         `local=${localPath}, source=previous-project`
       );
     } catch (err) {
-      if (errorCauseHasCode(err, new Set(['EACCES', 'EPERM', 'EIO']))) throw err;
+      if (!(err instanceof StaleLinkedDependencyError)) {
+        const failure = classifyLinkedReferenceFailure(err);
+        debug(
+          `[link-registry] 现有依赖核对异常，停止登记提交: lib=${template.libName}, ` +
+          `commit=${template.commit}, local=${localPath}, ` +
+          `classification=${failure.classification}, code=${failure.code ?? 'none'}, ` +
+          `finalExitCode=${failure.exitCode}, detail=${(err as Error).message}, ` +
+          'action=abort-project-registry-commit'
+        );
+        throw err;
+      }
       debug(
         `[link-registry] 现有依赖不再指向当前 Store，移除登记: lib=${template.libName}, ` +
-        `commit=${template.commit}, local=${localPath}, detail=${(err as Error).message}`
+        `commit=${template.commit}, local=${localPath}, detail=${(err as Error).message}, ` +
+        'action=remove-previous-reference-and-continue'
       );
     }
   }
@@ -558,16 +598,25 @@ class GeneralLayoutConversionQueue {
     return [...this.requests.values()];
   }
 
-  async cleanup(): Promise<void> {
+  async cleanup(options: { strict?: boolean } = {}): Promise<void> {
+    const failures: Error[] = [];
     for (const request of this.requests.values()) {
       const tempDir = request.downloadResult.tempDir;
       if (!this.retainedTempDirs.has(tempDir)) continue;
-      this.retainedTempDirs.delete(tempDir);
-      await cleanupDownloadTempDir(tempDir, {
-        libName: request.dependency.libName,
-        commit: request.dependency.commit,
-        stage: 'layout-conversion-pending',
-      });
+      try {
+        await cleanupDownloadTempDir(tempDir, {
+          libName: request.dependency.libName,
+          commit: request.dependency.commit,
+          stage: 'layout-conversion-pending',
+          failureMode: options.strict ? 'throw' : 'warn',
+        });
+        this.retainedTempDirs.delete(tempDir);
+      } catch (err) {
+        failures.push(err as Error);
+      }
+    }
+    if (failures.length > 0) {
+      throw new AggregateError(failures, `General 转换临时目录清理失败: ${failures.length} 项`);
     }
   }
 }
@@ -662,9 +711,13 @@ async function assertPlatformDownloadOverlapMatches(
  * General 转具体平台必须等待全部引用项目都完成解析和预检，因此下载阶段只登记来源，
  * 并保留临时目录到项目事务的统一转换阶段。
  */
-class PlatformLayoutConversionQueue {
+export class PlatformLayoutConversionQueue {
   private readonly requests = new Map<string, PendingPlatformLayoutConversion>();
   private readonly retainedTempDirs = new Set<string>();
+  private readonly retainedTempContexts = new Map<
+    string,
+    Pick<ParsedDependency, 'libName' | 'commit'>
+  >();
 
   async register(
     dependency: ParsedDependency,
@@ -738,6 +791,10 @@ class PlatformLayoutConversionQueue {
       requestIdentity,
     });
     this.retainedTempDirs.add(downloadResult.tempDir);
+    this.retainedTempContexts.set(downloadResult.tempDir, {
+      libName: dependency.libName,
+      commit: dependency.commit,
+    });
     debug(
       `[link-platform-layout] 转换请求登记: lib=${dependency.libName}, ` +
       `commit=${dependency.commit}, stage=${stage}, platforms=${normalizedPlatforms.join(',')}, ` +
@@ -780,13 +837,27 @@ class PlatformLayoutConversionQueue {
     request.downloadResult = downloadResult;
     request.platforms = [...new Set([...platforms, ...downloadResult.platformDirs])].sort();
     if (!request.stages.includes(stage)) request.stages.push(stage);
-    this.retainedTempDirs.delete(previous.tempDir);
     this.retainedTempDirs.add(downloadResult.tempDir);
-    await cleanupDownloadTempDir(previous.tempDir, {
+    this.retainedTempContexts.set(downloadResult.tempDir, {
       libName: request.dependency.libName,
       commit: request.dependency.commit,
-      stage: 'platform-layout-conversion-expanded-download-replaced',
     });
+    try {
+      await cleanupDownloadTempDir(previous.tempDir, {
+        libName: request.dependency.libName,
+        commit: request.dependency.commit,
+        stage: 'platform-layout-conversion-expanded-download-replaced',
+        failureMode: 'throw',
+      });
+      this.retainedTempDirs.delete(previous.tempDir);
+      this.retainedTempContexts.delete(previous.tempDir);
+    } catch {
+      debug(
+        `[link-platform-layout] 旧转换下载清理延期: lib=${request.dependency.libName}, ` +
+        `commit=${request.dependency.commit}, temp=${previous.tempDir}, ` +
+        'state=retained-for-final-cleanup'
+      );
+    }
     debug(
       `[link-platform-layout] 转换下载来源更新: lib=${request.dependency.libName}, ` +
       `commit=${request.dependency.commit}, platforms=${request.platforms.join(',')}, ` +
@@ -806,15 +877,24 @@ class PlatformLayoutConversionQueue {
     return [...this.requests.values()];
   }
 
-  async cleanup(): Promise<void> {
-    for (const request of this.requests.values()) {
-      const tempDir = request.downloadResult.tempDir;
-      if (!this.retainedTempDirs.delete(tempDir)) continue;
-      await cleanupDownloadTempDir(tempDir, {
-        libName: request.dependency.libName,
-        commit: request.dependency.commit,
-        stage: 'platform-layout-conversion-pending',
-      });
+  async cleanup(options: { strict?: boolean } = {}): Promise<void> {
+    const failures: Error[] = [];
+    for (const [tempDir, context] of this.retainedTempContexts) {
+      try {
+        await cleanupDownloadTempDir(tempDir, {
+          libName: context.libName,
+          commit: context.commit,
+          stage: 'platform-layout-conversion-pending',
+          failureMode: options.strict ? 'throw' : 'warn',
+        });
+        this.retainedTempDirs.delete(tempDir);
+        this.retainedTempContexts.delete(tempDir);
+      } catch (err) {
+        failures.push(err as Error);
+      }
+    }
+    if (failures.length > 0) {
+      throw new AggregateError(failures, `平台转换临时目录清理失败: ${failures.length} 项`);
     }
   }
 }
@@ -2532,7 +2612,7 @@ async function linkGeneralDirectory(
  *
  * 包含：解析依赖、分类、预扫描平台、下载确认、逐个处理、并行下载、嵌套 actions
  */
-async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
+async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionResult> {
   const {
     scopeName, configPath, platforms,
     scanExtraPlatforms,
@@ -2544,6 +2624,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
     generalLayoutConversions,
     platformLayoutConversions,
     dependencyRequests,
+    planningService,
   } = params;
 
   let finalLinkPlatforms = [...params.finalLinkPlatforms];
@@ -2567,7 +2648,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
   let cacheConfigPaths = [configPath];
 
   try {
-    const scopeResult = await resolveDependencyScope({
+    const scopeResult = await planningService.prepareScope({
       projectRoot,
       configPath,
       optionalConfigs,
@@ -2576,9 +2657,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
       scope,
       source: scope ? 'submodule' : 'direct',
     });
-    const graphErrors = scopeResult.diagnostics.filter(
-      (diagnostic) => diagnostic.severity === 'error'
-    );
+    const graphErrors = scopeResult.errors;
     if (graphErrors.length > 0) {
       debug(
         `[link] 范围依赖图解析失败: project=${projectRoot}, scope=${scopeName}, ` +
@@ -2598,7 +2677,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
       );
       throw new Error(requestConflicts.map((item) => item.message).join('; '));
     }
-    dependencies = scopeResult.nodes.map((node) => node.dependency);
+    dependencies = scopeResult.dependencies;
     configVars = scopeResult.vars;
     selectedActions = scopeResult.actions;
     cacheConfigPaths = scopeResult.configPaths;
@@ -2659,6 +2738,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
   if (dryRun) {
     showDryRunInfo(classified, stats);
     return {
+      status: 'completed',
       linkedDeps: [], nestedLinkedDeps: [], implicitStoreReferences: [], downloadedLibs,
       savedBytes: 0, finalLinkPlatforms, stats,
     };
@@ -2745,8 +2825,10 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
       if (selectedPlatforms === PROMPT_CANCELLED) {
         info('已取消');
         return {
-          linkedDeps: [], nestedLinkedDeps: [], implicitStoreReferences: [], downloadedLibs,
-          savedBytes: 0, finalLinkPlatforms, stats,
+          status: 'cancelled',
+          scopeName,
+          stage: 'extra-platform-selection',
+          reason: 'user-cancelled',
         };
       }
 
@@ -4021,6 +4103,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
           generalLayoutConversions,
           platformLayoutConversions,
           dependencyRequests,
+          planningService,
         });
       }
     }
@@ -4038,7 +4121,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
     }
 
     // 11. 构建返回结果
-    const linkedDeps: LinkScopeResult['linkedDeps'] = [];
+    const linkedDeps: DependencyRef[] = [];
     for (const item of classified) {
       if (
         item.status === DependencyStatus.MISSING &&
@@ -4086,6 +4169,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeResult> {
     }
 
     return {
+      status: 'completed',
       linkedDeps,
       nestedLinkedDeps,
       implicitStoreReferences: serializeImplicitStoreReferences(implicitStoreReferences),
@@ -4140,7 +4224,8 @@ async function executeLinkProject(projectPath: string, options: LinkOptions): Pr
     await executeLinkProjectFlow(projectPath, options, reportTrace);
     debug(
       `[link] 命令执行完成: command=link, project=${trace.project}, ` +
-        `stage=${trace.stage}, operation=${trace.operation}, output=completed, finalExitCode=0`
+        `stage=${trace.stage}, operation=${trace.operation}, ` +
+        `output=${trace.stage === 'cancelled' ? 'cancelled' : 'completed'}, finalExitCode=0`
     );
   } catch (err) {
     const failure = toCommandFailure(err);
@@ -4405,7 +4490,8 @@ async function executeLinkProjectFlow(
 
   // 当前可访问配置先完成全项目内容身份预检；运行中才生成的嵌套配置继续由分步跟踪器核对。
   reportTrace('preflight-dependency-graph', 'validate-store-content-requests', normalizedPath);
-  const dependencyPreflight = await resolveProjectDependencyGraph({
+  const planningService = new LinkPlanningService();
+  const dependencyPreflight = await planningService.prepare({
     projectRoot: normalizedPath,
     configPath: mainConfigPath,
     platforms,
@@ -4419,17 +4505,14 @@ async function executeLinkProjectFlow(
       skipActionNames: options.skipAction ?? [],
     },
   });
-  const preflightErrors = dependencyPreflight.diagnostics.filter(
-    (diagnostic) =>
-      diagnostic.severity === 'error' && diagnostic.code === 'dependency-request-conflict'
-  );
+  const preflightErrors = dependencyPreflight.requestConflicts;
   debug(
     `[link] 依赖图预检完成: command=link, project=${normalizedPath}, ` +
       `stage=preflight-dependency-graph, nodes=${dependencyPreflight.nodes.length}, ` +
       `diagnostics=${dependencyPreflight.diagnostics.length}, ` +
       `deferredMissingConfigs=${dependencyPreflight.diagnostics.filter((item) => item.code === 'action-config-missing').length}, ` +
       `requestConflicts=${preflightErrors.length}, ` +
-      `deferredDiagnostics=${dependencyPreflight.diagnostics.length - preflightErrors.length}, ` +
+      `deferredDiagnostics=${dependencyPreflight.deferredDiagnostics.length}, ` +
       `output=${preflightErrors.length > 0 ? 'stop-before-transaction' : 'continue'}`
   );
   if (preflightErrors.length > 0) {
@@ -4498,7 +4581,18 @@ async function executeLinkProjectFlow(
     await tx.begin();
     debug(
       `[link] 项目事务开始: command=link, project=${finalPath}, transaction=${tx.id}, ` +
-        'stage=start-project-transaction, state=active'
+      'stage=start-project-transaction, state=active'
+    );
+  }
+  const cancellationRegistrySnapshot = options.dryRun
+    ? undefined
+    : registry.snapshotPersistedState();
+  if (cancellationRegistrySnapshot) {
+    debug(
+      `[link-registry] 取消恢复快照创建完成: project=${finalPath}, transaction=${tx.id}, ` +
+      `projects=${Object.keys(cancellationRegistrySnapshot.projects).length}, ` +
+      `libraries=${Object.keys(cancellationRegistrySnapshot.libraries).length}, ` +
+      `stores=${Object.keys(cancellationRegistrySnapshot.stores).length}, source=persisted-state`
     );
   }
   let transactionCommitted = false;
@@ -4513,6 +4607,7 @@ async function executeLinkProjectFlow(
   const platformLayoutConversions = new PlatformLayoutConversionQueue();
   const completedLayoutConversions: StoreLayoutConversionResult[] = [];
   let registryFilePrepared = false;
+  let cancellationRecoveryHandled = false;
   const reportLinkStage = (stage: string, operation: string): void => {
     projectRegistryStage = stage;
     currentOperation = operation;
@@ -4520,6 +4615,63 @@ async function executeLinkProjectFlow(
     debug(
       `[link] 阶段切换: command=link, project=${finalPath}, transaction=${tx.id}, ` +
         `stage=${stage}, operation=${operation}, projectRegistryState=${projectRegistryState}`
+    );
+  };
+  const cancelLinkExecution = async (
+    result: LinkScopeCancelledResult
+  ): Promise<void> => {
+    reportLinkStage('cancelling', `cancel-link:${result.stage}`);
+    debug(
+      `[link] 收到取消结果: command=link, project=${finalPath}, transaction=${tx.id}, ` +
+      `scope=${result.scopeName}, stage=${result.stage}, reason=${result.reason}, ` +
+      `generalConversions=${generalLayoutConversions.list().length}, ` +
+      `platformConversions=${platformLayoutConversions.list().length}, ` +
+      'projectRegistryState=in-memory-may-change, action=rollback-and-restore'
+    );
+    currentOperation = 'rollback-cancelled-project-transaction';
+    const recovery = await recoverCancelledLink({
+      project: finalPath,
+      transactionId: tx.id,
+      scopeName: result.scopeName,
+      stage: result.stage,
+      reason: result.reason,
+      rollback: options.dryRun ? async () => [] : () => tx.rollback(),
+      restoreRegistry: () => {
+        if (options.dryRun) return;
+        if (!cancellationRegistrySnapshot) throw new Error('取消恢复快照不存在');
+        registry.restoreState(cancellationRegistrySnapshot);
+      },
+      cleanups: [
+        {
+          name: 'general-layout-downloads',
+          pendingCount: generalLayoutConversions.list().length,
+          cleanup: () => generalLayoutConversions.cleanup({ strict: true }),
+        },
+        {
+          name: 'platform-layout-downloads',
+          pendingCount: platformLayoutConversions.list().length,
+          cleanup: () => platformLayoutConversions.cleanup({ strict: true }),
+        },
+      ],
+    });
+    cancellationRecoveryHandled = true;
+    if (recovery.failures.length > 0) {
+      const detail = recovery.failures.map((failure) =>
+        `${failure.operation}${failure.participant ? `:${failure.participant}` : ''}=${failure.message}`
+      ).join('; ');
+      throw new CommandFailure({
+        exitCode: EXIT_CODES.IOERR,
+        message:
+          `取消链接时恢复未完成: transaction=${tx.id}, ` +
+          `failures=${recovery.failures.length}, detail=${detail}`,
+      });
+    }
+    reportTrace('cancelled', `link-cancelled:${result.stage}`, finalPath);
+    debug(
+      `[link] 取消处理完成: command=link, project=${finalPath}, transaction=${tx.id}, ` +
+      `scope=${result.scopeName}, stage=${result.stage}, rollback=completed, ` +
+      'registryMemoryRestored=true, registrySaved=false, projectCommitted=false, ' +
+      'submoduleLinkScopesStarted=false, output=cancelled'
     );
   };
 
@@ -4545,8 +4697,14 @@ async function executeLinkProjectFlow(
       generalLayoutConversions,
       platformLayoutConversions,
       dependencyRequests,
+      planningService,
       reportStage: reportLinkStage,
     });
+
+    if (mainResult.status === 'cancelled') {
+      await cancelLinkExecution(mainResult);
+      return;
+    }
 
     const finalLinkPlatforms = mainResult.finalLinkPlatforms;
 
@@ -4577,6 +4735,7 @@ async function executeLinkProjectFlow(
           generalLayoutConversions,
           platformLayoutConversions,
           dependencyRequests,
+          planningService,
           reportStage: reportLinkStage,
         });
       }
@@ -4585,7 +4744,7 @@ async function executeLinkProjectFlow(
     }
 
     // Submodule scopes
-    const subResults: LinkScopeResult[] = [];
+    const subResults: LinkScopeCompletedResult[] = [];
     for (const sub of selectedSubmodules) {
       blank();
       separator();
@@ -4610,8 +4769,13 @@ async function executeLinkProjectFlow(
         generalLayoutConversions,
         platformLayoutConversions,
         dependencyRequests,
+        planningService,
         reportStage: reportLinkStage,
       });
+      if (subResult.status === 'cancelled') {
+        await cancelLinkExecution(subResult);
+        return;
+      }
       subResults.push(subResult);
     }
 
@@ -4902,6 +5066,7 @@ async function executeLinkProjectFlow(
     await checkForUpdates();
     reportTrace('completed', 'link-project-completed', finalPath);
   } catch (err) {
+    if (cancellationRecoveryHandled) throw toCommandFailure(err);
     if (transactionCommitted) {
       if (projectRegistryStage.startsWith('finalizing-')) {
         postCommitStoreState = 'layout-finalize-recovery-required';
@@ -5157,7 +5322,7 @@ export async function resolveLinkedPlatforms(
   try {
     const stat = await fs.lstat(localPath);
     if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      throw new Error(
+      throw new StaleLinkedDependencyError(
         `项目库应为包含平台链接的物理目录: isDirectory=${stat.isDirectory()}, isSymbolicLink=${stat.isSymbolicLink()}`
       );
     }
@@ -5167,23 +5332,35 @@ export async function resolveLinkedPlatforms(
       if (!KNOWN_PLATFORM_VALUES.includes(entry.name)) continue;
       const entryPath = path.join(localPath, entry.name);
       if (!entry.isSymbolicLink()) {
-        throw new Error(`平台项不是符号链接: platform=${entry.name}, path=${entryPath}`);
+        throw new StaleLinkedDependencyError(
+          `平台项不是符号链接: platform=${entry.name}, path=${entryPath}`
+        );
       }
       const rawTarget = await fs.readlink(entryPath);
       const target = path.resolve(localPath, rawTarget);
       const expectedTarget = path.join(storeCommitPath, entry.name);
+      const expectedTargetStat = await fs.lstat(expectedTarget);
+      if (!expectedTargetStat.isDirectory() || expectedTargetStat.isSymbolicLink()) {
+        throw new StaleLinkedDependencyError(
+          `Store 平台目标不是实体目录: platform=${entry.name}, expected=${expectedTarget}, ` +
+          `isDirectory=${expectedTargetStat.isDirectory()}, ` +
+          `isSymbolicLink=${expectedTargetStat.isSymbolicLink()}`
+        );
+      }
       if (!pathsEqual(target, expectedTarget)) {
-        throw new Error(
+        throw new StaleLinkedDependencyError(
           `平台链接目标不属于当前 Store 版本: platform=${entry.name}, path=${entryPath}, target=${target}, expected=${expectedTarget}`
         );
       }
       linkedPlatforms.push(entry.name);
       debug(
-        `[link-registry] 真实平台链接确认: lib=${libName}, commit=${commit}, platform=${entry.name}, path=${entryPath}, target=${target}`
+        `[link-registry] 真实平台链接确认: lib=${libName}, commit=${commit}, ` +
+        `platform=${entry.name}, path=${entryPath}, target=${target}, ` +
+        `storeTargetState=physical-directory`
       );
     }
     if (linkedPlatforms.length === 0) {
-      throw new Error('项目目录中没有指向当前 Store 版本的平台链接');
+      throw new StaleLinkedDependencyError('项目目录中没有指向当前 Store 版本的平台链接');
     }
     const resolved = [...new Set(linkedPlatforms)];
     debug(
@@ -5194,8 +5371,19 @@ export async function resolveLinkedPlatforms(
     const message =
       `无法确认项目真实平台: lib=${libName}, commit=${commit}, local=${localPath}, ` +
       `store=${storeCommitPath}, detail=${(err as Error).message}`;
-    error(`[link-registry] 真实平台核对失败: ${message}`);
-    throw new Error(message, { cause: err });
+    const stale = err instanceof StaleLinkedDependencyError ||
+      errorCauseHasCode(err, new Set(['ENOENT', 'ENOTDIR']));
+    const failure = classifyLinkedReferenceFailure(err);
+    const classification = stale
+      ? 'stale-link'
+      : failure.classification;
+    debug(
+      `[link-registry] 真实平台核对未通过: ${message}, ` +
+      `classification=${classification}, code=${failure.code ?? 'none'}, ` +
+      `action=${stale ? 'let-caller-remove-previous-reference-or-stop' : 'propagate-and-stop'}`
+    );
+    if (stale) throw new StaleLinkedDependencyError(message, { cause: err });
+    throw linkedReferenceCommandFailure(message, err);
   }
 }
 
@@ -5209,16 +5397,41 @@ async function resolveLinkedDependencyPlatforms(
     `[link-registry] General 链接核对开始: lib=${input.libName}, commit=${input.commit}, ` +
     `local=${input.localPath}, expected=${expectedTarget}`
   );
-  const status = await linker.getPathStatus(input.localPath, expectedTarget);
-  const materialized =
-    status === 'directory' &&
-    (await isMaterializedStoreDirectory(input.localPath, expectedTarget));
+  let status: Awaited<ReturnType<typeof linker.getPathStatus>> | 'unresolved' = 'unresolved';
+  let materializedInspection:
+    | Awaited<ReturnType<typeof inspectMaterializedStoreReference>>
+    | undefined;
+  try {
+    status = await linker.getPathStatus(input.localPath, expectedTarget);
+    materializedInspection = status === 'directory'
+      ? await inspectMaterializedStoreReference(input.localPath, expectedTarget)
+      : undefined;
+  } catch (err) {
+    const failure = classifyLinkedReferenceFailure(err);
+    debug(
+      `[link-registry] General 链接核对异常: lib=${input.libName}, commit=${input.commit}, ` +
+      `local=${input.localPath}, expected=${expectedTarget}, status=${status}, ` +
+      `classification=${failure.classification}, code=${failure.code ?? 'none'}, ` +
+      `finalExitCode=${failure.exitCode}, ` +
+      `detail=${(err as Error).message}, action=propagate-and-stop`
+    );
+    throw linkedReferenceCommandFailure(
+      `无法核对项目 General 引用: lib=${input.libName}, commit=${input.commit}, ` +
+      `local=${input.localPath}, expected=${expectedTarget}, detail=${(err as Error).message}`,
+      err
+    );
+  }
+  const materialized = materializedInspection?.state === 'managed-copy';
   if (status !== 'linked' && !materialized) {
     const message =
       `无法确认项目 General 引用: lib=${input.libName}, commit=${input.commit}, ` +
-      `local=${input.localPath}, expected=${expectedTarget}, status=${status}`;
-    error(`[link-registry] General 链接核对失败: ${message}`);
-    throw new Error(message);
+      `local=${input.localPath}, expected=${expectedTarget}, status=${status}, ` +
+      `reason=${materializedInspection?.state === 'stale' ? materializedInspection.reason : 'path-status'}`;
+    debug(
+      `[link-registry] General 链接核对未通过: ${message}, ` +
+      'classification=stale-link, action=let-caller-remove-previous-reference-or-stop'
+    );
+    throw new StaleLinkedDependencyError(message);
   }
   debug(
     `[link-registry] General 链接核对完成: lib=${input.libName}, commit=${input.commit}, ` +
@@ -5402,6 +5615,7 @@ export async function classifyLinkStatus(
     );
     switch (inspection.state) {
       case 'managed-copy': return 'linked';
+      case 'managed-copy-other-source':
       case 'legacy-store-link':
       case 'foreign-link': return 'relink';
       case 'missing': return 'link_new';
@@ -5988,6 +6202,7 @@ interface ProcessActionOptions {
   generalLayoutConversions: GeneralLayoutConversionQueue;
   platformLayoutConversions: PlatformLayoutConversionQueue;
   dependencyRequests: DependencyRequestTracker;
+  planningService: LinkPlanningService;
 }
 
 /**
@@ -6005,7 +6220,7 @@ async function processAction(
 ): Promise<void> {
   const indent = '  '.repeat(context.depth);
   const action = candidate.action;
-  const result = await resolveDependencyAction({
+  const result = await options.planningService.expandAction({
     projectRoot: options.projectRoot,
     candidate,
     inheritedCodepacPlatforms: context.codepacPlatforms ?? context.platforms,

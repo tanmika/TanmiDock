@@ -18,6 +18,7 @@ import {
   assertEmptyDirectoryOrMissing,
   assertImportDestination,
   assertNoUnknownIntegrityVersions,
+  assertRepositoryMetadataIdentity,
   assertRecoveryIntegrityVersion,
   assertSafeImportRequest,
   assertSafeWritablePath,
@@ -372,6 +373,23 @@ export class StoreGeneralToPlatformConversion {
       throw new Error('Store 平台布局转换旧 General 内容缺失或为空');
     }
     const oldGeneralIntegrity = await getDirectoryIntegrity(oldSharedPath);
+    const wrappedSourceSharedPath = path.join(options.libDir, SHARED_PLATFORM);
+    const sourceRepositoryRoot = (await pathExists(wrappedSourceSharedPath))
+      ? wrappedSourceSharedPath
+      : options.libDir;
+    const repositoryMetadata = await assertRepositoryMetadataIdentity(
+      sourceRepositoryRoot,
+      oldSharedPath,
+      options.commit
+    );
+    debug(
+      `[store-platform-layout-conversion] Git 元数据身份确认完成: round=${round}, ` +
+        `lib=${options.libName}, commit=${options.commit}, source=${sourceRepositoryRoot}, ` +
+        `target=${oldSharedPath}, sourcePresent=${repositoryMetadata.sourcePresent}, ` +
+        `targetPresent=${repositoryMetadata.targetPresent}, ` +
+        `sourceCommit=${repositoryMetadata.sourceCommit ?? 'missing'}, ` +
+        `targetCommit=${repositoryMetadata.targetCommit ?? 'missing'}, action=continue`
+    );
     const physicalEntries = await fs.readdir(commitRoot, { withFileTypes: true });
     const unexpected = physicalEntries.filter((entry) => entry.name !== SHARED_PLATFORM);
     if (unexpected.length > 0) {
@@ -382,7 +400,7 @@ export class StoreGeneralToPlatformConversion {
       );
     }
 
-    const plan = await this.planner.plan(options, platforms, true, true);
+    const plan = await this.planner.plan(options, platforms, true, true, 'replace');
     const platformTargets = plan.targets.filter(
       (target) =>
         target.kind === 'platform' &&

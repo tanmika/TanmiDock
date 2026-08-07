@@ -15,6 +15,7 @@ interface MaterializationMarker {
 export type GeneralProjectDirectoryState =
   | 'missing'
   | 'managed-copy'
+  | 'managed-copy-other-source'
   | 'legacy-store-link'
   | 'foreign-link'
   | 'physical-directory'
@@ -24,6 +25,23 @@ export interface GeneralProjectDirectoryInspection {
   state: GeneralProjectDirectoryState;
   actualSourcePath?: string;
 }
+
+export type MaterializedStoreReferenceInspection =
+  | {
+      state: 'managed-copy';
+      recordedSourcePath: string;
+      expectedSourcePath: string;
+    }
+  | {
+      state: 'stale';
+      reason:
+        | 'marker-missing-or-invalid'
+        | 'recorded-source-missing'
+        | 'expected-source-missing'
+        | 'source-mismatch';
+      recordedSourcePath?: string;
+      expectedSourcePath: string;
+    };
 
 export type PlatformProjectDirectoryState =
   | 'missing'
@@ -320,6 +338,20 @@ function isSharedRoot(storePath: string, targetPath: string): boolean {
   return parts.length === 3 && parts[2].toLowerCase() === '_shared';
 }
 
+function isManagedSourceForSameLibrary(
+  recordedSourcePath: string,
+  expectedSourcePath: string
+): boolean {
+  const expected = path.resolve(expectedSourcePath);
+  const storeRoot = path.resolve(expected, '..', '..', '..');
+  if (!isSharedRoot(storeRoot, expected) || !isSharedRoot(storeRoot, recordedSourcePath)) {
+    return false;
+  }
+  const recordedParts = path.relative(storeRoot, path.resolve(recordedSourcePath)).split(path.sep);
+  const expectedParts = path.relative(storeRoot, expected).split(path.sep);
+  return recordedParts[0] === expectedParts[0];
+}
+
 /**
  * 判断 General 项目目录是否为 TanmiDock 从指定 Store _shared 创建的项目副本。
  * 该标记让后续 link 保留 action 生成内容，而不是重新替换为 Store 链接。
@@ -329,20 +361,79 @@ export async function isMaterializedStoreDirectory(
   expectedSourcePath: string
 ): Promise<boolean> {
   try {
-    const marker = await readMaterializationMarker(directoryPath);
-    if (!marker) return false;
-    // 项目副本只有在登记来源和当前期望来源都仍然存在时才是有效链接状态。
-    const [recordedSource, expectedSource] = await Promise.all([
-      fs.realpath(marker.sourcePath),
-      fs.realpath(expectedSourcePath),
-    ]);
-    return (
-      isPathInsideOrEqual(recordedSource, expectedSource) &&
-      isPathInsideOrEqual(expectedSource, recordedSource)
-    );
+    return (await inspectMaterializedStoreReference(directoryPath, expectedSourcePath)).state ===
+      'managed-copy';
   } catch {
     return false;
   }
+}
+
+/**
+ * 严格核对 General 项目副本标记。明确失效状态作为 stale 返回，读取权限、I/O 和程序异常
+ * 继续抛给调用方，供 Registry 提交链路决定是否停止。
+ */
+export async function inspectMaterializedStoreReference(
+  directoryPath: string,
+  expectedSourcePath: string
+): Promise<MaterializedStoreReferenceInspection> {
+  const expectedSource = path.resolve(expectedSourcePath);
+  const marker = await readMaterializationMarker(directoryPath);
+  if (!marker) {
+    return {
+      state: 'stale',
+      reason: 'marker-missing-or-invalid',
+      expectedSourcePath: expectedSource,
+    };
+  }
+
+  let recordedRealPath: string;
+  try {
+    recordedRealPath = await fs.realpath(marker.sourcePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT' ||
+        (err as NodeJS.ErrnoException).code === 'ENOTDIR') {
+      return {
+        state: 'stale',
+        reason: 'recorded-source-missing',
+        recordedSourcePath: marker.sourcePath,
+        expectedSourcePath: expectedSource,
+      };
+    }
+    throw err;
+  }
+
+  let expectedRealPath: string;
+  try {
+    expectedRealPath = await fs.realpath(expectedSource);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT' ||
+        (err as NodeJS.ErrnoException).code === 'ENOTDIR') {
+      return {
+        state: 'stale',
+        reason: 'expected-source-missing',
+        recordedSourcePath: marker.sourcePath,
+        expectedSourcePath: expectedSource,
+      };
+    }
+    throw err;
+  }
+
+  if (
+    !isPathInsideOrEqual(recordedRealPath, expectedRealPath) ||
+    !isPathInsideOrEqual(expectedRealPath, recordedRealPath)
+  ) {
+    return {
+      state: 'stale',
+      reason: 'source-mismatch',
+      recordedSourcePath: marker.sourcePath,
+      expectedSourcePath: expectedSource,
+    };
+  }
+  return {
+    state: 'managed-copy',
+    recordedSourcePath: marker.sourcePath,
+    expectedSourcePath: expectedSource,
+  };
 }
 
 /**
@@ -381,10 +472,21 @@ export async function inspectGeneralProjectDirectory(
   }
 
   if (stat.isDirectory()) {
+    if (await isMaterializedStoreDirectory(directoryPath, expectedSourcePath)) {
+      return { state: 'managed-copy' };
+    }
+    const marker = await readMaterializationMarker(directoryPath);
+    if (
+      marker &&
+      isManagedSourceForSameLibrary(marker.sourcePath, expectedSourcePath)
+    ) {
+      return {
+        state: 'managed-copy-other-source',
+        actualSourcePath: marker.sourcePath,
+      };
+    }
     return {
-      state: (await isMaterializedStoreDirectory(directoryPath, expectedSourcePath))
-        ? 'managed-copy'
-        : 'physical-directory',
+      state: 'physical-directory',
     };
   }
 
@@ -413,6 +515,11 @@ export async function createManagedGeneralProjectDirectory(
         'inputState=managed-copy, output=retained'
     );
     return 'retained';
+  }
+  if (inspection.state === 'managed-copy-other-source') {
+    throw new Error(
+      `General 项目受管副本来源不同，需要先由项目事务备份: ${target}`
+    );
   }
   if (inspection.state === 'physical-directory' || inspection.state === 'other-node') {
     const message =

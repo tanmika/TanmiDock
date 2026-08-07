@@ -172,6 +172,90 @@ describe('link helpers', () => {
         )
       );
     });
+
+    it('propagates cleanup failure during cancellation recovery', async () => {
+      const fs = await import('fs/promises');
+      const fsMock = fs.default as { rm: ReturnType<typeof vi.fn> };
+      fsMock.rm.mockRejectedValue(new Error('cancellation cleanup denied'));
+      const { cleanupDownloadTempDir } = await import('../../src/commands/link.js');
+
+      await expect(
+        cleanupDownloadTempDir('/tmp/download-cancel', {
+          libName: 'mylib',
+          commit: 'commit2',
+          stage: 'cancel-recovery',
+          failureMode: 'throw',
+        })
+      ).rejects.toThrow('cancellation cleanup denied');
+    });
+  });
+
+  describe('PlatformLayoutConversionQueue', () => {
+    it('retries an old replaced download during final cleanup', async () => {
+      const fs = await import('fs/promises');
+      const fsMock = fs.default as { rm: ReturnType<typeof vi.fn> };
+      fsMock.rm
+        .mockRejectedValueOnce(new Error('old download still busy'))
+        .mockResolvedValue(undefined);
+      const { PlatformLayoutConversionQueue } = await import('../../src/commands/link.js');
+      const queue = new PlatformLayoutConversionQueue();
+      const dependency = {
+        libName: 'libA',
+        commit: 'aaaaaaaa',
+        branch: 'main',
+        url: 'https://example.test/libA.git',
+        dir: 'libA',
+      };
+      const firstDownload = {
+        tempDir: '/tmp/first-download',
+        libDir: '/tmp/first-download/libA',
+        platformDirs: [],
+        sharedFiles: [],
+      };
+      const expandedDownload = {
+        tempDir: '/tmp/expanded-download',
+        libDir: '/tmp/expanded-download/libA',
+        platformDirs: [],
+        sharedFiles: [],
+      };
+
+      await queue.register(
+        dependency as never,
+        firstDownload as never,
+        ['macOS'],
+        'initial',
+        {},
+        true
+      );
+      const request = queue.list()[0];
+      await queue.replaceDownloadResult(
+        request,
+        expandedDownload as never,
+        ['macOS', 'android'],
+        'expanded'
+      );
+
+      expect(queue.retainsTempDir(firstDownload.tempDir)).toBe(true);
+      expect(queue.retainsTempDir(expandedDownload.tempDir)).toBe(true);
+      await expect(queue.cleanup({ strict: true })).resolves.toBeUndefined();
+      expect(queue.retainsTempDir(firstDownload.tempDir)).toBe(false);
+      expect(queue.retainsTempDir(expandedDownload.tempDir)).toBe(false);
+      expect(fsMock.rm).toHaveBeenNthCalledWith(
+        1,
+        firstDownload.tempDir,
+        { recursive: true, force: true }
+      );
+      expect(fsMock.rm).toHaveBeenNthCalledWith(
+        2,
+        firstDownload.tempDir,
+        { recursive: true, force: true }
+      );
+      expect(fsMock.rm).toHaveBeenNthCalledWith(
+        3,
+        expandedDownload.tempDir,
+        { recursive: true, force: true }
+      );
+    });
   });
 
   describe('runParallelDownloadBatch', () => {
@@ -264,7 +348,7 @@ describe('link helpers', () => {
       );
     });
 
-    it('rejects an unreadable project directory without falling back to requested platforms', async () => {
+    it('rejects an unreadable project directory without emitting a user-facing error early', async () => {
       const fs = await import('fs/promises');
       const fsMock = fs.default as { lstat: ReturnType<typeof vi.fn> };
       fsMock.lstat.mockRejectedValue(
@@ -272,6 +356,7 @@ describe('link helpers', () => {
       );
       const logger = await import('../../src/utils/logger.js') as {
         error: ReturnType<typeof vi.fn>;
+        debug: ReturnType<typeof vi.fn>;
       };
       const { resolveLinkedPlatforms } = await import('../../src/commands/link.js');
 
@@ -283,7 +368,8 @@ describe('link helpers', () => {
           storeCommitPath: '/store/libA/commit-a',
         })
       ).rejects.toThrow('detail=permission denied');
-      expect(logger.error).toHaveBeenCalledWith(
+      expect(logger.error).not.toHaveBeenCalled();
+      expect(logger.debug).toHaveBeenCalledWith(
         expect.stringContaining(
           'lib=libA, commit=commit-a, local=/project/3rdparty/libA, store=/store/libA/commit-a'
         )
@@ -310,6 +396,35 @@ describe('link helpers', () => {
           storeCommitPath: '/store/libA/commit-a',
         })
       ).rejects.toThrow('detail=项目目录中没有指向当前 Store 版本的平台链接');
+    });
+
+    it('treats a link to a missing Store platform directory as stale', async () => {
+      const fs = await import('fs/promises');
+      const fsMock = fs.default as {
+        lstat: ReturnType<typeof vi.fn>;
+        readdir: ReturnType<typeof vi.fn>;
+        readlink: ReturnType<typeof vi.fn>;
+      };
+      fsMock.lstat.mockImplementation(async (target: string) => {
+        if (target === '/store/libA/commit-a/macOS') {
+          throw Object.assign(new Error('missing Store platform'), { code: 'ENOENT' });
+        }
+        return directoryStat();
+      });
+      fsMock.readdir.mockResolvedValue([
+        { name: 'macOS', isSymbolicLink: () => true },
+      ]);
+      fsMock.readlink.mockResolvedValue('/store/libA/commit-a/macOS');
+      const { resolveLinkedPlatforms } = await import('../../src/commands/link.js');
+
+      await expect(
+        resolveLinkedPlatforms({
+          libName: 'libA',
+          commit: 'commit-a',
+          localPath: '/project/3rdparty/libA',
+          storeCommitPath: '/store/libA/commit-a',
+        })
+      ).rejects.toMatchObject({ name: 'StaleLinkedDependencyError' });
     });
   });
 

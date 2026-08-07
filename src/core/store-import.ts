@@ -24,6 +24,7 @@ import {
   StoreImportPlanner,
   type PlannedStoreImport,
   type PlannedStoreImportTarget,
+  type RootRepositoryMetadataMode,
 } from './store-import-planner.js';
 import { OrdinaryStoreImportOperation } from './store-import-operation.js';
 import { StoreReplacementOperation } from './store-replacement-operation.js';
@@ -32,12 +33,15 @@ import { StoreGeneralToPlatformConversion } from './store-general-to-platform-co
 import { StoreRecoveryCoordinator } from './store-recovery-coordinator.js';
 import {
   assertImportDestination,
+  assertRepositoryMetadataIdentity,
+  assertRepositoryMetadataCommit,
   assertNoUnknownIntegrityVersions,
   assertSafeImportRequest,
-  assertSameContent,
+  assertSameSharedContent,
   directoryHasVisibleContent,
   pathExists,
   storeHasSharedContent,
+  STORE_REPOSITORY_METADATA_ENTRY,
 } from './store-mutation-support.js';
 
 export { storeImportContentsEqual } from './store-mutation-support.js';
@@ -82,8 +86,25 @@ interface GeneralImportValidation {
   reuseLegacyGeneral: boolean;
 }
 
+interface LibraryImportValidation {
+  requestedReplacementTargets: Set<string>;
+  rootRepositoryMetadataMode: RootRepositoryMetadataMode;
+}
+
 type StoreImportAncestry = ReadonlySet<string>;
 type LibraryImportValidationRound = 'before-nested' | 'after-queue';
+
+/** 只有本次会写入或 Store 中已经存在的共享目标，才能形成 `_shared` Registry 登记。 */
+async function planHasMaterializedSharedContent(plan: PlannedStoreImport): Promise<boolean> {
+  if (plan.targets.some((target) => target.kind === 'shared-entry')) return true;
+  const skippedSharedTargets = plan.skippedTargets.filter(
+    (target) => target.kind === 'shared-entry'
+  );
+  const existingStates = await Promise.all(
+    skippedSharedTargets.map((target) => pathExists(target.targetPath))
+  );
+  return existingStates.some(Boolean);
+}
 
 /**
  * Store 导入采用前向恢复：内容先进入 Store 内暂存区，验证完成后才逐项原子提升。
@@ -149,7 +170,10 @@ export class StoreImportService {
     nestedLibraries: NestedAbsorbInfo[]
   ): Promise<AbsorbResult> {
     const normalizedPlatforms = [...new Set(options.platforms.map(normalizePlatformValue))];
-    const requestedReplacementTargets = await this.validateLibraryImportRequest(
+    const {
+      requestedReplacementTargets,
+      rootRepositoryMetadataMode,
+    } = await this.validateLibraryImportRequest(
       options,
       normalizedPlatforms,
       'after-queue'
@@ -211,7 +235,8 @@ export class StoreImportService {
         options,
         normalizedPlatforms,
         true,
-        true
+        true,
+        rootRepositoryMetadataMode
       );
     }
     const deferredLegacySet = new Set(deferredLegacyPlatforms);
@@ -244,16 +269,15 @@ export class StoreImportService {
           options,
           platformsToImport,
           false,
-          !replaceShared
+          !replaceShared,
+          rootRepositoryMetadataMode
         );
         // v1 shared 必须由替换事务整目录处理，新增平台事务只导入独立平台目录。
         const additionTargets = replaceShared
           ? additionPlan.targets.filter((target) => target.kind !== 'shared-entry')
           : additionPlan.targets;
         const hasAdditionShared = !replaceShared &&
-          [...additionPlan.targets, ...additionPlan.skippedTargets].some(
-            (target) => target.kind === 'shared-entry'
-          );
+          await planHasMaterializedSharedContent(additionPlan);
         const additionRegistryPlatforms = [
           ...platformsToImport,
           ...(hasAdditionShared || (!replaceShared &&
@@ -308,11 +332,10 @@ export class StoreImportService {
       options,
       planPlatforms,
       false,
-      !deferShared
+      !deferShared,
+      rootRepositoryMetadataMode
     );
-    const hasPlannedShared = [...plan.targets, ...plan.skippedTargets].some(
-      (target) => target.kind === 'shared-entry'
-    );
+    const hasPlannedShared = await planHasMaterializedSharedContent(plan);
     const registryPlatforms = [
       ...normalizedPlatforms.filter((platform) => !deferredLegacySet.has(platform)),
       ...(!deferShared && (hasPlannedShared ||
@@ -392,7 +415,7 @@ export class StoreImportService {
     options: StoreImportOptions,
     ancestry: StoreImportAncestry
   ): Promise<GeneralImportResult> {
-    await this.validateGeneralImportRequest(options);
+    await this.validateGeneralImportRequest(options, 'before-nested');
     const nextAncestry = this.extendImportAncestry(options, ancestry);
     // General 与平台库使用同一套嵌套导入规则，避免命令层按内容类型分别补登记。
     const nestedLibraries = await this.importNestedDependencies(options, nextAncestry);
@@ -405,7 +428,7 @@ export class StoreImportService {
     options: StoreImportOptions,
     nestedLibraries: NestedAbsorbInfo[]
   ): Promise<GeneralImportResult> {
-    const validation = await this.validateGeneralImportRequest(options);
+    const validation = await this.validateGeneralImportRequest(options, 'after-queue');
     const baseDir = path.join(this.storePath, options.libName, options.commit);
     const sharedPath = path.join(baseDir, '_shared');
     const sourceShared = path.join(options.libDir, '_shared');
@@ -444,10 +467,23 @@ export class StoreImportService {
     const sharedKey = this.registry.getStoreKey(options.libName, options.commit, SHARED_PLATFORM);
     const removeStoreKeys = this.registry.getStore(sharedKey) ? [sharedKey] : [];
     if (sharedExists) {
-      await assertSameContent(sourcePath, sharedPath);
+      let comparison: Awaited<ReturnType<typeof assertSameSharedContent>>;
+      try {
+        comparison = await assertSameSharedContent(sourcePath, sharedPath, options.commit);
+      } catch (err) {
+        error(
+          `[store-import] General 复用核对失败: lib=${options.libName}, ` +
+          `commit=${options.commit}, source=${sourcePath}, target=${sharedPath}, ` +
+          `message=${(err as Error).message}, ` +
+          'storeMutation=none, registryMutation=none, action=preserve-existing-and-stop'
+        );
+        throw err;
+      }
       added = false;
       debug(
-        `[store-import] General 目标已存在且内容一致: lib=${options.libName}, commit=${options.commit}, source=${sourcePath}, target=${sharedPath}`
+        `[store-import] General 目标已存在且共享业务内容一致: lib=${options.libName}, ` +
+        `commit=${options.commit}, source=${sourcePath}, target=${sharedPath}, ` +
+        `repositoryMetadata=${comparison.repositoryMetadata}`
       );
     } else {
       await this.importOperation.execute({
@@ -473,10 +509,14 @@ export class StoreImportService {
    * 被保护或不合法的父库不会产生嵌套写入，后一次确认排队期间状态没有变化。
    */
   private async validateGeneralImportRequest(
-    options: StoreImportOptions
+    options: StoreImportOptions,
+    round: LibraryImportValidationRound
   ): Promise<GeneralImportValidation> {
+    const stopAction = round === 'before-nested'
+      ? 'stop-before-nested-import'
+      : 'stop-before-parent-write';
     debug(
-      `[store-import] General 导入预检开始: lib=${options.libName}, ` +
+      `[store-import] General 导入预检开始: round=${round}, lib=${options.libName}, ` +
       `commit=${options.commit}, source=${options.libDir}, sourceKind=${options.sourceKind}, ` +
       `allowLegacyIntegrityUpgrade=${options.allowLegacyIntegrityUpgrade ?? true}, ` +
       `replaceTargets=${options.replaceIntegrityTargets?.join(',') || 'none'}`
@@ -484,6 +524,37 @@ export class StoreImportService {
     assertSafeImportRequest(this.storePath, options);
     await assertImportDestination(this.storePath, options, [], true);
     assertNoUnknownIntegrityVersions(this.registry, options.libName, options.commit);
+
+    const sourceShared = path.join(options.libDir, SHARED_PLATFORM);
+    const sourceRoot = (await pathExists(sourceShared)) ? sourceShared : options.libDir;
+    const sourceRepositoryMetadata = path.join(
+      sourceRoot,
+      STORE_REPOSITORY_METADATA_ENTRY
+    );
+    if (await pathExists(sourceRepositoryMetadata)) {
+      try {
+        const sourceCommit = await assertRepositoryMetadataCommit(
+          sourceRoot,
+          options.commit,
+          'source'
+        );
+        debug(
+          `[store-import] General 来源 Git 元数据身份确认完成: round=${round}, ` +
+          `lib=${options.libName}, ` +
+          `commit=${options.commit}, source=${sourceRoot}, sourceCommit=${sourceCommit}, ` +
+          'action=continue-general-import-validation'
+        );
+      } catch (err) {
+        error(
+          `[store-import] General 来源 Git 元数据身份确认失败: round=${round}, ` +
+          `lib=${options.libName}, ` +
+          `commit=${options.commit}, source=${sourceRoot}, ` +
+          `message=${(err as Error).message}, storeMutation=none, registryMutation=none, ` +
+          `action=${stopAction}`
+        );
+        throw err;
+      }
+    }
 
     const existingConcretePlatforms = this.registry
       .getLibraryStoreKeys(options.libName, options.commit)
@@ -496,10 +567,10 @@ export class StoreImportService {
     );
     if (existingConcretePlatforms.length > 0) {
       error(
-        `[store-import] General 导入预检失败: lib=${options.libName}, ` +
+        `[store-import] General 导入预检失败: round=${round}, lib=${options.libName}, ` +
         `commit=${options.commit}, registeredPlatforms=${existingConcretePlatforms
           .map((entry) => entry.platform)
-          .join(',')}, reason=registered-platform-content, action=stop-before-nested-import`
+          .join(',')}, reason=registered-platform-content, action=${stopAction}`
       );
       throw new Error(
         `Store 已登记平台内容，拒绝转换为 General: ${options.libName}@${options.commit}`
@@ -515,10 +586,10 @@ export class StoreImportService {
     );
     if (invalidReplacementTargets.length > 0) {
       error(
-        `[store-import] General 导入预检失败: lib=${options.libName}, ` +
+        `[store-import] General 导入预检失败: round=${round}, lib=${options.libName}, ` +
         `commit=${options.commit}, replaceTargets=${[...requestedReplacementTargets].join(',')}, ` +
         `invalidTargets=${invalidReplacementTargets.join(',')}, ` +
-        'reason=invalid-replacement-target, action=stop-before-nested-import'
+        `reason=invalid-replacement-target, action=${stopAction}`
       );
       throw new Error(
         `General Store 替换目标不属于本次导入: ${invalidReplacementTargets.join(', ')}`
@@ -526,10 +597,10 @@ export class StoreImportService {
     }
     if (requestedReplacementTargets.size > 0 && !allowLegacyIntegrityUpgrade) {
       error(
-        `[store-import] General 导入预检失败: lib=${options.libName}, ` +
+        `[store-import] General 导入预检失败: round=${round}, lib=${options.libName}, ` +
         `commit=${options.commit}, replaceTargets=${[...requestedReplacementTargets].join(',')}, ` +
         'allowLegacyIntegrityUpgrade=false, reason=replacement-disabled, ' +
-        'action=stop-before-nested-import'
+        `action=${stopAction}`
       );
       throw new Error('下载更新权限关闭时不能替换 General 完整性目标');
     }
@@ -551,9 +622,10 @@ export class StoreImportService {
       );
       if (!(await directoryHasVisibleContent(sharedPath))) {
         error(
-          `[store-import] General 历史内容不可用: lib=${options.libName}, ` +
+          `[store-import] General 历史内容不可用: round=${round}, lib=${options.libName}, ` +
           `commit=${options.commit}, sourceKind=${options.sourceKind}, target=${sharedPath}, ` +
-          'targetUsable=false, reason=legacy-content-missing-or-empty-and-upgrade-disabled, action=stop-before-nested-import'
+          'targetUsable=false, reason=legacy-content-missing-or-empty-and-upgrade-disabled, ' +
+          `action=${stopAction}`
         );
         throw new Error(
           `Store 历史 General 内容缺失或为空且更新权限关闭: ${options.libName}@${options.commit}`
@@ -562,7 +634,7 @@ export class StoreImportService {
     }
 
     debug(
-      `[store-import] General 导入预检通过: lib=${options.libName}, ` +
+      `[store-import] General 导入预检通过: round=${round}, lib=${options.libName}, ` +
       `commit=${options.commit}, registeredGeneral=${generalEntry !== undefined}, ` +
       `reuseLegacyGeneral=${reuseLegacyGeneral}, ` +
       `replaceTargets=${[...requestedReplacementTargets].join(',') || 'none'}, output=continue`
@@ -632,7 +704,7 @@ export class StoreImportService {
     options: StoreImportOptions & { platforms: string[] },
     normalizedPlatforms: string[],
     round: LibraryImportValidationRound
-  ): Promise<Set<string>> {
+  ): Promise<LibraryImportValidation> {
     debug(
       `[store-import] 平台导入预检开始: round=${round}, lib=${options.libName}, ` +
       `commit=${options.commit}, sourceKind=${options.sourceKind}, source=${options.libDir}, ` +
@@ -661,6 +733,52 @@ export class StoreImportService {
         throw new Error('下载更新权限关闭时不能替换 Store 完整性目标');
       }
 
+      const sharedPath = path.join(
+        this.storePath,
+        options.libName,
+        options.commit,
+        SHARED_PLATFORM
+      );
+      const repositoryMetadata = await assertRepositoryMetadataIdentity(
+        options.libDir,
+        sharedPath,
+        options.commit
+      );
+      const commitRoot = path.join(this.storePath, options.libName, options.commit);
+      const physicalEntries = await fs.readdir(commitRoot, { withFileTypes: true }).catch(
+        (err: NodeJS.ErrnoException) => {
+          if (err.code === 'ENOENT') return [];
+          throw err;
+        }
+      );
+      const registeredPlatforms = this.registry.getLibraryStoreKeys(
+        options.libName,
+        options.commit
+      ).map((key) => this.registry.getStore(key)?.platform)
+        .filter((platform): platform is string => platform !== undefined);
+      const physicalPlatforms = physicalEntries
+        .filter((entry) => entry.isDirectory() && isPlatformDir(entry.name))
+        .map((entry) => normalizePlatformValue(entry.name));
+      const storeVersionEstablished = registeredPlatforms.length > 0 || physicalPlatforms.length > 0;
+      const rootRepositoryMetadataMode: RootRepositoryMetadataMode =
+        requestedReplacementTargets.has(SHARED_PLATFORM)
+          ? 'replace'
+          : storeVersionEstablished
+            ? 'preserve'
+            : 'import';
+      debug(
+        `[store-import] 平台 Git 元数据身份确认完成: round=${round}, ` +
+        `lib=${options.libName}, commit=${options.commit}, source=${options.libDir}, ` +
+        `target=${sharedPath}, sourcePresent=${repositoryMetadata.sourcePresent}, ` +
+        `targetPresent=${repositoryMetadata.targetPresent}, ` +
+        `sourceCommit=${repositoryMetadata.sourceCommit ?? 'missing'}, ` +
+        `targetCommit=${repositoryMetadata.targetCommit ?? 'missing'}, ` +
+        `registeredPlatforms=${registeredPlatforms.join(',') || 'none'}, ` +
+        `physicalPlatforms=${physicalPlatforms.join(',') || 'none'}, ` +
+        `storeVersionEstablished=${storeVersionEstablished}, ` +
+        `metadataMode=${rootRepositoryMetadataMode}`
+      );
+
       const generalEntry = this.registry.getStore(
         this.registry.getStoreKey(options.libName, options.commit, GENERAL_PLATFORM)
       );
@@ -683,16 +801,18 @@ export class StoreImportService {
         `[store-import] 平台导入预检通过: round=${round}, lib=${options.libName}, ` +
         `commit=${options.commit}, source=${options.libDir}, ` +
         `platforms=${normalizedPlatforms.join(',') || 'none'}, ` +
-        `replaceTargets=${[...requestedReplacementTargets].join(',') || 'none'}, output=continue`
+        `replaceTargets=${[...requestedReplacementTargets].join(',') || 'none'}, ` +
+        `rootRepositoryMetadataMode=${rootRepositoryMetadataMode}, output=continue`
       );
-      return requestedReplacementTargets;
+      return { requestedReplacementTargets, rootRepositoryMetadataMode };
     } catch (err) {
       error(
         `[store-import] 平台导入预检失败: round=${round}, lib=${options.libName}, ` +
         `commit=${options.commit}, sourceKind=${options.sourceKind}, source=${options.libDir}, ` +
         `platforms=${normalizedPlatforms.join(',') || 'none'}, ` +
         `replaceTargets=${options.replaceIntegrityTargets?.join(',') || 'none'}, ` +
-        `message=${(err as Error).message}, action=stop-before-write`
+        `message=${(err as Error).message}, ` +
+        `action=${round === 'before-nested' ? 'stop-before-nested-import' : 'stop-before-parent-write'}`
       );
       throw err;
     }

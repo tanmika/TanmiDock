@@ -22,7 +22,86 @@ import type {
   RegistryManager,
 } from './store-import-test-fixture.js';
 
+async function writeGitMetadata(
+  libraryRoot: string,
+  commit: string,
+  configContent: string
+): Promise<void> {
+  await fs.mkdir(path.join(libraryRoot, '.git'), { recursive: true });
+  await fs.writeFile(path.join(libraryRoot, '.git', 'commit_hash'), commit);
+  await fs.writeFile(path.join(libraryRoot, '.git', 'config'), configContent);
+}
+
 describe('StoreGeneralToPlatformConversion', () => {
+  it('来源缺少 Git 元数据时仍拒绝错误的旧 General Git 元数据', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await fs.writeFile(path.join(context.sourcePath, 'general.txt'), 'old-general');
+    await context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      sourceKind: 'local',
+    });
+    await writeGitMetadata(
+      path.join(context.storePath, 'libA', commit, '_shared'),
+      'bbbbbbbb',
+      'wrong-store-metadata'
+    );
+    await writePlatform(context.sourcePath, 'new-platform');
+
+    await expect(context.service.convertGeneralLayoutToPlatforms({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      sourceKind: 'download',
+      platforms: ['macOS'],
+    }, [])).rejects.toThrow('Store Git 元数据提交身份不一致');
+
+    expect(context.registry.stores.has(`libA:${commit}:general`)).toBe(true);
+    expect(context.registry.stores.has(`libA:${commit}:macOS`)).toBe(false);
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, '_shared', 'general.txt'),
+      'utf8'
+    )).resolves.toBe('old-general');
+  });
+
+  it('拒绝 _shared 包装来源中的错误 Git 元数据', async () => {
+    const context = await createContext();
+    const commit = 'aaaaaaaa';
+    await fs.writeFile(path.join(context.sourcePath, 'general.txt'), 'old-general');
+    await context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit,
+      sourceKind: 'local',
+    });
+
+    const wrappedSource = path.join(context.root, 'source', 'libA-wrapped-platform');
+    await fs.mkdir(path.join(wrappedSource, 'macOS'), { recursive: true });
+    await fs.writeFile(path.join(wrappedSource, 'macOS', 'lib.a'), 'new-platform');
+    await writeGitMetadata(
+      path.join(wrappedSource, '_shared'),
+      'bbbbbbbb',
+      'wrong-wrapped-source-metadata'
+    );
+
+    await expect(context.service.convertGeneralLayoutToPlatforms({
+      libDir: wrappedSource,
+      libName: 'libA',
+      commit,
+      sourceKind: 'download',
+      platforms: ['macOS'],
+    }, [])).rejects.toThrow('Store Git 元数据提交身份不一致');
+
+    expect(context.registry.stores.has(`libA:${commit}:general`)).toBe(true);
+    expect(context.registry.stores.has(`libA:${commit}:macOS`)).toBe(false);
+    await expect(fs.readFile(
+      path.join(context.storePath, 'libA', commit, '_shared', 'general.txt'),
+      'utf8'
+    )).resolves.toBe('old-general');
+  });
+
   it('将 General 布局转换为具体平台，并在外层事务提交前保留旧共享备份', async () => {
     const context = await createContext();
     await seedLegacyEntry(context, 'general', 'old-general', { usedBy: [] });

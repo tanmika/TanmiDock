@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -6,6 +6,7 @@ import {
   createManagedGeneralProjectDirectory,
   hasMaterializationMarkerForSource,
   inspectGeneralProjectDirectory,
+  inspectMaterializedStoreReference,
   inspectPlatformProjectDirectory,
   isMaterializedStoreDirectory,
   prepareWritableDirectory,
@@ -309,6 +310,51 @@ describe('Store action write protection', () => {
     await expect(fs.readFile(path.join(projectPath, 'generated.txt'), 'utf-8')).resolves.toBe(
       'keep'
     );
+  });
+
+  it('严格核对 General 项目副本时区分有效来源与陈旧来源', async () => {
+    const oldSource = path.join(storePath, 'libGeneral', 'oldCommit', '_shared');
+    const newSource = path.join(storePath, 'libGeneral', 'newCommit', '_shared');
+    const projectPath = path.join(projectRoot, 'libGeneral');
+    await fs.mkdir(oldSource, { recursive: true });
+    await fs.mkdir(newSource, { recursive: true });
+    await fs.writeFile(path.join(oldSource, 'seed.txt'), 'old');
+    await fs.writeFile(path.join(newSource, 'seed.txt'), 'new');
+    await createManagedGeneralProjectDirectory(projectPath, oldSource);
+
+    await expect(
+      inspectMaterializedStoreReference(projectPath, oldSource)
+    ).resolves.toMatchObject({ state: 'managed-copy' });
+    await expect(
+      inspectMaterializedStoreReference(projectPath, newSource)
+    ).resolves.toMatchObject({ state: 'stale', reason: 'source-mismatch' });
+
+    await fs.rm(oldSource, { recursive: true, force: true });
+    await expect(
+      inspectMaterializedStoreReference(projectPath, oldSource)
+    ).resolves.toMatchObject({ state: 'stale', reason: 'recorded-source-missing' });
+  });
+
+  it('严格核对 General 项目副本时传播读取异常，布尔检查保持原有保护语义', async () => {
+    const sourcePath = path.join(storePath, 'libGeneral', 'generalCommit', '_shared');
+    const projectPath = path.join(projectRoot, 'libGeneral');
+    await fs.mkdir(sourcePath, { recursive: true });
+    await fs.writeFile(path.join(sourcePath, 'seed.txt'), 'seed');
+    await createManagedGeneralProjectDirectory(projectPath, sourcePath);
+    const markerPath = path.join(projectPath, '.tanmi-dock-materialized.json');
+    const originalReadFile = fs.readFile.bind(fs);
+    const readSpy = vi.spyOn(fs, 'readFile').mockImplementation(async (target, options) => {
+      if (String(target) === markerPath) {
+        throw Object.assign(new Error('simulated permission denied'), { code: 'EACCES' });
+      }
+      return originalReadFile(target, options as never);
+    });
+
+    await expect(
+      inspectMaterializedStoreReference(projectPath, sourcePath)
+    ).rejects.toMatchObject({ code: 'EACCES' });
+    await expect(isMaterializedStoreDirectory(projectPath, sourcePath)).resolves.toBe(false);
+    readSpy.mockRestore();
   });
 
   it('migrates a legacy General Store link to a managed project copy', async () => {
