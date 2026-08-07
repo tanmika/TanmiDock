@@ -5,6 +5,7 @@ import type { Dirent } from 'fs';
 import pLimit from 'p-limit';
 import { GENERAL_PLATFORM, SHARED_PLATFORM, isPlatformDir } from '../platform.js';
 import { debug, error } from '../../utils/logger.js';
+import { createSafeResultLogger } from '../../utils/result-logger.js';
 import type RegistryManager from '../registry.js';
 import { hasUnknownIntegrityVersion } from '../store-integrity.js';
 import { measureDirectory, pathExists } from './meter.js';
@@ -23,6 +24,8 @@ import type {
   StoreSpaceSnapshot,
 } from './types.js';
 import type { LibraryInfo, ProjectInfo, StoreEntry } from '../../types/index.js';
+
+const logResultSafely = createSafeResultLogger('space');
 
 function commitMapKey(id: StoreCommitId): string {
   return JSON.stringify([id.libName, id.commit]);
@@ -438,8 +441,12 @@ async function enrichProjectReferences(
   for (const [projectHash, project] of projects) {
     const dependencies = Array.isArray(project.dependencies) ? project.dependencies : [];
     if (!Array.isArray(project.dependencies)) {
-      debug(
-        `[space] 项目引用核对跳过无效依赖列表: project=${projectHash}, path=${project.path ?? 'unknown'}, dependenciesType=${typeof project.dependencies}`
+      logResultSafely(
+        () =>
+          debug(
+            `[space] 项目引用核对跳过无效依赖列表: project=${projectHash}, path=${project.path ?? 'unknown'}, dependenciesType=${typeof project.dependencies}`
+          ),
+        `reference-invalid-dependencies:${projectHash}`
       );
     }
     for (const dependency of dependencies) {
@@ -481,8 +488,12 @@ async function enrichProjectReferences(
   for (const commit of commits) {
     for (const segment of commit.segments) {
       if (segment.projectRefs.length > 0) segment.referenceStatus = 'referenced';
-      debug(
-        `[space] 引用核对: lib=${commit.id.libName}, commit=${commit.id.commit}, platform=${segment.platform ?? SHARED_PLATFORM}, state=${segment.referenceStatus}, projects=${segment.projectRefs.join(',') || 'none'}, evidence=${segment.referenceEvidence.map((item) => item.source).join(',') || 'none'}, warnings=${segment.referenceWarnings.join(' | ') || 'none'}`
+      logResultSafely(
+        () =>
+          debug(
+            `[space] 引用核对: lib=${commit.id.libName}, commit=${commit.id.commit}, platform=${segment.platform ?? SHARED_PLATFORM}, state=${segment.referenceStatus}, projects=${segment.projectRefs.join(',') || 'none'}, evidence=${segment.referenceEvidence.map((item) => item.source).join(',') || 'none'}, warnings=${segment.referenceWarnings.join(' | ') || 'none'}`
+          ),
+        `reference-inspection:${commit.id.libName}:${commit.id.commit}:${segment.platform ?? SHARED_PLATFORM}`
       );
     }
   }
@@ -588,9 +599,13 @@ export async function repairRecordedProjectReferences(
   const authorizedTargets = new Map(
     targets.map((target) => [projectReferenceRepairTargetKey(target), target])
   );
-  debug(
-    `[space] 引用修复开始: store=${storePath}, authorizedTargets=${authorizedTargets.size}, ` +
-      `targets=${targets.map((target) => `${target.id.libName}/${target.id.commit}/${target.platform}/${target.projectHash}/${target.evidencePath}`).join('|') || 'none'}`
+  logResultSafely(
+    () =>
+      debug(
+        `[space] 引用修复开始: store=${storePath}, authorizedTargets=${authorizedTargets.size}, ` +
+          `targets=${targets.map((target) => `${target.id.libName}/${target.id.commit}/${target.platform}/${target.projectHash}/${target.evidencePath}`).join('|') || 'none'}`
+      ),
+    `reference-repair-start:${authorizedTargets.size}`
   );
   const commits = [...groupRegistryEntries(registry, storePath, []).values()];
   await enrichProjectReferences(registry, commits, true);
@@ -613,11 +628,15 @@ export async function repairRecordedProjectReferences(
     const entries = commit.segments
       .flatMap((segment) => segment.entries)
       .filter(hasUnknownIntegrityVersion);
-    debug(
-      `[space] 引用修复跳过未知完整性版本: lib=${commit.id.libName}, ` +
-        `commit=${commit.id.commit}, entries=${entries
-          .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
-          .join(',')}, action=keep-registry`
+    logResultSafely(
+      () =>
+        debug(
+          `[space] 引用修复跳过未知完整性版本: lib=${commit.id.libName}, ` +
+            `commit=${commit.id.commit}, entries=${entries
+              .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+              .join(',')}, action=keep-registry`
+        ),
+      `reference-repair-protected:${commit.id.libName}:${commit.id.commit}`
     );
   }
 
@@ -690,12 +709,7 @@ export async function repairRecordedProjectReferences(
     }
   }
 
-  debug(
-    `[space] 引用修复完成: authorizedTargets=${authorizedTargets.size}, ` +
-      `projectsUpdated=${projectsUpdated}, dependenciesAdded=${dependenciesAdded}, ` +
-      `storeReferencesAdded=${storeReferencesAdded}, repairedTargets=${repairedTargetKeys.size}`
-  );
-  return {
+  const result: ProjectReferenceRepairResult = {
     projectsUpdated,
     dependenciesAdded,
     storeReferencesAdded,
@@ -704,6 +718,16 @@ export async function repairRecordedProjectReferences(
     ),
     details,
   };
+  logResultSafely(
+    () =>
+      debug(
+        `[space] 引用修复完成: authorizedTargets=${authorizedTargets.size}, ` +
+          `projectsUpdated=${projectsUpdated}, dependenciesAdded=${dependenciesAdded}, ` +
+          `storeReferencesAdded=${storeReferencesAdded}, repairedTargets=${repairedTargetKeys.size}`
+      ),
+    `reference-repair-complete:${authorizedTargets.size}`
+  );
+  return result;
 }
 
 /**
@@ -771,11 +795,15 @@ function calculateReclaimableTotal(commits: StoreCommitSpace[]): number {
       .flatMap((segment) => segment.entries)
       .filter(hasUnknownIntegrityVersion);
     if (unknownEntries.length > 0) {
-      debug(
-        `[space] 可回收容量跳过未知完整性版本: lib=${commit.id.libName}, ` +
-          `commit=${commit.id.commit}, entries=${unknownEntries
-            .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
-            .join(',')}, reclaimable=0`
+      logResultSafely(
+        () =>
+          debug(
+            `[space] 可回收容量跳过未知完整性版本: lib=${commit.id.libName}, ` +
+              `commit=${commit.id.commit}, entries=${unknownEntries
+                .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+                .join(',')}, reclaimable=0`
+          ),
+        `snapshot-reclaimable-protected:${commit.id.libName}:${commit.id.commit}`
       );
       continue;
     }
@@ -814,8 +842,12 @@ export async function buildStoreSpaceSnapshot(
 ): Promise<StoreSpaceSnapshot> {
   const startedAt = Date.now();
   const createdAt = Date.now();
-  debug(
-    `[space] 快照扫描开始: store=${storePath}, mode=${options.mode}, targets=${options.targets?.length ?? 0}`
+  logResultSafely(
+    () =>
+      debug(
+        `[space] 快照扫描开始: store=${storePath}, mode=${options.mode}, targets=${options.targets?.length ?? 0}`
+      ),
+    `snapshot-start:${options.mode}:${storePath}`
   );
   const issues: SpaceIssue[] = [];
   const ignoredArtifacts: StoreSpaceSnapshot['ignoredArtifacts'] = [];
@@ -828,6 +860,23 @@ export async function buildStoreSpaceSnapshot(
   }
   const allCommits = [...commits.values()];
   const targetKeys = new Set((options.targets ?? []).map(commitMapKey));
+  const notifyProgressSafely = (progress: SpaceSnapshotProgress): void => {
+    if (!options.onProgress) return;
+    try {
+      options.onProgress(progress);
+    } catch (err) {
+      logResultSafely(
+        () =>
+          debug(
+            `[space] 快照进度回调异常: store=${storePath}, mode=${options.mode}, ` +
+              `phase=${progress.phase}, completed=${progress.completedCommits}, ` +
+              `total=${progress.totalCommits}, current=${progress.current ? `${progress.current.libName}/${progress.current.commit}` : 'none'}, ` +
+              `message=${(err as Error).message}, output=snapshot-preserved`
+          ),
+        `snapshot-progress:${options.mode}:${progress.phase}`
+      );
+    }
+  };
 
   if (options.mode === 'targeted' || options.mode === 'audit') {
     const commitsToInspect =
@@ -836,7 +885,7 @@ export async function buildStoreSpaceSnapshot(
         : allCommits.filter((commit) => targetKeys.has(commitMapKey(commit.id)));
     const limit = pLimit(4);
     let completedCommits = 0;
-    options.onProgress?.({
+    notifyProgressSafely({
       phase: 'inspect-commits',
       completedCommits,
       totalCommits: commitsToInspect.length,
@@ -846,11 +895,15 @@ export async function buildStoreSpaceSnapshot(
         limit(async () => {
           const commitIssues: SpaceIssue[] = [];
           const commitIgnoredArtifacts = await inspectCommit(commit, commitIssues, true);
-          debug(
-            `[space] 版本扫描完成: mode=${options.mode}, lib=${commit.id.libName}, commit=${commit.id.commit}, layout=${commit.layout}, state=${commit.state}, segments=${commit.segments.length}, unknownChildren=${commit.unknownChildren.length}, measured=${commit.measured?.bytes ?? 'unknown'}, issues=${commitIssues.length}`
+          logResultSafely(
+            () =>
+              debug(
+                `[space] 版本扫描完成: mode=${options.mode}, lib=${commit.id.libName}, commit=${commit.id.commit}, layout=${commit.layout}, state=${commit.state}, segments=${commit.segments.length}, unknownChildren=${commit.unknownChildren.length}, measured=${commit.measured?.bytes ?? 'unknown'}, issues=${commitIssues.length}`
+              ),
+            `snapshot-commit-complete:${options.mode}:${commit.id.libName}:${commit.id.commit}`
           );
           completedCommits++;
-          options.onProgress?.({
+          notifyProgressSafely({
             phase: 'inspect-commits',
             completedCommits,
             totalCommits: commitsToInspect.length,
@@ -866,7 +919,7 @@ export async function buildStoreSpaceSnapshot(
     }
   }
 
-  options.onProgress?.({
+  notifyProgressSafely({
     phase: 'measure-store',
     completedCommits: allCommits.length,
     totalCommits: allCommits.length,
@@ -895,10 +948,14 @@ export async function buildStoreSpaceSnapshot(
     issues,
     ignoredArtifacts,
   };
-  debug(
-    `[space] 快照扫描完成: snapshot=${snapshot.id}, store=${storePath}, mode=${options.mode}, commits=${allCommits.length}, physical=${physical.bytes}, registered=${registeredBytes}, difference=${snapshot.totals.differenceBytes}, reclaimable=${reclaimableBytes}, issues=${issues.length}, durationMs=${Date.now() - startedAt}, basis=${physical.basis}, quality=${physical.quality}`
+  logResultSafely(
+    () =>
+      debug(
+        `[space] 快照扫描完成: snapshot=${snapshot.id}, store=${storePath}, mode=${options.mode}, commits=${allCommits.length}, physical=${physical.bytes}, registered=${registeredBytes}, difference=${snapshot.totals.differenceBytes}, reclaimable=${reclaimableBytes}, issues=${issues.length}, durationMs=${Date.now() - startedAt}, basis=${physical.basis}, quality=${physical.quality}`
+      ),
+    `snapshot-complete:${options.mode}:${snapshot.id}`
   );
-  options.onProgress?.({
+  notifyProgressSafely({
     phase: 'completed',
     completedCommits: allCommits.length,
     totalCommits: allCommits.length,

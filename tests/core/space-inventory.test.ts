@@ -135,6 +135,29 @@ describe('space inventory', () => {
     });
   });
 
+  it('returns the complete snapshot when every progress observer call throws', async () => {
+    const root = await createStore();
+    const registry = createRegistry({
+      stores: [storeEntry('macOS', 100), storeEntry('_shared', 300)],
+    });
+    const phases: SpaceSnapshotProgress['phase'][] = [];
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const snapshot = await buildStoreSpaceSnapshot(registry, root, {
+      mode: 'audit',
+      onProgress: (event) => {
+        phases.push(event.phase);
+        throw new Error(`progress display failed: ${event.phase}`);
+      },
+    });
+
+    expect(snapshot.mode).toBe('audit');
+    expect(snapshot.commits).toHaveLength(1);
+    expect(phases).toContain('inspect-commits');
+    expect(phases).toContain('measure-store');
+    expect(phases.at(-1)).toBe('completed');
+  });
+
   it('fails a targeted scan when the commit directory cannot be enumerated', async () => {
     const root = await createStore();
     const commitPath = path.join(root, 'libA', 'commit-a');

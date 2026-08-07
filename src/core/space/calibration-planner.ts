@@ -99,9 +99,10 @@ function buildCommitActions(commit: StoreCommitSpace): CalibrationAction[] {
 
 function buildUnregisteredTargets(snapshot: StoreSpaceSnapshot): CalibrationUnregisteredTarget[] {
   return snapshot.commits
-    .filter((commit) => !commit.segments.some((segment) =>
-      segment.entries.some(hasUnknownIntegrityVersion)
-    ))
+    .filter(
+      (commit) =>
+        !commit.segments.some((segment) => segment.entries.some(hasUnknownIntegrityVersion))
+    )
     .flatMap((commit) =>
       commit.segments
         .filter(
@@ -137,10 +138,14 @@ export function buildCalibrationPlan(snapshot: StoreSpaceSnapshot): SpaceCalibra
         platform: entry.platform,
         integrityVersion: entry.integrityVersion,
       }));
-    return entries.length > 0 ? [{
-      id: { libName: commit.id.libName, commit: commit.id.commit },
-      entries,
-    }] : [];
+    return entries.length > 0
+      ? [
+          {
+            id: { libName: commit.id.libName, commit: commit.id.commit },
+            entries,
+          },
+        ]
+      : [];
   });
   const protectedKeys = new Set(
     protectedIntegrity.map((item) => JSON.stringify([item.id.libName, item.id.commit]))
@@ -246,21 +251,18 @@ export interface CalibrationPlanScopeComparison {
  */
 export function compareCalibrationPlanScope(
   authorized: SpaceCalibrationPlan,
-  current: SpaceCalibrationPlan,
-  options: { includeUnregisteredTargets: boolean }
+  current: SpaceCalibrationPlan
 ): CalibrationPlanScopeComparison {
   const unauthorizedActions = findItemsOutsideAuthorizedScope(
     authorized.actions,
     current.actions,
     (action) => JSON.stringify(comparableAction(action))
   );
-  const unauthorizedTargets = options.includeUnregisteredTargets
-    ? findItemsOutsideAuthorizedScope(
-        authorized.unregistered.targets,
-        current.unregistered.targets,
-        (target) => JSON.stringify(comparableUnregisteredTarget(target))
-      )
-    : [];
+  const unauthorizedTargets = findItemsOutsideAuthorizedScope(
+    authorized.unregistered.targets,
+    current.unregistered.targets,
+    (target) => JSON.stringify(comparableUnregisteredTarget(target))
+  );
   return {
     allowed: unauthorizedActions.length === 0 && unauthorizedTargets.length === 0,
     unauthorizedActions,
@@ -274,9 +276,9 @@ export function calibrationPlanSignature(plan: SpaceCalibrationPlan): string {
     actions: plan.actions.map(comparableAction),
     protectedIntegrity: plan.protectedIntegrity.map((item) => ({
       id: item.id,
-      entries: item.entries.map((entry) => ({ ...entry })).sort((a, b) =>
-        a.platform.localeCompare(b.platform)
-      ),
+      entries: item.entries
+        .map((entry) => ({ ...entry }))
+        .sort((a, b) => a.platform.localeCompare(b.platform)),
     })),
     unregistered: plan.unregistered.targets.map(comparableUnregisteredTarget),
     ignoredArtifactCount: plan.summary.ignoredArtifactCount,

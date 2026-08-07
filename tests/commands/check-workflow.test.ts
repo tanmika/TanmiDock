@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
     getLibraryStoreKeys: vi.fn(),
     getStore: vi.fn(),
     getProject: vi.fn(),
+    removeProject: vi.fn(),
     findStaleProjects: vi.fn(),
     updateProject: vi.fn(),
     save: vi.fn(),
@@ -45,6 +46,8 @@ const mocks = vi.hoisted(() => ({
   fullVerify: vi.fn(),
   buildCleanupPlan: vi.fn(),
   executeCleanup: vi.fn(),
+  inspectCleanupLogs: vi.fn(),
+  listPendingMigrations: vi.fn(),
 }));
 
 vi.mock('node:readline', () => ({
@@ -67,16 +70,27 @@ vi.mock('../../src/core/codepac.js', () => ({
   checkCodepacEnvironment: vi.fn().mockResolvedValue({
     ok: true,
     codepacCommand: { ok: true, command: 'command -v codepac', message: '可用' },
-    git: { ok: true, command: 'git --version', minimumVersion: '2.22.0', version: '2.40.0', message: '可用' },
+    git: {
+      ok: true,
+      command: 'git --version',
+      minimumVersion: '2.22.0',
+      version: '2.40.0',
+      message: '可用',
+    },
     gitLfs: { ok: true, commands: {}, message: '可用' },
-    codepacVersion: { ok: true, command: 'codepac --version', version: 'Version 2.0.58', message: '可用' },
+    codepacVersion: {
+      ok: true,
+      command: 'codepac --version',
+      version: 'Version 2.0.58',
+      message: '可用',
+    },
   }),
 }));
 
 vi.mock('../../src/utils/disk.js', () => ({
-  getDiskInfo: vi.fn().mockResolvedValue([
-    { path: '/', total: 1_000_000, free: 500_000, isSystem: true },
-  ]),
+  getDiskInfo: vi
+    .fn()
+    .mockResolvedValue([{ path: '/', total: 1_000_000, free: 500_000, isSystem: true }]),
   formatSize: vi.fn((bytes: number) => `${bytes}B`),
 }));
 
@@ -91,12 +105,27 @@ vi.mock('../../src/core/registry.js', () => ({
 
 vi.mock('../../src/core/registry-lifecycle.js', () => ({
   prepareRegistryForWrite: mocks.prepareRegistryForWrite,
+  RegistryWritePreparationError: class RegistryWritePreparationError extends Error {
+    constructor(
+      message: string,
+      readonly progress: {
+        stage: string;
+        recoveredProjectTransactions?: number;
+        recoveredStoreChanges?: number;
+        migrationState?: 'not-started' | 'completed' | 'unknown';
+      },
+      options?: ErrorOptions
+    ) {
+      super(message, options);
+      this.name = 'RegistryWritePreparationError';
+    }
+  },
 }));
 
 vi.mock('../../src/core/store.js', () => ({
   getStorePath: vi.fn().mockResolvedValue('/store'),
-  exists: mocks.storeExists,
-  fullVerify: mocks.fullVerify,
+  existsAt: mocks.storeExists,
+  fullVerifyAt: mocks.fullVerify,
 }));
 
 vi.mock('../../src/core/store-write-protection.js', () => ({
@@ -124,13 +153,13 @@ vi.mock('../../src/core/space/service.js', () => ({
 
 vi.mock('../../src/core/space/cleanup-journal.js', () => ({
   CleanupJournal: {
-    inspectPending: vi.fn().mockResolvedValue({ journals: [], corruptedFiles: [] }),
+    inspectPending: mocks.inspectCleanupLogs,
   },
 }));
 
 vi.mock('../../src/core/space/migration-journal.js', () => ({
   MigrationJournal: {
-    listPending: vi.fn().mockResolvedValue([]),
+    listPending: mocks.listPendingMigrations,
   },
 }));
 
@@ -191,12 +220,25 @@ vi.mock('../../src/utils/prompt.js', () => ({
 }));
 
 import fs from 'fs/promises';
+import { collectCheckResult } from '../../src/core/check/collector.js';
+import { calibrationPlanSignature } from '../../src/core/space/calibration-planner.js';
+import { CalibrationExecutionError } from '../../src/core/space/calibration-executor.js';
+import { CleanupExecutionError } from '../../src/core/space/cleanup-executor.js';
+import { RegistryWritePreparationError } from '../../src/core/registry-lifecycle.js';
+import { renderRepairCoordinationResult } from '../../src/commands/check-presentation.js';
+import {
+  coordinateCheckCollection,
+  coordinateConfirmedRepair,
+  prepareCheckState,
+  RepairPreparationError,
+} from '../../src/core/check/coordinator.js';
 import { PROMPT_CANCELLED } from '../../src/utils/prompt.js';
 import {
   collectCheckResultForTest,
   interactiveCheckForTest,
   runCheckForTest,
   fixCorruptedStores,
+  checkStoreIntegrity,
 } from '../../src/commands/check.js';
 
 type CheckResult = Parameters<typeof interactiveCheckForTest>[0];
@@ -331,6 +373,7 @@ describe('check workflow', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.debug.mockReset();
     mocks.registry.load.mockResolvedValue(undefined);
     mocks.registry.reload.mockResolvedValue(undefined);
     mocks.registry.listProjects.mockReturnValue([]);
@@ -351,8 +394,13 @@ describe('check workflow', () => {
     mocks.recoverPending.mockResolvedValue(0);
     mocks.inspectStoreImports.mockResolvedValue({ journals: [], corruptedFiles: [] });
     mocks.inspectStoreLayoutConversions.mockResolvedValue({ journals: [], corruptedFiles: [] });
-    mocks.inspectStorePlatformLayoutConversions.mockResolvedValue({ journals: [], corruptedFiles: [] });
+    mocks.inspectStorePlatformLayoutConversions.mockResolvedValue({
+      journals: [],
+      corruptedFiles: [],
+    });
     mocks.inspectStoreReplacements.mockResolvedValue({ journals: [], corruptedFiles: [] });
+    mocks.inspectCleanupLogs.mockResolvedValue({ journals: [], corruptedFiles: [] });
+    mocks.listPendingMigrations.mockResolvedValue([]);
     mocks.recoverProjectTransactions.mockResolvedValue(0);
     mocks.getPendingProjectTransactions.mockResolvedValue([]);
     mocks.prepareRegistryForWrite.mockResolvedValue({
@@ -396,23 +444,30 @@ describe('check workflow', () => {
     plan.unregistered.totalBytes = 0;
     plan.unregistered.deletableCount = 0;
     plan.unregistered.deletableBytes = 0;
-    mocks.buildSnapshot.mockImplementation(async (
-      _mode: string,
-      _targets: unknown,
-      onProgress?: (progress: unknown) => void
-    ) => {
-      onProgress?.({ phase: 'inspect-commits', completedCommits: 0, totalCommits: 2 });
-      onProgress?.({ phase: 'inspect-commits', completedCommits: 2, totalCommits: 2 });
-      onProgress?.({ phase: 'measure-store', completedCommits: 2, totalCommits: 2 });
-      onProgress?.({ phase: 'completed', completedCommits: 2, totalCommits: 2 });
-      return snapshot;
-    });
+    mocks.buildSnapshot.mockImplementation(
+      async (_mode: string, _targets: unknown, onProgress?: (progress: unknown) => void) => {
+        onProgress?.({ phase: 'inspect-commits', completedCommits: 0, totalCommits: 2 });
+        onProgress?.({ phase: 'inspect-commits', completedCommits: 2, totalCommits: 2 });
+        onProgress?.({ phase: 'measure-store', completedCommits: 2, totalCommits: 2 });
+        onProgress?.({ phase: 'completed', completedCommits: 2, totalCommits: 2 });
+        return snapshot;
+      }
+    );
     mocks.buildCalibrationPlan.mockReturnValue(plan);
-    mocks.executeCalibration.mockImplementation(async (calibrationPlan) => ({
-      planId: calibrationPlan.id,
-      metadataActionCount: calibrationPlan.actions.length,
-      finalSnapshot: snapshot,
-    }));
+    mocks.executeCalibration.mockImplementation(async (calibrationPlan) => {
+      // 与生产 CalibrationExecutor 一致：执行前重新审计并拒绝已经失效的计划。
+      const validationSnapshot = await mocks.buildSnapshot('audit');
+      const validationPlan = mocks.buildCalibrationPlan(validationSnapshot);
+      if (calibrationPlanSignature(validationPlan) !== calibrationPlanSignature(calibrationPlan)) {
+        throw new Error('扫描后 Store 目录、容量或项目引用发生变化，请重新运行 td calibrate');
+      }
+      const finalSnapshot = await mocks.buildSnapshot('audit');
+      return {
+        planId: calibrationPlan.id,
+        metadataActionCount: calibrationPlan.actions.length,
+        finalSnapshot,
+      };
+    });
     process.exitCode = undefined;
   });
 
@@ -423,12 +478,233 @@ describe('check workflow', () => {
 
     expect(progress).toContainEqual({ stage: 'environment', state: 'started' });
     expect(progress).toContainEqual({ stage: 'integrity', state: 'completed' });
-    expect(progress).toContainEqual(expect.objectContaining({
-      stage: 'space',
-      state: 'progress',
-      progress: expect.objectContaining({ completedCommits: 2, totalCommits: 2 }),
-    }));
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        stage: 'space',
+        state: 'progress',
+        progress: expect.objectContaining({ completedCommits: 2, totalCommits: 2 }),
+      })
+    );
     expect(progress.at(-1)).toEqual({ stage: 'space', state: 'completed' });
+  });
+
+  it('keeps collection and space audit results when every progress notification throws', async () => {
+    const onProgress = vi.fn(() => {
+      throw new Error('collection display failed');
+    });
+
+    const result = await collectCheckResultForTest({ onProgress });
+
+    expect(onProgress).toHaveBeenCalled();
+    expect(result.space.error).toBeUndefined();
+    expect(result.space.snapshotId).toBe('snapshot-a');
+    expect(result.summary.spaceIssues).toBe(result.space.issues.length);
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('检查进度回调异常: stage=space')
+    );
+  });
+
+  it('keeps the completed collection when result logs fail across inspectors and the collector', async () => {
+    mocks.debug.mockImplementation((message) => {
+      if (
+        message.includes('环境检测完成') ||
+        message.includes('完整性检查器调用') ||
+        message.includes('数据一致性检查完成') ||
+        message.includes('完整性检查器返回') ||
+        message.includes('Store 变更日志分类检查开始') ||
+        message.includes('Store 变更日志分类检查完成') ||
+        message.includes('Store 变更日志检查完成') ||
+        message.includes('项目事务日志检查完成') ||
+        message.includes('恢复日志汇总检查完成') ||
+        message.includes('恢复日志检查器调用') ||
+        message.includes('恢复日志检查器返回') ||
+        message.includes('audit 开始') ||
+        message.includes('audit 完成') ||
+        message.includes('健康检查完成')
+      ) {
+        throw new Error('collection result logger failed');
+      }
+    });
+
+    const result = await collectCheckResultForTest({ integrity: true });
+
+    expect(result.space.error).toBeUndefined();
+    expect(result.space.snapshotId).toBe('snapshot-a');
+    expect(result.summary.spaceIssues).toBe(result.space.issues.length);
+  });
+
+  it('keeps prepareCheckState successful when its completion log fails', async () => {
+    mocks.debug.mockImplementation((message) => {
+      if (message.includes('写入型前置恢复完成')) {
+        throw new Error('prepare check result logger failed');
+      }
+    });
+
+    await expect(prepareCheckState(false)).resolves.toBeUndefined();
+
+    expect(mocks.prepareRegistryForWrite).toHaveBeenCalledOnce();
+  });
+
+  it('keeps prepareRepairState successful when its completion log fails', async () => {
+    const result = createCheckResult();
+    mocks.debug.mockImplementation((message) => {
+      if (
+        message.includes('修复写入准备调用') ||
+        message.includes('修复写入准备完成')
+      ) {
+        throw new Error('prepare repair result logger failed');
+      }
+    });
+
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: false,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
+
+    expect(outcome.status).toBe('completed');
+    expect(outcome.stage).toBe('completed');
+    expect(outcome.preparation).toEqual({
+      recoveredProjectTransactions: 0,
+      recoveredStoreChanges: 0,
+      recoveredCleanupGroups: 0,
+      registryMigrated: false,
+    });
+    expect(outcome.presentation).not.toContainEqual(
+      expect.objectContaining({ message: expect.stringContaining('写入准备恢复:') })
+    );
+  });
+
+  it('成功准备时展示三类实际恢复数量', async () => {
+    const result = createCheckResult();
+    mocks.prepareRegistryForWrite.mockResolvedValueOnce({
+      registry: mocks.registry,
+      recoveredProjectTransactions: 2,
+      recoveredStoreChanges: 3,
+      migration: { changed: false },
+    });
+    mocks.recoverPending.mockResolvedValueOnce(4);
+
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: false,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
+
+    expect(outcome.presentation).toContainEqual({
+      level: 'info',
+      message: '写入准备恢复: 项目事务 2，Store 变更 3，清理组 4',
+    });
+    renderRepairCoordinationResult(outcome);
+    expect(mocks.info).toHaveBeenCalledWith(
+      '写入准备恢复: 项目事务 2，Store 变更 3，清理组 4'
+    );
+  });
+
+  it.each([
+    {
+      stage: 'recover-project-transactions',
+      recoveredProjectTransactions: undefined,
+      expectedProjectTransactions: 'unknown',
+      expectedStoreChanges: 0,
+    },
+    {
+      stage: 'reload-registry',
+      recoveredProjectTransactions: 2,
+      expectedProjectTransactions: 2,
+      expectedStoreChanges: 0,
+    },
+    {
+      stage: 'recover-store-changes',
+      recoveredProjectTransactions: 2,
+      expectedProjectTransactions: 2,
+      expectedStoreChanges: 'unknown',
+    },
+  ] as const)(
+    '写入准备在 $stage 失败时准确报告 Store 变更恢复状态',
+    async ({
+      stage,
+      recoveredProjectTransactions,
+      expectedProjectTransactions,
+      expectedStoreChanges,
+    }) => {
+      const result = createCheckResult();
+      mocks.prepareRegistryForWrite.mockRejectedValueOnce(
+        new RegistryWritePreparationError('preparation failed', {
+          stage,
+          ...(recoveredProjectTransactions === undefined
+            ? {}
+            : { recoveredProjectTransactions }),
+          migrationState: 'not-started',
+        })
+      );
+
+      const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+        calibrateSpace: false,
+        deleteUnregistered: false,
+        verifyStoreIntegrity: false,
+      });
+
+      expect(outcome.preparationInterruption?.preparationProgress).toMatchObject({
+        projectTransactions: expectedProjectTransactions,
+        storeChanges: expectedStoreChanges,
+        cleanupGroups: 0,
+      });
+      if (expectedStoreChanges === 0) {
+        expect(outcome.preparationInterruption?.recoveredStoreChanges).toBe(0);
+      } else {
+        expect(outcome.preparationInterruption).not.toHaveProperty('recoveredStoreChanges');
+      }
+      expect(outcome.presentation).toContainEqual({
+        level: 'info',
+        message:
+          `写入准备恢复: 项目事务 ${expectedProjectTransactions}，` +
+          `Store 变更 ${expectedStoreChanges}，清理组 0`,
+      });
+      expect(mocks.recoverPending).not.toHaveBeenCalled();
+      expect(mocks.buildSnapshot).not.toHaveBeenCalled();
+    }
+  );
+
+  it('coordinates write preparation before read-only collection', async () => {
+    const order: string[] = [];
+    mocks.prepareRegistryForWrite.mockImplementationOnce(async () => {
+      order.push('prepared');
+      return {
+        registry: mocks.registry,
+        recoveredProjectTransactions: 0,
+        recoveredStoreChanges: 0,
+        migration: { changed: false },
+      };
+    });
+    mocks.buildSnapshot.mockImplementationOnce(async () => {
+      order.push('collected');
+      return createSnapshot();
+    });
+
+    await coordinateCheckCollection({ readOnly: false });
+
+    expect(order).toEqual(['prepared', 'collected']);
+  });
+
+  it('keeps the core collector free of preparation, recovery, and registry writes', async () => {
+    const configModule = await import('../../src/core/config.js');
+    await collectCheckResult({ integrity: true });
+
+    expect(configModule.load).toHaveBeenCalledOnce();
+    expect(configModule.load).toHaveBeenCalledWith({ migrate: false });
+    expect(mocks.prepareRegistryForWrite).not.toHaveBeenCalled();
+    expect(mocks.recoverProjectTransactions).not.toHaveBeenCalled();
+    expect(mocks.recoverPending).not.toHaveBeenCalled();
+    expect(mocks.registry.save).not.toHaveBeenCalled();
+  });
+
+  it('keeps the empty Store integrity compatibility entry independent of config', async () => {
+    const configModule = await import('../../src/core/config.js');
+    mocks.registry.listStores.mockReturnValue([]);
+    vi.mocked(configModule.load).mockResolvedValueOnce(null);
+
+    await expect(checkStoreIntegrity()).resolves.toEqual([]);
   });
 
   it('clears the whole TTY line while rendering Chinese space progress', async () => {
@@ -467,15 +743,9 @@ describe('check workflow', () => {
 
     await runCheckForTest({ ...checkOptions, dryRun: true });
 
-    expect(mocks.warn).toHaveBeenCalledWith(
-      expect.stringContaining('[!] 空间审计')
-    );
-    expect(mocks.warn).toHaveBeenCalledWith(
-      expect.stringContaining('1 个未登记平台待处理')
-    );
-    expect(mocks.error).not.toHaveBeenCalledWith(
-      expect.stringContaining('[✗] 空间审计')
-    );
+    expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('[!] 空间审计'));
+    expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('1 个未登记平台待处理'));
+    expect(mocks.error).not.toHaveBeenCalledWith(expect.stringContaining('[✗] 空间审计'));
   });
 
   it('保留暂时无法访问的项目链接和引用', async () => {
@@ -511,14 +781,24 @@ describe('check workflow', () => {
       }
     });
 
-    const result = await collectCheckResultForTest({ integrity: true, readOnly: true });
+    const notices: string[] = [];
+    const result = await collectCheckResultForTest({
+      integrity: true,
+      onNotice: (notice) => {
+        notices.push(notice.message);
+        throw new Error('notice display failed');
+      },
+    });
 
     expect(result.integrity.invalidProjects).toEqual([]);
     expect(result.integrity.danglingLinks).toEqual([]);
-    expect(mocks.warn).toHaveBeenCalledWith(
+    expect(notices).toContainEqual(
       expect.stringContaining(
         `project=hash:${projectPath}, link=${linkPath}, target=/store/libA/commit-a/wasm, code=EACCES`
       )
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('检查提示回调异常: context=link-target')
     );
   });
 
@@ -527,8 +807,68 @@ describe('check workflow', () => {
     try {
       await runCheckForTest({ ...checkOptions, json: true });
       expect(consoleLog).toHaveBeenCalledOnce();
-      expect(() => JSON.parse(String(consoleLog.mock.calls[0][0]))).not.toThrow();
+      const output = JSON.parse(String(consoleLog.mock.calls[0][0])) as Record<string, unknown>;
+      expect(Object.keys(output)).toEqual(['environment', 'integrity', 'space', 'summary']);
+      expect(Object.keys(output.environment as object)).toEqual([
+        'codepac',
+        'config',
+        'store',
+        'disk',
+      ]);
+      expect(Object.keys(output.integrity as object)).toEqual([
+        'invalidProjects',
+        'danglingLinks',
+        'orphanLibraries',
+        'missingLibraries',
+        'staleReferences',
+        'corruptedStores',
+        'legacyIntegrityStores',
+        'unknownIntegrityStores',
+      ]);
+      expect(Object.keys(output.summary as object)).toEqual([
+        'envErrors',
+        'envWarnings',
+        'integrityIssues',
+        'uncachedDependencies',
+        'reclaimableSize',
+        'spaceIssues',
+      ]);
       expect(mocks.info).not.toHaveBeenCalled();
+    } finally {
+      consoleLog.mockRestore();
+    }
+  });
+
+  it('returns JSON without entering repair when --json and --fix are combined', async () => {
+    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      await runCheckForTest({ ...checkOptions, json: true, fix: true });
+
+      expect(consoleLog).toHaveBeenCalledOnce();
+      expect(mocks.prepareRegistryForWrite).toHaveBeenCalledOnce();
+      expect(mocks.executeCalibration).not.toHaveBeenCalled();
+      expect(mocks.executeCleanup).not.toHaveBeenCalled();
+      expect(mocks.selectWithCancel).not.toHaveBeenCalled();
+    } finally {
+      consoleLog.mockRestore();
+    }
+  });
+
+  it('keeps --dry-run read-only when combined with --fix and --json', async () => {
+    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      await runCheckForTest({
+        ...checkOptions,
+        dryRun: true,
+        fix: true,
+        json: true,
+      });
+
+      expect(consoleLog).toHaveBeenCalledOnce();
+      expect(mocks.prepareRegistryForWrite).not.toHaveBeenCalled();
+      expect(mocks.recoverProjectTransactions).not.toHaveBeenCalled();
+      expect(mocks.executeCalibration).not.toHaveBeenCalled();
+      expect(mocks.executeCleanup).not.toHaveBeenCalled();
     } finally {
       consoleLog.mockRestore();
     }
@@ -542,9 +882,7 @@ describe('check workflow', () => {
       storeRoot: '/store',
     });
     expect(mocks.registry.load).toHaveBeenCalledWith();
-    expect(mocks.debug).toHaveBeenCalledWith(
-      expect.stringContaining('写入型前置恢复完成')
-    );
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('写入型前置恢复完成'));
   });
 
   it('reports pending and corrupted Store import journals as space issues', async () => {
@@ -565,7 +903,7 @@ describe('check workflow', () => {
       corruptedFiles: ['/config/store-imports/broken.json'],
     });
 
-    const result = await collectCheckResultForTest({ readOnly: true });
+    const result = await collectCheckResultForTest();
 
     expect(result.space.issues).toContainEqual(
       expect.objectContaining({
@@ -579,6 +917,33 @@ describe('check workflow', () => {
         id: { libName: 'store-import-journal', commit: 'broken.json' },
       })
     );
+  });
+
+  it('reports pending and corrupted cleanup journals as space issues', async () => {
+    mocks.inspectCleanupLogs.mockResolvedValue({
+      journals: [
+        {
+          getData: () => ({
+            planId: 'cleanup-a',
+            groups: [{ index: 0, state: 'deleting' }],
+          }),
+        },
+      ],
+      corruptedFiles: ['/config/cleanup-plans/broken.json'],
+    });
+
+    const result = await collectCheckResultForTest();
+
+    expect(result.space.issues).toContainEqual({
+      kind: 'recovery-log',
+      id: { libName: 'cleanup-journal', commit: 'cleanup-a' },
+      message: '存在待恢复清理日志，组状态: 0:deleting',
+    });
+    expect(result.space.issues).toContainEqual({
+      kind: 'recovery-log',
+      id: { libName: 'cleanup-journal', commit: 'broken.json' },
+      message: '清理日志损坏，已保留原文件: /config/cleanup-plans/broken.json',
+    });
   });
 
   it.each([
@@ -599,29 +964,68 @@ describe('check workflow', () => {
     },
   ])('reports pending and corrupted $kind journals', async ({ kind, inspect, directory }) => {
     inspect.mockResolvedValue({
-      journals: [{
-        getData: () => ({
-          id: `${kind}-a`,
-          libName: 'libA',
-          commit: 'commit-a',
-          phase: 'prepared',
-        }),
-      }],
+      journals: [
+        {
+          getData: () => ({
+            id: `${kind}-a`,
+            libName: 'libA',
+            commit: 'commit-a',
+            phase: 'prepared',
+          }),
+        },
+      ],
       corruptedFiles: [`/config/${directory}/broken.json`],
     });
 
-    const result = await collectCheckResultForTest({ readOnly: true });
+    const result = await collectCheckResultForTest();
 
-    expect(result.space.issues).toContainEqual(expect.objectContaining({
-      kind: 'recovery-log',
-      id: { libName: 'libA', commit: 'commit-a' },
-      message: expect.stringContaining(`type=${kind}`),
-    }));
-    expect(result.space.issues).toContainEqual(expect.objectContaining({
-      kind: 'recovery-log',
-      id: { libName: `${kind}-journal`, commit: 'broken.json' },
-      message: expect.stringContaining(`type=${kind}`),
-    }));
+    expect(result.space.issues).toContainEqual(
+      expect.objectContaining({
+        kind: 'recovery-log',
+        id: { libName: 'libA', commit: 'commit-a' },
+        message: expect.stringContaining(`type=${kind}`),
+      })
+    );
+    expect(result.space.issues).toContainEqual(
+      expect.objectContaining({
+        kind: 'recovery-log',
+        id: { libName: `${kind}-journal`, commit: 'broken.json' },
+        message: expect.stringContaining(`type=${kind}`),
+      })
+    );
+  });
+
+  it('continues other Store journal groups when one inspection call fails', async () => {
+    mocks.inspectStoreImports.mockRejectedValue(new Error('store import journal directory failed'));
+    mocks.inspectStoreLayoutConversions.mockResolvedValue({
+      journals: [
+        {
+          getData: () => ({
+            id: 'layout-a',
+            libName: 'libA',
+            commit: 'commit-a',
+            phase: 'prepared',
+          }),
+        },
+      ],
+      corruptedFiles: [],
+    });
+
+    const result = await collectCheckResultForTest();
+
+    expect(result.space.issues).toContainEqual(
+      expect.objectContaining({
+        kind: 'recovery-log',
+        id: { libName: 'libA', commit: 'commit-a' },
+      })
+    );
+    expect(result.space.issues).toContainEqual(
+      expect.objectContaining({
+        kind: 'recovery-log',
+        id: { libName: 'store-import-journal', commit: 'inspection-failed' },
+        message: expect.stringContaining('store import journal directory failed'),
+      })
+    );
   });
 
   it('keeps a corrupted Store import journal and only recovers project transactions', async () => {
@@ -635,18 +1039,18 @@ describe('check workflow', () => {
     expect(mocks.recoverProjectTransactions).toHaveBeenCalledOnce();
     expect(mocks.registry.reload).toHaveBeenCalledOnce();
     expect(mocks.prepareRegistryForWrite).not.toHaveBeenCalled();
-    expect(mocks.debug).toHaveBeenCalledWith(
-      expect.stringContaining('保留损坏 Store 变更日志')
-    );
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('保留损坏 Store 变更日志'));
   });
 
   it('reports pending project transactions during dry-run without recovering them', async () => {
-    mocks.getPendingProjectTransactions.mockResolvedValue([{
-      id: 'transaction-a',
-      projectRoot: '/project-a',
-      startTime: '2026-08-05T01:00:00.000Z',
-      status: 'pending',
-    }]);
+    mocks.getPendingProjectTransactions.mockResolvedValue([
+      {
+        id: 'transaction-a',
+        projectRoot: '/project-a',
+        startTime: '2026-08-05T01:00:00.000Z',
+        status: 'pending',
+      },
+    ]);
 
     await runCheckForTest({ ...checkOptions, dryRun: true });
 
@@ -658,32 +1062,73 @@ describe('check workflow', () => {
     expect(mocks.prepareRegistryForWrite).not.toHaveBeenCalled();
   });
 
+  it('reports pending Store migrations as recovery-log space issues', async () => {
+    mocks.listPendingMigrations.mockResolvedValue([
+      {
+        getData: () => ({
+          id: 'migration-a',
+          sourcePath: '/old-store',
+          destinationPath: '/new-store',
+          phase: 'linksUpdating',
+          keepOld: true,
+        }),
+      },
+    ]);
+
+    const result = await collectCheckResultForTest();
+
+    expect(result.space.issues).toContainEqual({
+      kind: 'recovery-log',
+      id: { libName: 'migration-journal', commit: 'migration-a' },
+      message: '存在待恢复迁移: /old-store -> /new-store，阶段 linksUpdating',
+    });
+  });
+
+  it('reports a corrupted Store migration journal without modifying it', async () => {
+    mocks.listPendingMigrations.mockRejectedValue(
+      new Error('迁移日志损坏: /config/space-migrations/broken.json')
+    );
+
+    const result = await collectCheckResultForTest();
+
+    expect(result.space.issues).toContainEqual({
+      kind: 'recovery-log',
+      id: { libName: 'migration-journal', commit: 'corrupted' },
+      message: '迁移日志损坏: /config/space-migrations/broken.json',
+    });
+    expect(mocks.recoverProjectTransactions).not.toHaveBeenCalled();
+  });
+
   it('reports a corrupted project transaction during dry-run and preserves it', async () => {
     mocks.getPendingProjectTransactions.mockRejectedValue(
       new Error('事务日志损坏或不可安全恢复: /config/transactions/broken.json')
     );
 
-    const result = await collectCheckResultForTest({ readOnly: true });
+    const result = await collectCheckResultForTest();
 
-    expect(result.space.issues).toContainEqual(expect.objectContaining({
-      kind: 'recovery-log',
-      id: { libName: 'project-transaction-journal', commit: 'corrupted' },
-      message: expect.stringContaining('/config/transactions/broken.json'),
-    }));
+    expect(result.space.issues).toContainEqual(
+      expect.objectContaining({
+        kind: 'recovery-log',
+        id: { libName: 'project-transaction-journal', commit: 'corrupted' },
+        message: expect.stringContaining('/config/transactions/broken.json'),
+      })
+    );
     expect(mocks.recoverProjectTransactions).not.toHaveBeenCalled();
   });
 
   it('revalidates corrupted Store targets after write preparation and skips stale targets', async () => {
     mocks.registry.listStores.mockReturnValue([]);
 
-    await fixCorruptedStores([{
-      libName: 'libA',
-      commit: 'commit-a',
-      platform: 'wasm',
-      reason: 'contentHash mismatch',
-      expected: { fileCount: 1, size: 10, contentHash: 'old' },
-      actual: { fileCount: 1, size: 10, contentHash: 'new' },
-    }]);
+    await fixCorruptedStores([
+      {
+        libName: 'libA',
+        commit: 'commit-a',
+        platform: 'wasm',
+        reason: 'contentHash mismatch',
+        expected: { fileCount: 1, size: 10, contentHash: 'old' },
+        actual: { fileCount: 1, size: 10, contentHash: 'new' },
+      },
+    ]);
 
     expect(mocks.prepareRegistryForWrite).toHaveBeenCalledWith({
       command: 'check-fix-corrupted-stores',
@@ -696,17 +1141,99 @@ describe('check workflow', () => {
     );
   });
 
+  it('stops corrupted Store repair preparation when cleanup recovery is structurally interrupted', async () => {
+    const originalCause = new Error('target exists after filesRemoved');
+    const cleanupError = new CleanupExecutionError(
+      '清理恢复发现目标重新出现，已停止恢复',
+      {
+        result: {
+          planId: 'pending-cleanup',
+          status: 'failed',
+          released: amount(0),
+          succeeded: [],
+          failed: [
+            {
+              id: { libName: 'libA', commit: 'commit-a' },
+              platform: 'wasm',
+              state: 'filesRemoved',
+              message: '清理恢复发现目标重新出现，已停止恢复',
+            },
+          ],
+        },
+        registryState: 'unchanged',
+        interruption: {
+          stage: 'recovery-group',
+          state: 'filesRemoved',
+          message: '清理恢复发现目标重新出现，已停止恢复',
+          groupIndex: 0,
+        },
+        journalRetained: true,
+        recovery: { recoveredGroups: 0, completedPlanIds: [] },
+      },
+      { cause: originalCause }
+    );
+    mocks.prepareRegistryForWrite.mockResolvedValueOnce({
+      registry: mocks.registry,
+      recoveredProjectTransactions: 2,
+      recoveredStoreChanges: 3,
+      migration: { changed: true },
+    });
+    mocks.recoverPending.mockRejectedValueOnce(cleanupError);
+
+    const thrown = await fixCorruptedStores([
+      {
+        libName: 'libA',
+        commit: 'commit-a',
+        platform: 'wasm',
+        reason: 'contentHash mismatch',
+        expected: { fileCount: 1, size: 10, contentHash: 'old' },
+        actual: { fileCount: 1, size: 10, contentHash: 'new' },
+      },
+    ]).catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(RepairPreparationError);
+    const preparationError = thrown as RepairPreparationError;
+    expect(preparationError.interruption).toMatchObject({
+      recoveredProjectTransactions: 2,
+      recoveredStoreChanges: 3,
+      registryMigrated: true,
+      cleanupExecution: cleanupError.execution,
+      cause: originalCause,
+    });
+    expect(preparationError.cleanupError).toBe(cleanupError);
+    expect(preparationError.cause).toBe(originalCause);
+    expect(mocks.registry.reload).not.toHaveBeenCalled();
+    expect(mocks.registry.listStores).not.toHaveBeenCalled();
+    expect(mocks.fullVerify).not.toHaveBeenCalled();
+    expect(mocks.buildCleanupPlan).not.toHaveBeenCalled();
+    expect(mocks.executeCleanup).not.toHaveBeenCalled();
+  });
+
   it('repairs only a requested Store target that remains corrupted after preparation', async () => {
-    mocks.registry.listStores.mockReturnValue([{
-      libName: 'libA',
-      commit: 'commit-a',
-      platform: 'wasm',
-      size: 10,
-      fileCount: 1,
-      nodeCount: 1,
-      contentHash: 'old',
-      integrityVersion: 2,
-    }]);
+    mocks.debug.mockImplementation((message) => {
+      if (
+        message.includes('损坏 Store 数据复核完成') ||
+        message.includes('损坏 Store 数据复核调用') ||
+        message.includes('Store 检查开始') ||
+        message.includes('Store 内容校验调用') ||
+        message.includes('清理计划调用') ||
+        message.includes('损坏 Store 修复执行完成: store=/store')
+      ) {
+        throw new Error('corrupted repair result logger failed');
+      }
+    });
+    mocks.registry.listStores.mockReturnValue([
+      {
+        libName: 'libA',
+        commit: 'commit-a',
+        platform: 'wasm',
+        size: 10,
+        fileCount: 1,
+        nodeCount: 1,
+        contentHash: 'old',
+        integrityVersion: 2,
+      },
+    ]);
     mocks.fullVerify.mockResolvedValue({
       valid: false,
       reason: 'contentHash mismatch',
@@ -726,16 +1253,24 @@ describe('check workflow', () => {
       failed: [],
     });
 
-    await fixCorruptedStores([{
-      libName: 'libA',
-      commit: 'commit-a',
-      platform: 'wasm',
-      reason: 'contentHash mismatch',
-      expected: { fileCount: 1, size: 10, contentHash: 'old' },
-      actual: { fileCount: 1, size: 10, contentHash: 'new' },
-    }]);
+    await fixCorruptedStores([
+      {
+        libName: 'libA',
+        commit: 'commit-a',
+        platform: 'wasm',
+        reason: 'contentHash mismatch',
+        expected: { fileCount: 1, size: 10, contentHash: 'old' },
+        actual: { fileCount: 1, size: 10, contentHash: 'new' },
+      },
+    ]);
 
-    expect(mocks.fullVerify).toHaveBeenCalledOnce();
+    expect(mocks.fullVerify).toHaveBeenCalledWith(
+      '/store',
+      'libA',
+      'commit-a',
+      'wasm',
+      expect.objectContaining({ integrityVersion: 2 })
+    );
     expect(mocks.buildCleanupPlan).toHaveBeenCalledWith({
       reason: 'repair',
       selections: [{ id: { libName: 'libA', commit: 'commit-a' }, platforms: ['wasm'] }],
@@ -748,13 +1283,177 @@ describe('check workflow', () => {
     );
   });
 
+  it('propagates compatibility revalidation failures instead of reporting target disappearance', async () => {
+    mocks.registry.load.mockRejectedValueOnce(new Error('registry unavailable'));
+    const requested = [
+      {
+        libName: 'libA',
+        commit: 'commit-a',
+        platform: 'wasm',
+        reason: 'contentHash mismatch',
+        expected: { fileCount: 1, size: 10, contentHash: 'old' },
+        actual: { fileCount: 1, size: 10, contentHash: 'new' },
+      },
+    ];
+
+    await expect(fixCorruptedStores(requested)).rejects.toThrow('registry unavailable');
+
+    expect(mocks.success).not.toHaveBeenCalledWith(
+      '损坏 Store 条目状态已变化，本次无需处理'
+    );
+    expect(mocks.buildCleanupPlan).not.toHaveBeenCalled();
+  });
+
+  it('reports the real partial result from the compatibility cleanup entry', async () => {
+    mocks.registry.listStores.mockReturnValue([
+      {
+        libName: 'libA',
+        commit: 'commit-a',
+        platform: 'wasm',
+        size: 10,
+        fileCount: 1,
+        nodeCount: 1,
+        contentHash: 'old',
+        integrityVersion: 2,
+      },
+    ]);
+    mocks.fullVerify.mockResolvedValue({
+      valid: false,
+      reason: 'contentHash mismatch',
+      actual: { fileCount: 1, size: 10, contentHash: 'new' },
+    });
+    mocks.buildCleanupPlan.mockResolvedValue({
+      id: 'cleanup-plan',
+      groups: [{ id: { libName: 'libA', commit: 'commit-a' }, platform: 'wasm' }],
+      warnings: [],
+      expectedRelease: amount(10),
+    });
+    mocks.executeCleanup.mockResolvedValue({
+      planId: 'cleanup-plan',
+      status: 'failed',
+      released: amount(0),
+      succeeded: [],
+      failed: [
+        {
+          id: { libName: 'libA', commit: 'commit-a' },
+          platform: 'wasm',
+          state: 'prepared',
+          message: 'changed before delete',
+        },
+      ],
+    });
+
+    await fixCorruptedStores([
+      {
+        libName: 'libA',
+        commit: 'commit-a',
+        platform: 'wasm',
+        reason: 'contentHash mismatch',
+        expected: { fileCount: 1, size: 10, contentHash: 'old' },
+        actual: { fileCount: 1, size: 10, contentHash: 'new' },
+      },
+    ]);
+
+    expect(process.exitCode).toBe(1);
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('retained=1, fixed=0, failed=1')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('output=partial'));
+  });
+
+  it('merges successful and failed groups from a compatibility cleanup interruption', async () => {
+    const stores = ['wasm', 'macOS'].map((platform) => ({
+      libName: 'libA',
+      commit: 'commit-a',
+      platform,
+      size: 10,
+      fileCount: 1,
+      nodeCount: 1,
+      contentHash: 'old',
+      integrityVersion: 2,
+    }));
+    mocks.registry.listStores.mockReturnValue(stores);
+    mocks.fullVerify.mockResolvedValue({
+      valid: false,
+      reason: 'contentHash mismatch',
+      actual: { fileCount: 1, size: 10, contentHash: 'new' },
+    });
+    mocks.buildCleanupPlan.mockResolvedValue({
+      id: 'cleanup-plan',
+      groups: stores.map((entry) => ({
+        id: { libName: entry.libName, commit: entry.commit },
+        platform: entry.platform,
+      })),
+      warnings: [],
+      expectedRelease: amount(20),
+    });
+    mocks.executeCleanup.mockRejectedValue(
+      new CleanupExecutionError('second delete interrupted', {
+        result: {
+          planId: 'cleanup-plan',
+          status: 'partial',
+          released: amount(10),
+          succeeded: [
+            {
+              id: { libName: 'libA', commit: 'commit-a' },
+              platform: 'wasm',
+              released: amount(10),
+              removedStoreKeys: ['libA:commit-a:wasm'],
+            },
+          ],
+          failed: [
+            {
+              id: { libName: 'libA', commit: 'commit-a' },
+              platform: 'macOS',
+              state: 'deleting',
+              message: 'second delete interrupted',
+            },
+          ],
+        },
+        registryState: 'unchanged',
+        interruption: {
+          stage: 'group-execution',
+          state: 'deleting',
+          message: 'second delete interrupted',
+          groupIndex: 1,
+        },
+        journalRetained: true,
+      })
+    );
+
+    await fixCorruptedStores(
+      stores.map((entry) => ({
+        libName: entry.libName,
+        commit: entry.commit,
+        platform: entry.platform,
+        reason: 'contentHash mismatch',
+        expected: { fileCount: 1, size: 10, contentHash: 'old' },
+        actual: { fileCount: 1, size: 10, contentHash: 'new' },
+      }))
+    );
+
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('stage=group-execution')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('retained=2, fixed=1, failed=1')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('cleanupInterruptions=1'));
+    expect(process.exitCode).toBe(1);
+  });
+
   it('treats a locally uncached dependency as a warning without opening repair actions', async () => {
     mocks.registry.listProjects.mockReturnValue([
       {
         path: '/project',
         platforms: ['macOS'],
         dependencies: [
-          { libName: 'libMissing', commit: 'commit-missing', platform: 'macOS', linkedPath: '3rdparty/libMissing' },
+          {
+            libName: 'libMissing',
+            commit: 'commit-missing',
+            platform: 'macOS',
+            linkedPath: '3rdparty/libMissing',
+          },
         ],
       },
     ]);
@@ -770,9 +1469,7 @@ describe('check workflow', () => {
 
     await runCheckForTest(checkOptions);
     expect(mocks.selectWithCancel).not.toHaveBeenCalled();
-    expect(mocks.warn).toHaveBeenCalledWith(
-      expect.stringContaining('本地未缓存依赖')
-    );
+    expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('本地未缓存依赖'));
   });
 
   it('rechecks integrity inside the lock and preserves dependencies reclassified as uncached', async () => {
@@ -798,7 +1495,12 @@ describe('check workflow', () => {
         path: '/project',
         platforms: ['macOS'],
         dependencies: [
-          { libName: 'libMissing', commit: 'commit-missing', platform: 'macOS', linkedPath: '3rdparty/libMissing' },
+          {
+            libName: 'libMissing',
+            commit: 'commit-missing',
+            platform: 'macOS',
+            linkedPath: '3rdparty/libMissing',
+          },
         ],
       },
     ]);
@@ -808,9 +1510,7 @@ describe('check workflow', () => {
     await interactiveCheckForTest(result, checkOptions);
 
     expect(fs.unlink).not.toHaveBeenCalled();
-    expect(mocks.success).toHaveBeenCalledWith(
-      expect.stringContaining('状态已变化')
-    );
+    expect(mocks.success).toHaveBeenCalledWith(expect.stringContaining('状态已变化'));
   });
 
   it('detects historical General registrations without requiring isGeneral', async () => {
@@ -819,7 +1519,12 @@ describe('check workflow', () => {
         path: '/project',
         platforms: ['macOS'],
         dependencies: [
-          { libName: 'libGeneral', commit: 'commit-general', platform: 'macOS', linkedPath: '3rdparty/libGeneral' },
+          {
+            libName: 'libGeneral',
+            commit: 'commit-general',
+            platform: 'macOS',
+            linkedPath: '3rdparty/libGeneral',
+          },
         ],
       },
     ]);
@@ -830,12 +1535,15 @@ describe('check workflow', () => {
     });
     mocks.registry.getLibraryStoreKeys.mockReturnValue(['libGeneral:commit-general:general']);
     mocks.registry.getStore.mockReturnValue({ platform: 'general' });
-    mocks.storeExists.mockImplementation(async (_libName, _commit, platform) => platform === 'general');
+    mocks.storeExists.mockImplementation(
+      async (_storePath, _libName, _commit, platform) => platform === 'general'
+    );
 
     const result = await collectCheckResultForTest();
 
     expect(result.integrity.missingLibraries).toHaveLength(0);
     expect(mocks.storeExists).toHaveBeenCalledWith(
+      '/store',
       'libGeneral',
       'commit-general',
       'general'
@@ -960,9 +1668,7 @@ describe('check workflow', () => {
       metadataActionCount: plan.actions.length,
       finalSnapshot: createSnapshot(),
     });
-    mocks.selectWithCancel
-      .mockResolvedValueOnce('select')
-      .mockResolvedValueOnce('keep');
+    mocks.selectWithCancel.mockResolvedValueOnce('select').mockResolvedValueOnce('keep');
     mocks.checkboxWithCancel.mockResolvedValue(['spaceCalibration']);
 
     await interactiveCheckForTest(result, checkOptions);
@@ -987,9 +1693,7 @@ describe('check workflow', () => {
       metadataActionCount: plan.actions.length,
       finalSnapshot: createSnapshot(),
     });
-    mocks.selectWithCancel
-      .mockResolvedValueOnce('fix-all')
-      .mockResolvedValueOnce('keep');
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
 
     await interactiveCheckForTest(result, checkOptions);
 
@@ -1067,28 +1771,31 @@ describe('check workflow', () => {
         plan.unregistered.deletableBytes += 1;
       },
     },
-  ])('stops calibration when an unconfirmed $name appears after confirmation', async ({ extendPlan }) => {
-    const result = createCheckResult();
-    const currentPlan = structuredClone(result.space.calibrationPlan!);
-    currentPlan.id = 'plan-after-confirmation';
-    extendPlan(currentPlan);
-    mocks.buildCalibrationPlan.mockReturnValue(currentPlan);
-    mocks.selectWithCancel
-      .mockResolvedValueOnce('fix-all')
-      .mockResolvedValueOnce('delete-unreferenced');
+  ])(
+    'stops calibration when an unconfirmed $name appears after confirmation',
+    async ({ extendPlan }) => {
+      const result = createCheckResult();
+      const currentPlan = structuredClone(result.space.calibrationPlan!);
+      currentPlan.id = 'plan-after-confirmation';
+      extendPlan(currentPlan);
+      mocks.buildCalibrationPlan.mockReturnValue(currentPlan);
+      mocks.selectWithCancel
+        .mockResolvedValueOnce('fix-all')
+        .mockResolvedValueOnce('delete-unreferenced');
 
-    await interactiveCheckForTest(result, checkOptions);
+      await interactiveCheckForTest(result, checkOptions);
 
-    expect(mocks.executeCalibration).not.toHaveBeenCalled();
-    expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
-    expect(mocks.registry.save).not.toHaveBeenCalled();
-    expect(mocks.error).toHaveBeenCalledWith(
-      expect.stringContaining('确认后空间状态出现新增或变化项')
-    );
-    expect(process.exitCode).toBe(1);
-  });
+      expect(mocks.executeCalibration).not.toHaveBeenCalled();
+      expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
+      expect(mocks.registry.save).not.toHaveBeenCalled();
+      expect(mocks.error).toHaveBeenCalledWith(
+        expect.stringContaining('确认后空间状态出现新增或变化项')
+      );
+      expect(process.exitCode).toBe(1);
+    }
+  );
 
-  it('continues metadata calibration when kept unregistered content changes', async () => {
+  it('stops all repair when kept unregistered content changes', async () => {
     const result = createCheckResult();
     const currentPlan = structuredClone(result.space.calibrationPlan!);
     currentPlan.id = 'plan-with-kept-unregistered-change';
@@ -1106,20 +1813,14 @@ describe('check workflow', () => {
     currentPlan.unregistered.deletableCount += 1;
     currentPlan.unregistered.deletableBytes += 75;
     mocks.buildCalibrationPlan.mockReturnValue(currentPlan);
-    mocks.executeCalibration.mockResolvedValue({
-      planId: currentPlan.id,
-      metadataActionCount: currentPlan.actions.length,
-      finalSnapshot: createSnapshot(),
-    });
-    mocks.selectWithCancel
-      .mockResolvedValueOnce('fix-all')
-      .mockResolvedValueOnce('keep');
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
 
     await interactiveCheckForTest(result, checkOptions);
 
-    expect(mocks.executeCalibration).toHaveBeenCalledWith(
-      currentPlan,
-      expect.objectContaining({ deleteUnregistered: false })
+    expect(mocks.executeCalibration).not.toHaveBeenCalled();
+    expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
+    expect(mocks.error).toHaveBeenCalledWith(
+      expect.stringContaining('确认后空间状态出现新增或变化项')
     );
   });
 
@@ -1140,9 +1841,7 @@ describe('check workflow', () => {
       metadataActionCount: currentPlan.actions.length,
       finalSnapshot: createSnapshot(),
     });
-    mocks.selectWithCancel
-      .mockResolvedValueOnce('fix-all')
-      .mockResolvedValueOnce('keep');
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
 
     await interactiveCheckForTest(result, checkOptions);
 
@@ -1155,14 +1854,16 @@ describe('check workflow', () => {
   it('stops before reference repair when the confirmed calibration plan is missing', async () => {
     const result = createCheckResult();
     result.space.calibrationPlan = undefined;
-    result.space.issues = [{
-      kind: 'reference-mismatch',
-      id: { libName: 'libA', commit: 'commit-a' },
-      platform: 'wasm',
-      projectHash: 'project-a',
-      evidencePath: '/project/3rdparty/libA/wasm',
-      message: '真实链接未完整登记',
-    }];
+    result.space.issues = [
+      {
+        kind: 'reference-mismatch',
+        id: { libName: 'libA', commit: 'commit-a' },
+        platform: 'wasm',
+        projectHash: 'project-a',
+        evidencePath: '/project/3rdparty/libA/wasm',
+        message: '真实链接未完整登记',
+      },
+    ];
     mocks.selectWithCancel.mockResolvedValue('fix-all');
 
     await interactiveCheckForTest(result, checkOptions);
@@ -1170,25 +1871,23 @@ describe('check workflow', () => {
     expect(mocks.buildSnapshot).not.toHaveBeenCalled();
     expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
     expect(mocks.registry.save).not.toHaveBeenCalled();
-    expect(mocks.error).toHaveBeenCalledWith(
-      expect.stringContaining('缺少用户确认的空间校准计划')
-    );
+    expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('缺少用户确认的空间校准计划'));
     expect(process.exitCode).toBe(1);
   });
 
   it('stops without Registry changes when a reference target lacks its link identity', async () => {
     const result = createCheckResult();
-    result.space.issues = [{
-      kind: 'reference-mismatch',
-      id: { libName: 'libA', commit: 'commit-a' },
-      platform: 'wasm',
-      projectHash: 'project-a',
-      message: '真实链接未完整登记',
-    }];
+    result.space.issues = [
+      {
+        kind: 'reference-mismatch',
+        id: { libName: 'libA', commit: 'commit-a' },
+        platform: 'wasm',
+        projectHash: 'project-a',
+        message: '真实链接未完整登记',
+      },
+    ];
     mocks.buildCalibrationPlan.mockReturnValue(result.space.calibrationPlan!);
-    mocks.selectWithCancel
-      .mockResolvedValueOnce('fix-all')
-      .mockResolvedValueOnce('keep');
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
 
     await interactiveCheckForTest(result, checkOptions);
 
@@ -1203,9 +1902,7 @@ describe('check workflow', () => {
 
   it('cancels fix-all without calibration when unregistered action is cancelled', async () => {
     const result = createCheckResult();
-    mocks.selectWithCancel
-      .mockResolvedValueOnce('fix-all')
-      .mockResolvedValueOnce(PROMPT_CANCELLED);
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce(PROMPT_CANCELLED);
 
     await interactiveCheckForTest(result, checkOptions);
 
@@ -1218,41 +1915,156 @@ describe('check workflow', () => {
 
   it('repairs historical multi-platform references during space calibration', async () => {
     const result = createCheckResult();
-    result.space.issues = [{
+    const referenceIssue = {
       kind: 'reference-mismatch',
       id: { libName: 'libTSCoreBase', commit: 'commit-a' },
       platform: 'wasm',
       projectHash: 'project-a',
       evidencePath: '/project/3rdparty/libTSCoreBase/wasm',
       message: '真实链接未完整登记',
-    }];
+    } as const;
+    result.space.issues = [referenceIssue];
     result.space.calibrationPlan!.actions = [];
     result.space.calibrationPlan!.unregistered.deletableCount = 0;
+    mocks.buildSnapshot.mockResolvedValue(createSnapshot([referenceIssue]));
+    mocks.executeCalibration.mockResolvedValue({
+      planId: result.space.calibrationPlan!.id,
+      metadataActionCount: 0,
+      finalSnapshot: createSnapshot([referenceIssue]),
+    });
     mocks.repairProjectReferences.mockResolvedValue({
       projectsUpdated: 1,
       dependenciesAdded: 1,
       storeReferencesAdded: 1,
-      repairedTargets: [{
-        id: { libName: 'libTSCoreBase', commit: 'commit-a' },
-        platform: 'wasm',
-        projectHash: 'project-a',
-        evidencePath: '/project/3rdparty/libTSCoreBase/wasm',
-      }],
+      repairedTargets: [
+        {
+          id: { libName: 'libTSCoreBase', commit: 'commit-a' },
+          platform: 'wasm',
+          projectHash: 'project-a',
+          evidencePath: '/project/3rdparty/libTSCoreBase/wasm',
+        },
+      ],
       details: ['project=project-a, lib=libTSCoreBase, commit=commit-a, platform=wasm'],
     });
     mocks.selectWithCancel.mockResolvedValue('fix-all');
 
     await interactiveCheckForTest(result, checkOptions);
 
-    expect(mocks.repairProjectReferences).toHaveBeenCalledWith([{
-      id: { libName: 'libTSCoreBase', commit: 'commit-a' },
-      platform: 'wasm',
-      projectHash: 'project-a',
-      evidencePath: '/project/3rdparty/libTSCoreBase/wasm',
-    }]);
+    expect(mocks.repairProjectReferences).toHaveBeenCalledWith([
+      {
+        id: { libName: 'libTSCoreBase', commit: 'commit-a' },
+        platform: 'wasm',
+        projectHash: 'project-a',
+        evidencePath: '/project/3rdparty/libTSCoreBase/wasm',
+      },
+    ]);
     expect(mocks.registry.save).toHaveBeenCalledOnce();
     expect(mocks.info).toHaveBeenCalledWith(expect.stringContaining('补充 1 项平台依赖'));
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('platform=wasm'));
+    expect(mocks.buildCalibrationPlan.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.repairProjectReferences.mock.invocationCallOrder[0]
+    );
+  });
+
+  it('keeps all business data unchanged when space scope changes after confirmation', async () => {
+    const project = {
+      path: '/project',
+      platforms: ['macOS'],
+      dependencies: [
+        {
+          libName: 'libA',
+          commit: 'commit-a',
+          platform: 'macOS',
+          linkedPath: '3rdparty/libA',
+        },
+      ],
+    };
+    const result = createCheckResult();
+    result.summary.integrityIssues = 1;
+    result.integrity.danglingLinks = [
+      {
+        path: '/project/3rdparty/libA',
+        projectHash: 'hash:/project',
+        dep: project.dependencies[0],
+      },
+    ];
+    mocks.registry.listProjects.mockReturnValue([project]);
+    mocks.registry.getProject.mockReturnValue(project);
+    mocks.storeExists.mockResolvedValue(true);
+    vi.mocked(fs.lstat).mockResolvedValue({ isSymbolicLink: () => true } as Awaited<
+      ReturnType<typeof fs.lstat>
+    >);
+    vi.mocked(fs.readlink).mockResolvedValue('/broken-target');
+    vi.mocked(fs.access).mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    const changedPlan = structuredClone(result.space.calibrationPlan!);
+    changedPlan.actions[0] = {
+      kind: 'refresh-size',
+      storeKey: 'libA:commit-a:macOS',
+      previousBytes: 100,
+      measuredBytes: 201,
+    };
+    mocks.buildCalibrationPlan.mockReturnValue(changedPlan);
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(fs.unlink).not.toHaveBeenCalled();
+    expect(mocks.registry.updateProject).not.toHaveBeenCalled();
+    expect(mocks.executeCleanup).not.toHaveBeenCalled();
+    expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
+    expect(mocks.executeCalibration).not.toHaveBeenCalled();
+    expect(mocks.registry.save).not.toHaveBeenCalled();
+    expect(mocks.error).toHaveBeenCalledWith(
+      expect.stringContaining('确认后空间状态出现新增或变化项')
+    );
+  });
+
+  it('ignores newly appeared data issues and executes only the confirmed target', async () => {
+    const dependencies = [
+      {
+        libName: 'libA',
+        commit: 'commit-a',
+        platform: 'macOS',
+        linkedPath: '3rdparty/libA',
+      },
+      {
+        libName: 'libNew',
+        commit: 'commit-new',
+        platform: 'macOS',
+        linkedPath: '3rdparty/libNew',
+      },
+    ];
+    const project = { path: '/project', platforms: ['macOS'], dependencies };
+    const result = createCheckResult();
+    result.space.issues = [];
+    result.space.calibrationPlan = undefined;
+    result.summary.spaceIssues = 0;
+    result.summary.integrityIssues = 1;
+    result.integrity.danglingLinks = [
+      {
+        path: '/project/3rdparty/libA',
+        projectHash: 'hash:/project',
+        dep: dependencies[0],
+      },
+    ];
+    mocks.registry.listProjects.mockReturnValue([project]);
+    mocks.registry.getProject.mockReturnValue(project);
+    mocks.storeExists.mockResolvedValue(true);
+    vi.mocked(fs.lstat).mockResolvedValue({ isSymbolicLink: () => true } as Awaited<
+      ReturnType<typeof fs.lstat>
+    >);
+    vi.mocked(fs.readlink).mockResolvedValue('/broken-target');
+    vi.mocked(fs.access).mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    vi.mocked(fs.unlink).mockResolvedValue(undefined);
+    mocks.selectWithCancel.mockResolvedValue('fix-all');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(fs.unlink).toHaveBeenCalledOnce();
+    expect(fs.unlink).toHaveBeenCalledWith('/project/3rdparty/libA');
+    expect(fs.unlink).not.toHaveBeenCalledWith('/project/3rdparty/libNew');
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('锁内数据目标复核完成'));
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('修复计划执行完成'));
   });
 
   it('returns a failing exit status when calibration cleanup is incomplete', async () => {
@@ -1286,13 +2098,748 @@ describe('check workflow', () => {
 
     expect(process.exitCode).toBe(1);
     expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('部分完成'));
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('修复协调部分完成'));
+    expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
+    expect(fs.unlink).not.toHaveBeenCalled();
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('skipped=reference-execution,integrity-execution,final-space-audit')
+    );
+  });
+
+  it('stops after calibration when a new reference identity appears in its result snapshot', async () => {
+    const result = createCheckResult();
+    const confirmedReference = {
+      kind: 'reference-mismatch' as const,
+      id: { libName: 'libA', commit: 'commit-a' },
+      platform: 'wasm',
+      projectHash: 'project-a',
+      evidencePath: '/project/3rdparty/libA/wasm',
+      message: '真实链接未完整登记',
+    };
+    const addedReference = {
+      ...confirmedReference,
+      projectHash: 'project-new',
+      evidencePath: '/project-new/3rdparty/libA/wasm',
+    };
+    result.space.issues = [confirmedReference];
+    const beforeSnapshot = createSnapshot([confirmedReference]);
+    const afterSnapshot = createSnapshot([confirmedReference, addedReference]);
+    mocks.buildSnapshot.mockResolvedValue(beforeSnapshot);
+    mocks.buildCalibrationPlan.mockReturnValue(result.space.calibrationPlan!);
+    mocks.executeCalibration.mockResolvedValue({
+      planId: result.space.calibrationPlan!.id,
+      metadataActionCount: result.space.calibrationPlan!.actions.length,
+      finalSnapshot: afterSnapshot,
+    });
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('addedOrChanged=1')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('skipped=reference-repair,integrity-execution,final-space-audit')
+    );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('preserves metadata and cleanup journal state when calibration throws after deletion starts', async () => {
+    const result = createCheckResult();
+    const snapshot = createSnapshot();
+    const cleanupResult = {
+      planId: 'cleanup-interrupted',
+      status: 'failed' as const,
+      released: amount(0),
+      succeeded: [],
+      failed: [
+        {
+          id: { libName: 'libB', commit: 'commit-b' },
+          platform: 'wasm',
+          state: 'deleting',
+          message: 'delete interrupted',
+        },
+      ],
+    };
+    mocks.buildCalibrationPlan.mockReturnValue(result.space.calibrationPlan!);
+    mocks.executeCalibration.mockRejectedValue(
+      new CalibrationExecutionError('delete interrupted', {
+        planId: result.space.calibrationPlan!.id,
+        metadataActionCount: 1,
+        cleanup: cleanupResult,
+        lastSnapshot: snapshot,
+        finalSnapshot: snapshot,
+        journalRetained: true,
+      })
+    );
+    mocks.selectWithCancel
+      .mockResolvedValueOnce('fix-all')
+      .mockResolvedValueOnce('delete-unreferenced');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('metadataActions=1'));
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('journalRetained=true'));
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('skipped=reference-execution,integrity-execution,final-space-audit')
+    );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('classifies final space audit failure and preserves the last successful snapshot', async () => {
+    const result = createCheckResult();
+    const plan = result.space.calibrationPlan!;
+    const snapshot = createSnapshot();
+    mocks.buildSnapshot.mockResolvedValueOnce(snapshot).mockRejectedValueOnce(new Error('final audit failed'));
+    mocks.buildCalibrationPlan.mockReturnValue(plan);
+    mocks.executeCalibration.mockResolvedValue({
+      planId: plan.id,
+      metadataActionCount: plan.actions.length,
+      finalSnapshot: snapshot,
+    });
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('stage=final-space-audit'));
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('lastSnapshot=snapshot-a'));
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('finalSpaceAuditCompleted=false')
+    );
+    expect(mocks.error).toHaveBeenCalledWith(
+      '修复部分完成，最终空间审计失败: final audit failed'
+    );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('reports only persisted data repairs when the final Registry save fails', async () => {
+    const result = createCheckResult();
+    result.space.issues = [];
+    result.space.calibrationPlan = undefined;
+    result.summary.spaceIssues = 0;
+    result.summary.integrityIssues = 1;
+    result.integrity.invalidProjects = [
+      { hash: 'hash:/missing/project-a', path: '/missing/project-a' },
+    ];
+    mocks.registry.findStaleProjects.mockResolvedValue(['hash:/missing/project-a']);
+    mocks.registry.listProjects.mockReturnValue([
+      { path: '/missing/project-a', platforms: ['macOS'], dependencies: [] },
+    ]);
+    mocks.registry.save.mockRejectedValueOnce(new Error('registry save failed'));
+    mocks.selectWithCancel.mockResolvedValue('fix-all');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('数据修复 Registry 保存失败: stage=final-integrity-save')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('registryTargetsReverted=project=hash:/missing/project-a')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('registrySaved=false')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('stage=integrity-execution'));
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('marks delete selection partial when the final audit finds a new deletable platform', async () => {
+    const result = createCheckResult();
+    const initialPlan = result.space.calibrationPlan!;
+    const finalPlan = structuredClone(initialPlan);
+    finalPlan.unregistered.targets.push({
+      id: { libName: 'libNew', commit: 'commit-new' },
+      platform: 'wasm',
+      physicalPath: '/store/libNew/commit-new/wasm',
+      measured: amount(50),
+      referenceStatus: 'unreferenced',
+      projectRefs: [],
+      referenceWarnings: [],
+    });
+    finalPlan.unregistered.totalCount += 1;
+    finalPlan.unregistered.deletableCount += 1;
+    const snapshot = createSnapshot();
+    mocks.buildSnapshot.mockResolvedValue(snapshot);
+    mocks.buildCalibrationPlan
+      .mockReturnValueOnce(initialPlan)
+      .mockReturnValueOnce(initialPlan)
+      .mockReturnValueOnce(finalPlan);
+    mocks.executeCalibration.mockResolvedValue({
+      planId: initialPlan.id,
+      metadataActionCount: initialPlan.actions.length,
+      finalSnapshot: snapshot,
+    });
+    mocks.selectWithCancel
+      .mockResolvedValueOnce('fix-all')
+      .mockResolvedValueOnce('delete-unreferenced');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('仍可删除'));
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('remainingDeletableUnregistered=2')
+    );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('does not print a data-state message for a space-only repair', async () => {
+    const result = createCheckResult();
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.success).not.toHaveBeenCalledWith(expect.stringContaining('数据问题状态已变化'));
+  });
+
+  it('recovers cleanup journals once before any repair target revalidation', async () => {
+    const result = createCheckResult();
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.recoverPending).toHaveBeenCalledOnce();
+    expect(mocks.recoverPending.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.registry.reload.mock.invocationCallOrder.at(-1)!
+    );
+    expect(mocks.registry.reload.mock.invocationCallOrder.at(-1)!).toBeLessThan(
+      mocks.buildSnapshot.mock.invocationCallOrder[0]
+    );
+  });
+
+  it.each([
+    {
+      name: '目标越出 Store',
+      state: 'prepared',
+      message: '清理恢复目标越出 Store，已停止恢复',
+    },
+    {
+      name: '删除结果无法确认',
+      state: 'deleting',
+      message: '清理恢复无法确认删除结果，已停止恢复',
+    },
+    {
+      name: '目标重新出现',
+      state: 'filesRemoved',
+      message: '清理恢复发现目标重新出现，已停止恢复',
+    },
+  ] as const)('清理恢复在$name时停止普通修复的全部后续写入', async ({ state, message }) => {
+    const result = createCheckResult();
+    mocks.debug.mockImplementation((debugMessage) => {
+      if (debugMessage.includes('修复协调失败: stage=preparation')) {
+        throw new Error('preparation result logger failed');
+      }
+    });
+    const originalCause = new Error(`cleanup recovery cause: ${state}`);
+    const cleanupError = new CleanupExecutionError(
+      message,
+      {
+        result: {
+        planId: 'pending-cleanup',
+        status: 'failed',
+        released: amount(0),
+        succeeded: [],
+        failed: [
+          {
+            id: { libName: 'libA', commit: 'commit-a' },
+            platform: 'wasm',
+            state,
+            message,
+          },
+        ],
+      },
+      registryState: 'unchanged',
+      interruption: {
+        stage: 'recovery-group',
+        state,
+        message,
+        groupIndex: 0,
+      },
+      journalRetained: true,
+        recovery: { recoveredGroups: 4, completedPlanIds: ['completed-plan'] },
+      },
+      { cause: originalCause }
+    );
+    mocks.prepareRegistryForWrite.mockResolvedValueOnce({
+      registry: mocks.registry,
+      recoveredProjectTransactions: 2,
+      recoveredStoreChanges: 3,
+      migration: { changed: true },
+    });
+    mocks.recoverPending.mockRejectedValueOnce(cleanupError);
+
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: true,
+      verifyStoreIntegrity: true,
+    });
+
+    expect(outcome).toMatchObject({
+      status: 'failed',
+      stage: 'preparation',
+      message,
+      cleanupInterruption: cleanupError.execution,
+      preparationInterruption: {
+        recoveredProjectTransactions: 2,
+        recoveredStoreChanges: 3,
+        registryMigrated: true,
+        cleanupExecution: cleanupError.execution,
+        cause: originalCause,
+      },
+    });
+    expect(outcome.presentation).toEqual(
+      expect.arrayContaining([
+        {
+          level: 'info',
+          message: '写入准备恢复: 项目事务 2，Store 变更 3，清理组 4',
+        },
+        {
+          level: 'error',
+          message:
+            `清理恢复中断: 计划 pending-cleanup，阶段 recovery-group/${state}，` +
+            '组编号 0，Registry 状态 unchanged，恢复日志已保留，本次恢复 4 组',
+        },
+      ])
+    );
+    renderRepairCoordinationResult(outcome);
+    expect(mocks.error).toHaveBeenCalledWith(
+      `清理恢复中断: 计划 pending-cleanup，阶段 recovery-group/${state}，` +
+        '组编号 0，Registry 状态 unchanged，恢复日志已保留，本次恢复 4 组'
+    );
+    expect(mocks.registry.reload).not.toHaveBeenCalled();
+    expect(mocks.registry.listProjects).not.toHaveBeenCalled();
+    expect(mocks.registry.listLibraries).not.toHaveBeenCalled();
+    expect(mocks.registry.listStores).not.toHaveBeenCalled();
+    expect(mocks.buildSnapshot).not.toHaveBeenCalled();
+    expect(mocks.buildCalibrationPlan).not.toHaveBeenCalled();
+    expect(mocks.executeCalibration).not.toHaveBeenCalled();
+    expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
+    expect(mocks.fullVerify).not.toHaveBeenCalled();
+    expect(mocks.buildCleanupPlan).not.toHaveBeenCalled();
+    expect(mocks.executeCleanup).not.toHaveBeenCalled();
+    expect(mocks.registry.save).not.toHaveBeenCalled();
+  });
+
+  it('executes space calibration before confirmed data repair in a combined repair', async () => {
+    const dependency = {
+      libName: 'libA',
+      commit: 'commit-a',
+      platform: 'macOS',
+      linkedPath: '3rdparty/libA',
+    };
+    const project = { path: '/project', platforms: ['macOS'], dependencies: [dependency] };
+    const result = createCheckResult();
+    result.summary.integrityIssues = 1;
+    result.integrity.danglingLinks = [
+      { path: '/project/3rdparty/libA', projectHash: 'hash:/project', dep: dependency },
+    ];
+    mocks.registry.listProjects.mockReturnValue([project]);
+    mocks.registry.getProject.mockReturnValue(project);
+    mocks.storeExists.mockResolvedValue(true);
+    vi.mocked(fs.lstat).mockResolvedValue({ isSymbolicLink: () => true } as Awaited<
+      ReturnType<typeof fs.lstat>
+    >);
+    vi.mocked(fs.readlink).mockResolvedValue('/broken-target');
+    vi.mocked(fs.access).mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    vi.mocked(fs.unlink).mockResolvedValue(undefined);
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.executeCalibration).toHaveBeenCalledOnce();
+    expect(fs.unlink).toHaveBeenCalledWith('/project/3rdparty/libA');
+    expect(mocks.executeCalibration.mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(fs.unlink).mock.invocationCallOrder[0]
+    );
+  });
+
+  it('executes registration calibration before a still-matching reference repair', async () => {
+    const result = createCheckResult();
+    const referenceIssue = {
+      kind: 'reference-mismatch' as const,
+      id: { libName: 'libA', commit: 'commit-a' },
+      platform: 'wasm',
+      projectHash: 'project-a',
+      evidencePath: '/project/3rdparty/libA/wasm',
+      message: '真实链接未完整登记',
+    };
+    result.space.issues = [referenceIssue];
+    mocks.buildSnapshot.mockResolvedValue(createSnapshot([referenceIssue]));
+    mocks.buildCalibrationPlan.mockReturnValue(result.space.calibrationPlan!);
+    mocks.executeCalibration.mockResolvedValue({
+      planId: result.space.calibrationPlan!.id,
+      metadataActionCount: result.space.calibrationPlan!.actions.length,
+      finalSnapshot: createSnapshot([referenceIssue]),
+    });
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.executeCalibration).toHaveBeenCalledOnce();
+    expect(mocks.repairProjectReferences).toHaveBeenCalledWith([
+      {
+        id: { libName: 'libA', commit: 'commit-a' },
+        platform: 'wasm',
+        projectHash: 'project-a',
+        evidencePath: '/project/3rdparty/libA/wasm',
+      },
+    ]);
+    expect(mocks.executeCalibration.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.repairProjectReferences.mock.invocationCallOrder[0]
+    );
+  });
+
+  it('preserves reference repair counts when its Registry save fails', async () => {
+    const result = createCheckResult();
+    const referenceIssue = {
+      kind: 'reference-mismatch' as const,
+      id: { libName: 'libA', commit: 'commit-a' },
+      platform: 'wasm',
+      projectHash: 'project-a',
+      evidencePath: '/project/3rdparty/libA/wasm',
+      message: '真实链接未完整登记',
+    };
+    result.space.issues = [referenceIssue];
+    mocks.buildSnapshot.mockResolvedValue(createSnapshot([referenceIssue]));
+    mocks.buildCalibrationPlan.mockReturnValue(result.space.calibrationPlan!);
+    mocks.executeCalibration.mockResolvedValue({
+      planId: result.space.calibrationPlan!.id,
+      metadataActionCount: result.space.calibrationPlan!.actions.length,
+      finalSnapshot: createSnapshot([referenceIssue]),
+    });
+    mocks.repairProjectReferences.mockResolvedValue({
+      projectsUpdated: 1,
+      dependenciesAdded: 1,
+      storeReferencesAdded: 1,
+      repairedTargets: [
+        {
+          id: referenceIssue.id,
+          platform: referenceIssue.platform,
+          projectHash: referenceIssue.projectHash,
+          evidencePath: referenceIssue.evidencePath,
+        },
+      ],
+      details: ['reference repaired'],
+    });
+    mocks.registry.save.mockRejectedValueOnce(new Error('reference save failed'));
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('引用 Registry 保存调用')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('引用 Registry 保存失败: repaired=1')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('stage=reference-execution')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('finalSpaceAuditCompleted=false')
+    );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each([
+    {
+      name: '新增目标',
+      change: (plan: ReturnType<typeof createPlan>) => {
+        plan.unregistered.targets.push({
+          id: { libName: 'libNew', commit: 'commit-new' },
+          platform: 'android',
+          physicalPath: '/store/libNew/commit-new/android',
+          measured: amount(75),
+          referenceStatus: 'unreferenced',
+          projectRefs: [],
+          referenceWarnings: [],
+        });
+      },
+    },
+    {
+      name: '容量变化',
+      change: (plan: ReturnType<typeof createPlan>) => {
+        plan.unregistered.targets[0].measured.bytes += 1;
+      },
+    },
+    {
+      name: '引用状态变化',
+      change: (plan: ReturnType<typeof createPlan>) => {
+        plan.unregistered.targets[0].referenceStatus = 'referenced';
+        plan.unregistered.targets[0].projectRefs = ['project-new'];
+      },
+    },
+  ])('stops when kept unregistered content has $name', async ({ change }) => {
+    const result = createCheckResult();
+    const currentPlan = structuredClone(result.space.calibrationPlan!);
+    change(currentPlan);
+    mocks.buildCalibrationPlan.mockReturnValue(currentPlan);
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.executeCalibration).not.toHaveBeenCalled();
+    expect(mocks.error).toHaveBeenCalledWith(
+      expect.stringContaining('确认后空间状态出现新增或变化项')
+    );
+  });
+
+  it.each(['new', 'identity-change'] as const)(
+    'stops all repair when a reference target has %s after confirmation',
+    async (change) => {
+      const result = createCheckResult();
+      const confirmed = {
+        kind: 'reference-mismatch' as const,
+        id: { libName: 'libA', commit: 'commit-a' },
+        platform: 'wasm',
+        projectHash: 'project-a',
+        evidencePath: '/project/3rdparty/libA/wasm',
+        message: '真实链接未完整登记',
+      };
+      result.space.issues = [confirmed];
+      const current =
+        change === 'new'
+          ? [
+              confirmed,
+              {
+                ...confirmed,
+                id: { libName: 'libNew', commit: 'commit-new' },
+                evidencePath: '/project/3rdparty/libNew/wasm',
+              },
+            ]
+          : [{ ...confirmed, evidencePath: '/project/renamed/libA/wasm' }];
+      mocks.buildSnapshot.mockResolvedValue(createSnapshot(current));
+      mocks.buildCalibrationPlan.mockReturnValue(result.space.calibrationPlan!);
+      mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+
+      await interactiveCheckForTest(result, checkOptions);
+
+      expect(mocks.executeCalibration).not.toHaveBeenCalled();
+      expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
+      expect(mocks.error).toHaveBeenCalledWith(
+        expect.stringContaining('确认后引用目标出现新增或身份变化')
+      );
+    }
+  );
+
+  it('consumes confirmed duplicate data keys by quantity', async () => {
+    const { retainCurrentIssues } = await import('../../src/core/check/repair-planner.js');
+    const selected = [{ key: 'same', marker: 'confirmed' }];
+    const current = [
+      { key: 'same', marker: 'first-current' },
+      { key: 'same', marker: 'new-duplicate' },
+    ];
+
+    expect(retainCurrentIssues(selected, current, (item) => item.key)).toEqual([current[0]]);
+  });
+
+  it('creates a deeply frozen serializable plan without service instances', async () => {
+    const { createConfirmedRepairPlan } = await import('../../src/core/check/repair-planner.js');
+    const result = createCheckResult();
+    const snapshot = createSnapshot(result.space.issues);
+    const plan = createConfirmedRepairPlan({
+      selectedIntegrity: result.integrity,
+      currentIntegrity: result.integrity,
+      sourceSpace: result.space,
+      currentSnapshot: snapshot,
+      currentSpacePlan: result.space.calibrationPlan!,
+      storeRoot: '/store',
+      calibrateSpace: true,
+      deleteUnregistered: false,
+    });
+
+    expect(() => JSON.stringify(plan)).not.toThrow();
+    expect(Object.isFrozen(plan)).toBe(true);
+    expect(Object.isFrozen(plan.space)).toBe(true);
+    expect(Object.isFrozen(plan.space!.plan.actions)).toBe(true);
+    expect('service' in plan.space!).toBe(false);
+    expect('registry' in plan.space!).toBe(false);
+    expect(() => ((plan as { storeRoot: string }).storeRoot = '/changed')).toThrow();
+  });
+
+  it('classifies integrity revalidation failures separately from space failures', async () => {
+    const result = createCheckResult();
+    result.space.issues = [];
+    result.space.calibrationPlan = undefined;
+    result.integrity.invalidProjects = [{ hash: 'project-a', path: '/missing/project-a' }];
+    result.summary.integrityIssues = 1;
+    result.summary.spaceIssues = 0;
+    mocks.registry.load.mockRejectedValueOnce(new Error('Registry data unavailable'));
+    mocks.selectWithCancel.mockResolvedValue('fix-all');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.error).toHaveBeenCalledWith(
+      expect.stringContaining('数据复核失败: Registry data unavailable')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('stage=integrity-revalidation')
+    );
+  });
+
+  it('classifies space revalidation failures after successful data revalidation', async () => {
+    const result = createCheckResult();
+    mocks.buildSnapshot.mockRejectedValueOnce(new Error('space audit unavailable'));
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(mocks.error).toHaveBeenCalledWith(
+      expect.stringContaining('空间复核失败: space audit unavailable')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('stage=space-revalidation'));
+  });
+
+  it('keeps a successful space revalidation when its display callback throws', async () => {
+    const result = createCheckResult();
+    const onSpaceProgress = vi.fn(() => {
+      throw new Error('space display failed');
+    });
+
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+      onSpaceProgress,
+    });
+
+    expect(onSpaceProgress).toHaveBeenCalled();
+    expect(outcome.stage).toBe('completed');
+    expect(outcome.status).toBe('completed');
+    expect(outcome.presentation).not.toContainEqual(
+      expect.objectContaining({ level: 'error', message: expect.stringContaining('空间复核失败') })
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('空间复核进度回调异常')
+    );
+  });
+
+  it('records data partial failure without claiming full completion', async () => {
+    const dependency = {
+      libName: 'libA',
+      commit: 'commit-a',
+      platform: 'macOS',
+      linkedPath: '3rdparty/libA',
+    };
+    const project = { path: '/project', platforms: ['macOS'], dependencies: [dependency] };
+    const result = createCheckResult();
+    result.space.issues = [];
+    result.space.calibrationPlan = undefined;
+    result.summary.spaceIssues = 0;
+    result.summary.integrityIssues = 1;
+    result.integrity.danglingLinks = [
+      { path: '/project/3rdparty/libA', projectHash: 'hash:/project', dep: dependency },
+    ];
+    mocks.registry.listProjects.mockReturnValue([project]);
+    mocks.registry.getProject.mockReturnValue(project);
+    mocks.storeExists.mockResolvedValue(true);
+    vi.mocked(fs.lstat).mockResolvedValue({ isSymbolicLink: () => true } as Awaited<
+      ReturnType<typeof fs.lstat>
+    >);
+    vi.mocked(fs.readlink).mockResolvedValue('/broken-target');
+    vi.mocked(fs.access).mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    vi.mocked(fs.unlink).mockRejectedValue(new Error('unlink denied'));
+    mocks.selectWithCancel.mockResolvedValue('fix-all');
+
+    await interactiveCheckForTest(result, checkOptions);
+
+    expect(process.exitCode).toBe(1);
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('修复计划执行部分完成'));
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('修复协调部分完成'));
+  });
+
+  it('returns the completed outcome when the coordination completion log fails', async () => {
+    const result = createCheckResult();
+    result.space.issues = [];
+    result.space.calibrationPlan = undefined;
+    mocks.debug.mockImplementation((message) => {
+      if (message.includes('修复协调完成')) throw new Error('coordination debug failed');
+    });
+
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: false,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
+
+    expect(outcome.status).toBe('completed');
+    expect(outcome.stage).toBe('completed');
+    expect(outcome.execution?.status).toBe('completed');
+  });
+
+  it('returns the complete execution when the stage observer and coordination stage logs fail', async () => {
+    const result = createCheckResult();
+    result.space.issues = [];
+    result.space.calibrationPlan = undefined;
+    const onStage = vi.fn(() => {
+      throw new Error('stage observer failed');
+    });
+    mocks.debug.mockImplementation((message) => {
+      if (message.includes('修复协调阶段通知')) {
+        throw new Error('coordination stage debug failed');
+      }
+    });
+
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: false,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+      onStage,
+    });
+
+    expect(onStage).toHaveBeenCalledWith('integrity-execution');
+    expect(outcome).toMatchObject({
+      status: 'completed',
+      stage: 'completed',
+      execution: {
+        status: 'completed',
+        integrityExecuted: false,
+        finalSpaceAuditCompleted: false,
+      },
+    });
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('修复协调阶段通知调用: stage=integrity-execution')
+    );
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('修复协调阶段通知异常: stage=integrity-execution')
+    );
+  });
+
+  it('preserves the structured partial outcome when its error and debug logs fail', async () => {
+    const result = createCheckResult();
+    const snapshot = createSnapshot(result.space.issues);
+    mocks.buildSnapshot
+      .mockReset()
+      .mockResolvedValueOnce(snapshot)
+      .mockResolvedValueOnce(snapshot)
+      .mockResolvedValueOnce(snapshot)
+      .mockRejectedValueOnce(new Error('final audit failed'));
+    mocks.buildCalibrationPlan.mockReturnValue(result.space.calibrationPlan!);
+    mocks.error.mockImplementation((message) => {
+      if (message.includes('修复部分完成')) throw new Error('coordination error failed');
+    });
+    mocks.debug.mockImplementation((message) => {
+      if (message.includes('修复协调部分完成')) throw new Error('coordination debug failed');
+    });
+
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
+
+    expect(outcome.status).toBe('partial');
+    expect(outcome.stage).toBe('final-space-audit');
+    expect(outcome.execution?.status).toBe('partial');
+    expect(outcome.execution?.space?.stopStage).toBe('final-space-audit');
+    expect(outcome.execution?.finalSpaceAuditCompleted).toBe(false);
+    expect(outcome.message).toBe('final audit failed');
   });
 
   it('shows space categories without printing library versions', async () => {
     const result = createCheckResult();
-    mocks.selectWithCancel
-      .mockResolvedValueOnce('detail')
-      .mockResolvedValueOnce('exit');
+    mocks.selectWithCancel.mockResolvedValueOnce('detail').mockResolvedValueOnce('exit');
 
     await interactiveCheckForTest(result, checkOptions);
 

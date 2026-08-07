@@ -236,6 +236,31 @@ export interface CleanupExecutionResult {
   failed: CleanupGroupFailure[];
 }
 
+/** 清理在文件操作已经开始后中断时保留的真实执行进度。 */
+export interface CleanupInterruptedExecution {
+  result: CleanupExecutionResult;
+  /** 中断返回时当前进程内 Registry 相对磁盘状态的可确认结果。 */
+  registryState: 'unchanged' | 'committed' | 'reloaded' | 'uncertain';
+  interruption: {
+    stage:
+      | 'group-execution'
+      | 'group-journal'
+      | 'complete-journal'
+      | 'recovery-group'
+      | 'recovery-journal'
+      | 'recovery-complete-journal';
+    state: string;
+    message: string;
+    groupIndex?: number;
+  };
+  journalRetained: true;
+  /** 恢复中断时记录本次调用已经确认完成的组，供调用方准确展示恢复进度。 */
+  recovery?: {
+    recoveredGroups: number;
+    completedPlanIds: string[];
+  };
+}
+
 export interface CleanupExecutionOptions {
   /** 在每个删除组真正移除文件前执行调用方的最新状态检查。 */
   validateGroup?: (group: CleanupGroupPlan) => Promise<void>;
@@ -310,6 +335,18 @@ export interface CalibrationExecutionResult {
   metadataActionCount: number;
   cleanup?: CleanupExecutionResult;
   finalSnapshot: StoreSpaceSnapshot;
+}
+
+/** 校准发生异常时供协调层报告已经完成的登记和清理进度。 */
+export interface CalibrationInterruptedExecution {
+  planId: string;
+  metadataActionCount: number;
+  cleanup?: CleanupExecutionResult;
+  cleanupInterruption?: CleanupInterruptedExecution['interruption'];
+  cleanupRegistryState?: CleanupInterruptedExecution['registryState'];
+  lastSnapshot: StoreSpaceSnapshot;
+  finalSnapshot?: StoreSpaceSnapshot;
+  journalRetained: boolean;
 }
 
 export interface SpaceEstimate {

@@ -58,10 +58,9 @@ vi.mock('../../src/core/registry.js', () => ({
 }));
 
 vi.mock('../../src/core/store.js', () => ({
-  getStorePath: vi.fn().mockResolvedValue('/store'),
-  exists: vi.fn(),
+  existsAt: vi.fn(),
   quickVerify: vi.fn(),
-  fullVerify: vi.fn(),
+  fullVerifyAt: vi.fn(),
   captureIntegrity: vi.fn(),
 }));
 
@@ -102,11 +101,15 @@ describe('check environment', () => {
 
     const { collectCheckResultForTest } = await import('../../src/commands/check.js');
     const result = await collectCheckResultForTest();
+    const configModule = (await import('../../src/core/config.js')) as {
+      load: ReturnType<typeof vi.fn>;
+    };
 
     expect(result.environment.codepac.ok).toBe(true);
     expect(result.environment.codepac.details.git.version).toBe('2.40.0');
     expect(result.environment.codepac.details.gitLfs.ok).toBe(true);
     expect(result.summary.envErrors).toBe(0);
+    expect(configModule.load).toHaveBeenCalledWith({ migrate: false });
   });
 
   it('should count CodePac environment as one environment error even when nested checks fail', async () => {

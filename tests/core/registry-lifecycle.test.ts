@@ -35,6 +35,8 @@ const mocks = vi.hoisted(() => {
         changed: true,
       };
     }),
+    debugLog: vi.fn(),
+    errorLog: vi.fn(),
   };
 });
 
@@ -64,14 +66,76 @@ vi.mock('../../src/core/platform.js', () => ({
 }));
 
 vi.mock('../../src/utils/logger.js', () => ({
-  debug: vi.fn(),
-  error: vi.fn(),
+  debug: mocks.debugLog,
+  error: mocks.errorLog,
 }));
 
 describe('Registry 生命周期', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.debugLog.mockReset();
+    mocks.errorLog.mockReset();
     mocks.order.length = 0;
+  });
+
+  it('成功结果日志异常不改变只读打开和写入准备结果', async () => {
+    mocks.debugLog.mockImplementation(() => {
+      throw new Error('debug logger failed');
+    });
+    const fallbackLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { openRegistryReadOnly, prepareRegistryForWrite } =
+      await import('../../src/core/registry-lifecycle.js');
+
+    const readRegistry = await openRegistryReadOnly({ command: 'dashboard' });
+    const writeResult = await prepareRegistryForWrite({ command: 'link', storeRoot: '/store' });
+
+    expect(readRegistry).toBe(mocks.registry);
+    expect(writeResult).toMatchObject({
+      registry: mocks.registry,
+      recoveredProjectTransactions: 2,
+      recoveredStoreChanges: 3,
+      migration: { changed: true },
+    });
+    expect(mocks.order).toEqual([
+      'transaction.assert',
+      'registry.load',
+      'transaction.recover',
+      'registry.reload',
+      'store.recover',
+      'registry.migrate',
+    ]);
+    expect(fallbackLog).toHaveBeenCalled();
+  });
+
+  it('失败结果日志异常不覆盖只读异常和写入准备阶段异常', async () => {
+    const readFailure = new Error('transaction journal corrupted');
+    mocks.assertNoPendingTransactions.mockRejectedValueOnce(readFailure);
+    mocks.debugLog.mockImplementation(() => {
+      throw new Error('debug logger failed');
+    });
+    mocks.errorLog.mockImplementation(() => {
+      throw new Error('error logger failed');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { openRegistryReadOnly, prepareRegistryForWrite, RegistryWritePreparationError } =
+      await import('../../src/core/registry-lifecycle.js');
+
+    await expect(openRegistryReadOnly({ command: 'status' })).rejects.toBe(readFailure);
+
+    const writeFailure = new Error('store recovery failed');
+    mocks.recoverStoreChanges.mockRejectedValueOnce(writeFailure);
+    const thrown = await prepareRegistryForWrite({ command: 'clean', storeRoot: '/store' }).catch(
+      (err: unknown) => err
+    );
+
+    expect(thrown).toBeInstanceOf(RegistryWritePreparationError);
+    expect((thrown as InstanceType<typeof RegistryWritePreparationError>).cause).toBe(writeFailure);
+    expect((thrown as InstanceType<typeof RegistryWritePreparationError>).progress).toEqual({
+      stage: 'recover-store-changes',
+      recoveredProjectTransactions: 2,
+      migrationState: 'not-started',
+    });
+    expect(mocks.migrateRegistry).not.toHaveBeenCalled();
   });
 
   it('只读打开先检查项目事务，再纯读取 Registry', async () => {
@@ -208,9 +272,8 @@ describe('Registry 生命周期', () => {
   });
 
   it('同一 Registry 实例可先只读打开，再执行完整写入准备', async () => {
-    const { openRegistryReadOnly, prepareRegistryForWrite } = await import(
-      '../../src/core/registry-lifecycle.js'
-    );
+    const { openRegistryReadOnly, prepareRegistryForWrite } =
+      await import('../../src/core/registry-lifecycle.js');
 
     const readRegistry = await openRegistryReadOnly({ command: 'dashboard' });
     const writeResult = await prepareRegistryForWrite({ command: 'link', storeRoot: '/store' });

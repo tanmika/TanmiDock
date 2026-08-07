@@ -388,7 +388,7 @@ describe('cleanup planner', () => {
       'platform',
       'shared',
     ]);
-    expect(plan.groups.at(-1)?.libraryKey).toBe('libA:commit-a');
+    expect(plan.groups.every((group) => group.libraryKey === undefined)).toBe(true);
     expect(plan.groups.some((group) => group.targetPath?.includes('manual-data'))).toBe(false);
   });
 

@@ -258,17 +258,6 @@ export function buildCleanupPlan(
     const segmentGroups = selected.map((segment) =>
       buildSegmentGroup(snapshot, commit, segment, request.requireUnreferenced)
     );
-    const removesAllKnownSegments =
-      selected.length === commit.segments.length &&
-      commit.segments.every((segment) => selected.includes(segment));
-    if (
-      removesAllKnownSegments &&
-      segmentGroups.length > 0 &&
-      !request.preservePlatformBoundaries
-    ) {
-      segmentGroups[segmentGroups.length - 1].libraryKey =
-        `${commit.id.libName}:${commit.id.commit}`;
-    }
     groups.push(...segmentGroups);
   }
   return {

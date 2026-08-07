@@ -1115,6 +1115,29 @@ describe('store', () => {
   });
 
   describe('fullVerify', () => {
+    it('should log context when Store path resolution fails', async () => {
+      const storePathError = new Error('Store path missing');
+      configMock.getStorePath.mockRejectedValue(storePathError);
+
+      const { fullVerify } = await import('../../src/core/store.js');
+      await expect(
+        fullVerify('mylib', 'abc123', 'macOS', {
+          size: 1024,
+          fileCount: 10,
+          contentHash: 'expected-hash',
+        })
+      ).rejects.toBe(storePathError);
+
+      expect(loggerMock.error).toHaveBeenCalledWith(
+        expect.stringContaining(
+          '完整检查异常: lib=mylib, commit=abc123, platform=macOS, path=unresolved'
+        )
+      );
+      expect(loggerMock.error).toHaveBeenCalledWith(
+        expect.stringContaining('error=Store path missing, action=propagate')
+      );
+    });
+
     it('should return valid:true when no contentHash expected', async () => {
       configMock.getStorePath.mockResolvedValue('/store');
 

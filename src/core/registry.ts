@@ -10,6 +10,7 @@ import { withFileLock } from '../utils/lock.js';
 import { isPathMissingError } from '../utils/fs-utils.js';
 import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import * as logger from '../utils/logger.js';
+import { createSafeResultLogger } from '../utils/result-logger.js';
 import type { Registry, ProjectInfo, LibraryInfo, StoreEntry } from '../types/index.js';
 import { EMPTY_REGISTRY } from '../types/index.js';
 import {
@@ -17,6 +18,8 @@ import {
   getUnknownIntegrityCommitKeys,
   hasUnknownIntegrityVersion,
 } from './store-integrity.js';
+
+const logResultSafely = createSafeResultLogger('registry');
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -269,10 +272,14 @@ class RegistryManager {
         this.reconcileRegistryLibrary(draft, metadata, options);
       }
     }
-    logger.debug(
-      `[registry] 登记草案校验完成: changedCommits=${changedCommits.length}, ` +
-        `reason=${options.reason ?? 'ordinary'}, ` +
-        `allowUnknownIntegrityVersion=${options.allowUnknownIntegrityVersion === true}`
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[registry] 登记草案校验完成: changedCommits=${changedCommits.length}, ` +
+            `reason=${options.reason ?? 'ordinary'}, ` +
+            `allowUnknownIntegrityVersion=${options.allowUnknownIntegrityVersion === true}`
+        ),
+      'registry-draft-validation'
     );
   }
 
@@ -307,9 +314,13 @@ class RegistryManager {
   /** 读取并解析完整 Registry，成功后一次更新全部运行时状态。 */
   private async readAndCommitRegistry(mode: 'load' | 'reload'): Promise<void> {
     const registryPath = getRegistryPath();
-    logger.debug(
-      `[registry] Registry 读取开始: mode=${mode}, path=${registryPath}, ` +
-        `loadedBefore=${this.loaded}`
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[registry] Registry 读取开始: mode=${mode}, path=${registryPath}, ` +
+            `loadedBefore=${this.loaded}`
+        ),
+      `registry-read-start:${mode}`
     );
     let nextRegistry: Registry;
     let fileState: 'present' | 'missing' = 'present';
@@ -329,10 +340,14 @@ class RegistryManager {
         fileState = 'missing';
         nextRegistry = structuredClone(EMPTY_REGISTRY);
       } else {
-        logger.error(
-          `[registry] Registry 读取失败，内存状态保持不变: mode=${mode}, path=${registryPath}, ` +
-            `stage=read-or-parse, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
-            `message=${(err as Error).message}, loadedAfter=${this.loaded}`
+        logResultSafely(
+          () =>
+            logger.error(
+              `[registry] Registry 读取失败，内存状态保持不变: mode=${mode}, path=${registryPath}, ` +
+                `stage=read-or-parse, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+                `message=${(err as Error).message}, loadedAfter=${this.loaded}`
+            ),
+          `registry-read-failure:${mode}`
         );
         throw new Error(`Registry 无法安全加载: ${(err as Error).message}`);
       }
@@ -341,17 +356,24 @@ class RegistryManager {
     this.registry = structuredClone(nextRegistry);
     this.persistedRegistry = structuredClone(nextRegistry);
     this.loaded = true;
-    logger.debug(
-      `[registry] Registry 读取完成: mode=${mode}, path=${registryPath}, file=${fileState}, ` +
-        `projects=${Object.keys(nextRegistry.projects).length}, ` +
-        `stores=${Object.keys(nextRegistry.stores).length}, loadedAfter=true`
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[registry] Registry 读取完成: mode=${mode}, path=${registryPath}, file=${fileState}, ` +
+            `projects=${Object.keys(nextRegistry.projects).length}, ` +
+            `stores=${Object.keys(nextRegistry.stores).length}, loadedAfter=true`
+        ),
+      `registry-read-complete:${mode}`
     );
   }
 
   /** 懒加载 Registry 文件；只读取、解析和更新内存状态。 */
   async load(): Promise<void> {
     if (this.loaded) {
-      logger.debug('[registry] Registry 读取跳过: mode=load, reason=already-loaded');
+      logResultSafely(
+        () => logger.debug('[registry] Registry 读取跳过: mode=load, reason=already-loaded'),
+        'registry-read-skip:load'
+      );
       return;
     }
     await this.readAndCommitRegistry('load');
@@ -411,22 +433,33 @@ class RegistryManager {
   ): Promise<void> {
     this.ensureLoaded();
     const draft = structuredClone(this.registry);
-    logger.debug(
-      `[registry] 原子修改开始: projects=${Object.keys(draft.projects).length}, ` +
-        `stores=${Object.keys(draft.stores).length}, reason=${options.reason ?? 'ordinary'}`
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[registry] 原子修改开始: projects=${Object.keys(draft.projects).length}, ` +
+            `stores=${Object.keys(draft.stores).length}, reason=${options.reason ?? 'ordinary'}`
+        ),
+      'registry-atomic-mutation-start'
     );
     try {
       await mutator(draft);
       this.prepareRegistryDraft(this.registry, draft, options);
     } catch (err) {
-      logger.error(
-        `[registry] 原子修改草案失败，内存与磁盘状态保持不变: stage=mutator-or-validation, ` +
-          `message=${(err as Error).message}`
+      logResultSafely(
+        () =>
+          logger.error(
+            `[registry] 原子修改草案失败，内存与磁盘状态保持不变: stage=mutator-or-validation, ` +
+              `message=${(err as Error).message}`
+          ),
+        'registry-atomic-mutation-draft-failure'
       );
       throw err;
     }
     if (JSON.stringify(draft) === JSON.stringify(this.persistedRegistry)) {
-      logger.debug('[registry] 原子修改完成: changed=false, save=skipped');
+      logResultSafely(
+        () => logger.debug('[registry] 原子修改完成: changed=false, save=skipped'),
+        'registry-atomic-mutation-unchanged'
+      );
       return;
     }
 
@@ -439,17 +472,25 @@ class RegistryManager {
         await writeTextFileAtomic(registryPath, JSON.stringify(draft, null, 2));
       });
     } catch (err) {
-      logger.error(
-        `[registry] 原子修改保存失败，内存状态保持不变: stage=save, path=${registryPath}, ` +
-          `message=${(err as Error).message}`
+      logResultSafely(
+        () =>
+          logger.error(
+            `[registry] 原子修改保存失败，内存状态保持不变: stage=save, path=${registryPath}, ` +
+              `message=${(err as Error).message}`
+          ),
+        'registry-atomic-mutation-save-failure'
       );
       throw err;
     }
     this.registry = draft;
     this.persistedRegistry = structuredClone(draft);
-    logger.debug(
-      `[registry] 原子修改完成: changed=true, save=committed, ` +
-        `projects=${Object.keys(draft.projects).length}, stores=${Object.keys(draft.stores).length}`
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[registry] 原子修改完成: changed=true, save=committed, ` +
+            `projects=${Object.keys(draft.projects).length}, stores=${Object.keys(draft.stores).length}`
+        ),
+      'registry-atomic-mutation-complete'
     );
   }
 
@@ -1227,11 +1268,15 @@ class RegistryManager {
     const key = this.getLibraryKey(metadata.libName, metadata.commit);
     const unknownIntegrity = findUnknownIntegrityStores(this, metadata.libName, metadata.commit);
     if (unknownIntegrity.length > 0) {
-      logger.debug(
-        `[registry] 库级登记协调跳过未知完整性版本: lib=${metadata.libName}, ` +
-          `commit=${metadata.commit}, entries=${unknownIntegrity
-            .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
-            .join(',')}, action=keep-library`
+      logResultSafely(
+        () =>
+          logger.debug(
+            `[registry] 库级登记协调跳过未知完整性版本: lib=${metadata.libName}, ` +
+              `commit=${metadata.commit}, entries=${unknownIntegrity
+                .map((entry) => `${entry.platform}:v${entry.integrityVersion}`)
+                .join(',')}, action=keep-library`
+          ),
+        `registry-library-reconcile-protected:${metadata.libName}:${metadata.commit}`
       );
       const existing = this.registry.libraries[key];
       return existing ? structuredClone(existing) : null;
@@ -1240,18 +1285,26 @@ class RegistryManager {
     const rebuilt = this.rebuildLibraryFromStores(this.registry, metadata);
     if (!rebuilt) {
       delete this.registry.libraries[key];
-      logger.debug(
-        `[registry] 库级登记协调完成: lib=${metadata.libName}, commit=${metadata.commit}, ` +
-          `storeEntries=0, output=${key}, action=remove-library`
+      logResultSafely(
+        () =>
+          logger.debug(
+            `[registry] 库级登记协调完成: lib=${metadata.libName}, commit=${metadata.commit}, ` +
+              `storeEntries=0, output=${key}, action=remove-library`
+          ),
+        `registry-library-reconcile-removed:${metadata.libName}:${metadata.commit}`
       );
       return null;
     }
 
     this.registry.libraries[key] = rebuilt;
-    logger.debug(
-      `[registry] 库级登记协调完成: lib=${metadata.libName}, commit=${metadata.commit}, ` +
-        `platforms=${rebuilt.platforms.join(',')}, isGeneral=${rebuilt.isGeneral}, ` +
-        `size=${rebuilt.size}, output=${key}`
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[registry] 库级登记协调完成: lib=${metadata.libName}, commit=${metadata.commit}, ` +
+            `platforms=${rebuilt.platforms.join(',')}, isGeneral=${rebuilt.isGeneral}, ` +
+            `size=${rebuilt.size}, output=${key}`
+        ),
+      `registry-library-reconcile-complete:${metadata.libName}:${metadata.commit}`
     );
     return structuredClone(rebuilt);
   }
@@ -1802,9 +1855,13 @@ class RegistryManager {
     this.assertDiskUnknownIntegrityPreserved(this.registry, draft);
     this.registry = draft;
     this.persistedRegistry = structuredClone(draft);
-    logger.debug(
-      `[registry] 内存状态恢复完成: projects=${Object.keys(this.registry.projects).length}, ` +
-        `stores=${Object.keys(this.registry.stores).length}, libraries=${Object.keys(this.registry.libraries).length}`
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[registry] 内存状态恢复完成: projects=${Object.keys(this.registry.projects).length}, ` +
+            `stores=${Object.keys(this.registry.stores).length}, libraries=${Object.keys(this.registry.libraries).length}`
+        ),
+      'registry-memory-restore-complete'
     );
   }
 

@@ -3,6 +3,7 @@ import path from 'path';
 import { GENERAL_PLATFORM, getConfigDir, SHARED_PLATFORM } from '../platform.js';
 import { writeTextFileAtomic } from '../../utils/atomic-file.js';
 import * as logger from '../../utils/logger.js';
+import { createSafeResultLogger } from '../../utils/result-logger.js';
 import type { CleanupGroupPlan, CleanupPlan, SpaceAmount } from './types.js';
 
 export type CleanupJournalGroupState =
@@ -20,7 +21,7 @@ export interface CleanupJournalGroup {
   targetPath?: string;
   storeKeys: string[];
   libraryKey?: string;
-  /** 以下删除条件由新日志完整保存；旧日志仅允许继续已经开始的操作。 */
+  /** 以下删除条件由新日志完整保存；旧日志缺失时由恢复阶段安全停止并保留 Store 与登记。 */
   deleteKind?: CleanupGroupPlan['deleteKind'];
   requireUnreferenced?: boolean;
   expectedRelease?: SpaceAmount;
@@ -43,6 +44,20 @@ export interface CleanupJournalData {
 export interface CleanupJournalInspection {
   journals: CleanupJournal[];
   corruptedFiles: string[];
+  corruptedDetails?: CleanupJournalCorruption[];
+}
+
+export type CleanupJournalCorruptionCategory =
+  | 'json-parse'
+  | 'file-name-plan'
+  | 'target-path'
+  | 'store-key'
+  | 'state-condition';
+
+export interface CleanupJournalCorruption {
+  file: string;
+  category: CleanupJournalCorruptionCategory;
+  message: string;
 }
 
 const CLEANUP_REASONS = new Set<CleanupPlan['reason']>([
@@ -71,6 +86,11 @@ const GROUP_TRANSITIONS: Record<
   registrySaved: new Set(),
   failed: new Set(),
 };
+const logResultSafely = createSafeResultLogger('space');
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 
 function pathsEqual(left: string, right: string): boolean {
   const resolvedLeft = path.resolve(left);
@@ -95,82 +115,183 @@ function isSafeRelativeIdentifier(value: unknown, allowNested: boolean): value i
   );
 }
 
-function validateGroup(
-  group: CleanupJournalGroup,
+type CleanupJournalValidationFailure = Omit<CleanupJournalCorruption, 'file'>;
+
+function deleteKindMatchesTarget(group: Record<string, unknown>): boolean {
+  if (group.deleteKind === undefined) return true;
+  if (group.deleteKind === 'registry-only') return group.targetPath === undefined;
+  if (group.targetPath === undefined) return false;
+  if (group.deleteKind === 'commit') return group.platform === undefined;
+  if (group.deleteKind === 'shared') {
+    return group.platform === GENERAL_PLATFORM || group.platform === SHARED_PLATFORM;
+  }
+  return (
+    group.platform !== undefined &&
+    group.platform !== GENERAL_PLATFORM &&
+    group.platform !== SHARED_PLATFORM
+  );
+}
+
+function inspectGroupInvalidity(
+  group: unknown,
   position: number,
-  storePath: string
-): boolean {
+  storePath: string,
+  options: { allowOutOfStoreTarget: boolean }
+): CleanupJournalValidationFailure | undefined {
+  if (!isRecord(group)) {
+    return { category: 'state-condition', message: `清理组不是对象: index=${position}` };
+  }
+  const groupId = isRecord(group.id) ? group.id : undefined;
+  const libName = groupId?.libName;
+  const commit = groupId?.commit;
   if (
-    !group ||
-    group.index !== position ||
-    !GROUP_STATES.has(group.state) ||
-    !isSafeRelativeIdentifier(group.id?.libName, true) ||
-    !isSafeRelativeIdentifier(group.id?.commit, false) ||
-    (group.platform !== undefined && !isSafeRelativeIdentifier(group.platform, false)) ||
+    !isSafeRelativeIdentifier(libName, true) ||
+    !isSafeRelativeIdentifier(commit, false) ||
+    (group.platform !== undefined && !isSafeRelativeIdentifier(group.platform, false))
+  ) {
+    return {
+      category: 'target-path',
+      message: `清理目标身份或路径无效: index=${position}, lib=${String(libName)}, commit=${String(commit)}, platform=${String(group.platform)}`,
+    };
+  }
+
+  const libraryKey = `${libName}:${commit}`;
+  if (
     !Array.isArray(group.storeKeys) ||
     new Set(group.storeKeys).size !== group.storeKeys.length ||
-    (group.deleteKind !== undefined &&
-      !['commit', 'platform', 'shared', 'registry-only'].includes(group.deleteKind)) ||
-    (group.requireUnreferenced !== undefined &&
-      typeof group.requireUnreferenced !== 'boolean') ||
-    (group.expectedRelease !== undefined && !validateSpaceAmount(group.expectedRelease)) ||
-    (group.error !== undefined && typeof group.error !== 'string') ||
-    (group.state === 'failed' ? !group.error : group.error !== undefined)
-  ) return false;
-
-  const libraryKey = `${group.id.libName}:${group.id.commit}`;
-  if (group.libraryKey !== undefined && group.libraryKey !== libraryKey) return false;
+    (group.libraryKey !== undefined && group.libraryKey !== libraryKey)
+  ) {
+    return { category: 'store-key', message: `Store 键集合无效: index=${position}` };
+  }
 
   const storeKeyPrefix = `${libraryKey}:`;
-  const validStoreKeys = group.storeKeys.every((storeKey) => {
-    if (typeof storeKey !== 'string' || !storeKey.startsWith(storeKeyPrefix)) return false;
-    const keyPlatform = storeKey.slice(storeKeyPrefix.length);
-    if (!isSafeRelativeIdentifier(keyPlatform, false)) return false;
-    if (group.platform === undefined) return true;
-    if (group.platform === GENERAL_PLATFORM || group.platform === SHARED_PLATFORM) {
-      return keyPlatform === GENERAL_PLATFORM || keyPlatform === SHARED_PLATFORM;
+  for (const storeKey of group.storeKeys) {
+    if (typeof storeKey !== 'string' || !storeKey.startsWith(storeKeyPrefix)) {
+      return {
+        category: 'store-key',
+        message: `Store 键与目标身份不一致: index=${position}, key=${String(storeKey)}`,
+      };
     }
-    return keyPlatform === group.platform;
-  });
-  if (!validStoreKeys) return false;
+    const keyPlatform = storeKey.slice(storeKeyPrefix.length);
+    const sharedPlatformMatches =
+      group.platform === GENERAL_PLATFORM || group.platform === SHARED_PLATFORM
+        ? keyPlatform === GENERAL_PLATFORM || keyPlatform === SHARED_PLATFORM
+        : keyPlatform === group.platform;
+    if (
+      !isSafeRelativeIdentifier(keyPlatform, false) ||
+      (group.platform !== undefined && !sharedPlatformMatches)
+    ) {
+      return {
+        category: 'store-key',
+        message: `Store 键与目标平台不一致: index=${position}, key=${storeKey}, platform=${String(group.platform)}`,
+      };
+    }
+  }
 
   if (group.targetPath !== undefined) {
-    if (typeof group.targetPath !== 'string' || !path.isAbsolute(group.targetPath)) return false;
-    const commitRoot = path.join(storePath, group.id.libName, group.id.commit);
+    if (typeof group.targetPath !== 'string' || !path.isAbsolute(group.targetPath)) {
+      return { category: 'target-path', message: `目标不是绝对路径: index=${position}` };
+    }
+    const commitRoot = path.join(storePath, libName, commit);
     const expectedTarget = group.platform === undefined
       ? commitRoot
       : group.platform === GENERAL_PLATFORM || group.platform === SHARED_PLATFORM
         ? path.join(commitRoot, SHARED_PLATFORM)
         : path.join(commitRoot, group.platform);
-    if (!isPathInside(storePath, group.targetPath, false) ||
-      !pathsEqual(group.targetPath, expectedTarget)) return false;
+    if (pathsEqual(group.targetPath, storePath)) {
+      return { category: 'target-path', message: `目标等于 Store 根目录: index=${position}` };
+    }
+    const targetInsideStore = isPathInside(storePath, group.targetPath, false);
+    if (targetInsideStore && !pathsEqual(group.targetPath, expectedTarget)) {
+      return {
+        category: 'target-path',
+        message: `目标与库版本身份不一致: index=${position}, target=${group.targetPath}, expected=${expectedTarget}`,
+      };
+    }
+    if (!targetInsideStore && !options.allowOutOfStoreTarget) {
+      return {
+        category: 'target-path',
+        message: `目标超出 Store 目录: index=${position}, target=${group.targetPath}`,
+      };
+    }
   }
-  return true;
+
+  if (
+    group.index !== position ||
+    !GROUP_STATES.has(group.state as CleanupJournalGroupState) ||
+    (group.deleteKind !== undefined &&
+      !['commit', 'platform', 'shared', 'registry-only'].includes(String(group.deleteKind))) ||
+    (group.requireUnreferenced !== undefined &&
+      typeof group.requireUnreferenced !== 'boolean') ||
+    (group.expectedRelease !== undefined && !validateSpaceAmount(group.expectedRelease)) ||
+    !deleteKindMatchesTarget(group) ||
+    (group.error !== undefined && typeof group.error !== 'string') ||
+    (group.state === 'failed' ? !group.error : group.error !== undefined)
+  ) {
+    return {
+      category: 'state-condition',
+      message: `组状态或删除条件无效: index=${position}, state=${String(group.state)}, deleteKind=${String(group.deleteKind)}`,
+    };
+  }
+  return undefined;
 }
 
-function validateSpaceAmount(amount: SpaceAmount): boolean {
+function validateSpaceAmount(amount: unknown): amount is SpaceAmount {
   return (
-    !!amount &&
+    isRecord(amount) &&
     Number.isFinite(amount.bytes) &&
-    amount.bytes >= 0 &&
-    ['allocated', 'logical', 'recorded', 'estimated'].includes(amount.basis) &&
-    ['exact', 'approximate', 'partial', 'stale'].includes(amount.quality) &&
+    (amount.bytes as number) >= 0 &&
+    ['allocated', 'logical', 'recorded', 'estimated'].includes(String(amount.basis)) &&
+    ['exact', 'approximate', 'partial', 'stale'].includes(String(amount.quality)) &&
     Number.isFinite(amount.observedAt) &&
-    amount.observedAt >= 0 &&
+    (amount.observedAt as number) >= 0 &&
     (amount.capturedAt === undefined ||
-      (Number.isFinite(amount.capturedAt) && amount.capturedAt >= 0)) &&
+      (Number.isFinite(amount.capturedAt) && (amount.capturedAt as number) >= 0)) &&
     (amount.reason === undefined || typeof amount.reason === 'string')
   );
 }
 
-function validateJournal(data: CleanupJournalData, filePath?: string): boolean {
+function inspectJournalInvalidity(
+  data: unknown,
+  options: { filePath?: string; allowOutOfStoreTarget?: boolean } = {}
+): CleanupJournalValidationFailure | undefined {
+  if (!isRecord(data)) {
+    return { category: 'state-condition', message: '日志根节点不是对象' };
+  }
+  const planId = data.planId;
+  if (!isSafeRelativeIdentifier(planId, false)) {
+    return { category: 'file-name-plan', message: `计划编号无效: plan=${String(planId)}` };
+  }
   if (
-    !data ||
+    options.filePath !== undefined &&
+    path.basename(options.filePath) !== `${planId}.json`
+  ) {
+    return {
+      category: 'file-name-plan',
+      message: `文件名与计划编号不一致: file=${path.basename(options.filePath)}, plan=${planId}`,
+    };
+  }
+  if (
     data.version !== 1 ||
-    !isSafeRelativeIdentifier(data.planId, false) ||
     typeof data.storePath !== 'string' ||
     !path.isAbsolute(data.storePath) ||
-    !CLEANUP_REASONS.has(data.reason) ||
+    !CLEANUP_REASONS.has(data.reason as CleanupPlan['reason']) ||
+    !Number.isFinite(data.createdAt) ||
+    (data.createdAt as number) < 0
+  ) {
+    return { category: 'state-condition', message: '日志版本、计划、Store 或时间字段无效' };
+  }
+  const groups = data.groups;
+  if (!Array.isArray(groups)) {
+    return { category: 'state-condition', message: '清理组不是数组' };
+  }
+  for (const [position, group] of groups.entries()) {
+    const invalidity = inspectGroupInvalidity(group, position, data.storePath, {
+      allowOutOfStoreTarget: options.allowOutOfStoreTarget === true,
+    });
+    if (invalidity) return invalidity;
+  }
+  if (
     (data.allowUnknownIntegrityVersion !== undefined &&
       typeof data.allowUnknownIntegrityVersion !== 'boolean') ||
     (data.allowUnknownIntegrityVersion === true && data.reason !== 'reset') ||
@@ -179,20 +300,25 @@ function validateJournal(data: CleanupJournalData, filePath?: string): boolean {
     (data.deferredUntilProjectReferencesRemoved === true &&
       data.reason !== 'reset' &&
       data.reason !== 'unlink') ||
-    !Number.isFinite(data.createdAt) ||
-    data.createdAt < 0 ||
-    !Array.isArray(data.groups) ||
-    !data.groups.every((group, index) => validateGroup(group, index, data.storePath)) ||
     (data.deferredUntilProjectReferencesRemoved === true &&
-      !data.groups.every(
+      !groups.every(
         (group) =>
+          isRecord(group) &&
           group.deleteKind !== undefined &&
           group.requireUnreferenced !== undefined &&
           group.expectedRelease !== undefined
-      )) ||
-    (filePath !== undefined && path.basename(filePath) !== `${data.planId}.json`)
-  ) return false;
-  return true;
+      ))
+  ) {
+    return { category: 'state-condition', message: '日志授权或延期删除条件无效' };
+  }
+  return undefined;
+}
+
+function validateJournal(
+  data: unknown,
+  options: { filePath?: string; allowOutOfStoreTarget?: boolean } = {}
+): boolean {
+  return inspectJournalInvalidity(data, options) === undefined;
 }
 
 function getDefaultJournalDir(): string {
@@ -252,39 +378,123 @@ export class CleanupJournal {
     journalDir: string = getDefaultJournalDir()
   ): Promise<CleanupJournalInspection> {
     const directory = journalDir;
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[space-cleanup-journal] 清理日志检查开始: journalDir=${directory}, action=read-pending`
+        ),
+      `cleanup-journal-inspection-start:${directory}`
+    );
     let files: string[];
     try {
       files = await fs.readdir(directory);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') {
+        logResultSafely(
+          () =>
+            logger.debug(
+              `[space-cleanup-journal] 清理日志检查完成: journalDir=${directory}, ` +
+                'files=0, pending=0, corrupted=0, directory=missing'
+            ),
+          `cleanup-journal-inspection-missing:${directory}`
+        );
         return { journals: [], corruptedFiles: [] };
       }
-      logger.error(
-        `[space-cleanup-journal] 清理日志目录读取失败: journalDir=${directory}, ` +
-        `code=${code ?? 'unknown'}, message=${(err as Error).message}, ` +
-        'state=blocked, action=stop-before-store-write'
+      logResultSafely(
+        () =>
+          logger.error(
+            `[space-cleanup-journal] 清理日志目录读取失败: journalDir=${directory}, ` +
+              `code=${code ?? 'unknown'}, message=${(err as Error).message}, ` +
+              'state=blocked, action=stop-before-store-write'
+          ),
+        `cleanup-journal-directory-read-failure:${directory}`
       );
       throw err;
     }
     const journals: CleanupJournal[] = [];
     const corruptedFiles: string[] = [];
+    const corruptedDetails: CleanupJournalCorruption[] = [];
     for (const file of files) {
       if (!file.endsWith('.json')) continue;
       const filePath = path.join(directory, file);
       try {
         const content = await fs.readFile(filePath, 'utf-8');
-        const data = JSON.parse(content) as CleanupJournalData;
-        if (!validateJournal(data, filePath)) {
+        let data: CleanupJournalData;
+        try {
+          data = JSON.parse(content) as CleanupJournalData;
+        } catch (err) {
+          const detail = {
+            file: filePath,
+            category: 'json-parse' as const,
+            message: (err as Error).message,
+          };
           corruptedFiles.push(filePath);
+          corruptedDetails.push(detail);
+          logResultSafely(
+            () =>
+              logger.error(
+                `[space-cleanup-journal] 历史日志损坏: file=${filePath}, category=${detail.category}, ` +
+                  `message=${detail.message}, action=keep-file`
+              ),
+            `cleanup-journal-corruption:${detail.category}:${filePath}`
+          );
+          continue;
+        }
+        // 历史日志可能由旧版本或外部损坏形成 Store 外绝对目标。读取阶段保留其余
+        // 身份校验，由 CleanupExecutor 在任何写入前生成结构化中断并保留原日志。
+        const invalidity = inspectJournalInvalidity(data, {
+          filePath,
+          allowOutOfStoreTarget: true,
+        });
+        if (invalidity) {
+          corruptedFiles.push(filePath);
+          const detail = {
+            file: filePath,
+            category: invalidity.category,
+            message: invalidity.message,
+          };
+          corruptedDetails.push(detail);
+          logResultSafely(
+            () =>
+              logger.error(
+                `[space-cleanup-journal] 历史日志损坏: file=${filePath}, category=${invalidity.category}, ` +
+                  `message=${detail.message}, action=keep-file`
+              ),
+            `cleanup-journal-corruption:${invalidity.category}:${filePath}`
+          );
           continue;
         }
         journals.push(new CleanupJournal(data, filePath));
-      } catch {
+      } catch (err) {
         corruptedFiles.push(filePath);
+        const detail = {
+          file: filePath,
+          category: 'state-condition' as const,
+          message: (err as Error).message,
+        };
+        corruptedDetails.push(detail);
+        logResultSafely(
+          () =>
+            logger.error(
+              `[space-cleanup-journal] 历史日志读取失败: file=${filePath}, category=${detail.category}, ` +
+                `message=${detail.message}, action=keep-file`
+            ),
+          `cleanup-journal-corruption:${detail.category}:${filePath}`
+        );
       }
     }
-    return { journals, corruptedFiles };
+    const inspection = { journals, corruptedFiles, corruptedDetails };
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[space-cleanup-journal] 清理日志检查完成: journalDir=${directory}, files=${files.length}, ` +
+            `pending=${journals.length}, corrupted=${corruptedFiles.length}, ` +
+            `ids=${journals.map((journal) => journal.getData().planId).join(',') || 'none'}`
+        ),
+      `cleanup-journal-inspection-complete:${directory}`
+    );
+    return inspection;
   }
 
   getData(): CleanupJournalData {
@@ -297,18 +507,66 @@ export class CleanupJournal {
     if (state !== group.state && !GROUP_TRANSITIONS[group.state].has(state)) {
       throw new Error(`清理日志组状态跳转不合法: ${group.state} -> ${state}`);
     }
+    const previousState = group.state;
+    const previousError = group.error;
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[space-cleanup-journal] 清理日志状态写入开始: plan=${this.data.planId}, ` +
+            `index=${index}, from=${previousState}, to=${state}, hasError=${error !== undefined}`
+        ),
+      `cleanup-journal-state-write-start:${this.data.planId}:${index}`
+    );
     group.state = state;
     if (error) group.error = error;
     else delete group.error;
-    await this.save();
+    try {
+      await this.save();
+    } catch (saveError) {
+      group.state = previousState;
+      if (previousError === undefined) delete group.error;
+      else group.error = previousError;
+      logResultSafely(
+        () =>
+          logger.error(
+            `[space-cleanup-journal] 清理日志状态写入失败: plan=${this.data.planId}, ` +
+              `index=${index}, from=${previousState}, to=${state}, ` +
+              `memoryRestored=${previousState}, error=${(saveError as Error).message}`
+          ),
+        `cleanup-journal-state-write-failure:${this.data.planId}:${index}`
+      );
+      throw saveError;
+    }
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[space-cleanup-journal] 清理日志状态写入完成: plan=${this.data.planId}, ` +
+            `index=${index}, from=${previousState}, to=${state}`
+        ),
+      `cleanup-journal-state-write-complete:${this.data.planId}:${index}`
+    );
   }
 
   async complete(): Promise<void> {
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[space-cleanup-journal] 清理日志删除开始: plan=${this.data.planId}, path=${this.filePath}`
+        ),
+      `cleanup-journal-remove-start:${this.data.planId}`
+    );
     await fs.rm(this.filePath, { force: true });
+    logResultSafely(
+      () =>
+        logger.debug(
+          `[space-cleanup-journal] 清理日志删除完成: plan=${this.data.planId}, path=${this.filePath}`
+        ),
+      `cleanup-journal-remove-complete:${this.data.planId}`
+    );
   }
 
   private async save(): Promise<void> {
-    if (!validateJournal(this.data, this.filePath)) {
+    if (!validateJournal(this.data, { filePath: this.filePath })) {
       throw new Error(`清理日志状态不合法: ${this.data.planId}`);
     }
     await writeTextFileAtomic(this.filePath, JSON.stringify(this.data, null, 2));

@@ -4,10 +4,15 @@ import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type RegistryManager from '../../src/core/registry.js';
 import { deriveLibraryInfoFromStores } from '../../src/core/registry.js';
-import { CalibrationExecutor } from '../../src/core/space/calibration-executor.js';
+import {
+  CalibrationExecutionError,
+  CalibrationExecutor,
+} from '../../src/core/space/calibration-executor.js';
 import { buildCalibrationPlan } from '../../src/core/space/calibration-planner.js';
 import { CleanupExecutor } from '../../src/core/space/cleanup-executor.js';
 import { buildStoreSpaceSnapshot } from '../../src/core/space/inventory.js';
+import * as inventory from '../../src/core/space/inventory.js';
+import * as logger from '../../src/utils/logger.js';
 import type { LibraryInfo, ProjectInfo, Registry, StoreEntry } from '../../src/types/index.js';
 
 function storeEntry(
@@ -120,6 +125,7 @@ describe('calibration executor', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
   });
 
@@ -202,6 +208,92 @@ describe('calibration executor', () => {
     expect(data.libraries['libMissing:commit-b']).toBeUndefined();
     expect(data.projects['project-a'].dependencies).toHaveLength(1);
     expect(buildCalibrationPlan(result.finalSnapshot).actions).toHaveLength(0);
+  });
+
+  it('keeps validation and result verification independent from progress observer failures', async () => {
+    const root = await createRoot();
+    const data: Registry = {
+      version: '1.0.0',
+      projects: {},
+      libraries: {},
+      stores: {},
+      manualUnavailablePlatforms: {},
+    };
+    const registry = new MemoryRegistry(data);
+    const snapshot = await buildStoreSpaceSnapshot(registry as unknown as RegistryManager, root, {
+      mode: 'audit',
+    });
+    const plan = buildCalibrationPlan(snapshot);
+    const stages: Array<'validate-plan' | 'verify-result'> = [];
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(inventory, 'buildStoreSpaceSnapshot').mockImplementation(
+      async (_registry, _storePath, options) => {
+        options.onProgress?.({
+          phase: 'completed',
+          completedCommits: 0,
+          totalCommits: 0,
+        });
+        return snapshot;
+      }
+    );
+
+    const result = await createExecutor(registry, root).execute(plan, {
+      deleteUnregistered: false,
+      onProgress: (stage) => {
+        stages.push(stage);
+        throw new Error(`calibration display failed: ${stage}`);
+      },
+    });
+
+    expect(result.finalSnapshot).toBe(snapshot);
+    expect(stages).toEqual(['validate-plan', 'verify-result']);
+  });
+
+  it('preserves the structured calibration failure when final snapshot debug logging throws', async () => {
+    const root = await createRoot();
+    const platformPath = path.join(root, 'libA', 'commit-a', 'macOS');
+    await fs.mkdir(platformPath, { recursive: true });
+    await fs.writeFile(path.join(platformPath, 'data.bin'), Buffer.alloc(8192));
+    const data: Registry = {
+      version: '1.0.0',
+      projects: {},
+      libraries: { 'libA:commit-a': library('libA', 'commit-a') },
+      stores: {
+        'libA:commit-a:macOS': storeEntry('libA', 'commit-a', 'macOS', 1),
+      },
+      manualUnavailablePlatforms: {},
+    };
+    const registry = new MemoryRegistry(data);
+    const snapshot = await buildStoreSpaceSnapshot(registry as unknown as RegistryManager, root, {
+      mode: 'audit',
+    });
+    const plan = buildCalibrationPlan(snapshot);
+    const snapshotCause = new Error('final snapshot failed');
+    const debugCause = new Error('final snapshot debug failed');
+    vi.spyOn(inventory, 'buildStoreSpaceSnapshot')
+      .mockResolvedValueOnce(snapshot)
+      .mockRejectedValueOnce(snapshotCause);
+    const debugLog = vi.spyOn(logger, 'debug').mockImplementation((message) => {
+      if (message.includes('校准结果快照失败')) throw debugCause;
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const thrown = await createExecutor(registry, root)
+      .execute(plan, { deleteUnregistered: false })
+      .catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(CalibrationExecutionError);
+    const calibrationError = thrown as CalibrationExecutionError;
+    expect(calibrationError.execution).toEqual({
+      planId: plan.id,
+      metadataActionCount: plan.actions.length,
+      lastSnapshot: snapshot,
+      journalRetained: false,
+    });
+    expect(calibrationError.execution.cleanup).toBeUndefined();
+    expect(calibrationError.cause).toBe(snapshotCause);
+    expect(calibrationError.cause).not.toBe(debugCause);
+    expect(debugLog).toHaveBeenCalledWith(expect.stringContaining('校准结果快照失败'));
   });
 
   it('rejects execution when project references change after the scan', async () => {

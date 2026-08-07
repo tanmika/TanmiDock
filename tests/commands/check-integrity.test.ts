@@ -10,6 +10,11 @@ const lifecycleMocks = vi.hoisted(() => ({
   prepareRegistryForWrite: vi.fn(),
 }));
 
+const storeMocks = vi.hoisted(() => ({
+  exists: vi.fn(),
+  fullVerify: vi.fn(),
+}));
+
 // Mock 所有 check.ts 的依赖
 vi.mock('fs/promises', () => ({
   default: {
@@ -58,9 +63,11 @@ vi.mock('../../src/core/registry-lifecycle.js', () => ({
 }));
 vi.mock('../../src/core/store.js', () => ({
   getStorePath: vi.fn().mockResolvedValue('/store'),
-  exists: vi.fn(),
+  exists: storeMocks.exists,
+  existsAt: storeMocks.exists,
   quickVerify: vi.fn(),
-  fullVerify: vi.fn(),
+  fullVerify: storeMocks.fullVerify,
+  fullVerifyAt: storeMocks.fullVerify,
   captureIntegrity: vi.fn(),
 }));
 vi.mock('../../src/utils/global-lock.js', () => ({
@@ -68,10 +75,15 @@ vi.mock('../../src/utils/global-lock.js', () => ({
 }));
 vi.mock('../../src/core/space/service.js', () => ({
   SpaceService: class {
+    constructor(private readonly registry: { save: () => Promise<void> }) {}
     buildCleanupPlan = spaceMocks.buildCleanupPlan;
     createCleanupExecutor() {
       return {
-        execute: spaceMocks.execute,
+        execute: async (plan: unknown) => {
+          const result = await spaceMocks.execute(plan);
+          await this.registry.save();
+          return result;
+        },
         recoverPending: spaceMocks.recoverPending,
       };
     }
@@ -98,8 +110,10 @@ vi.mock('../../src/utils/prompt.js', () => ({
 
 describe('check --integrity', () => {
   function mockWritePreparation(registry: object): void {
+    const mutableRegistry = registry as { reload?: ReturnType<typeof vi.fn> };
+    mutableRegistry.reload ??= vi.fn().mockResolvedValue(undefined);
     lifecycleMocks.prepareRegistryForWrite.mockResolvedValue({
-      registry,
+      registry: mutableRegistry,
       recoveredProjectTransactions: 0,
       recoveredStoreChanges: 0,
       migration: {
@@ -570,6 +584,10 @@ describe('check --integrity', () => {
         getLibraryStoreKeys: vi.fn((libName: string, commit: string) =>
           [`${libName}:${commit}:macOS`]
         ),
+        getStore: vi.fn((storeKey: string) => ({
+          usedBy: storeKey.startsWith('ordinarylib:') ? ['project-b'] : ['project-a'],
+        })),
+        getLibrary: vi.fn().mockReturnValue(undefined),
         removeStoreReference,
       };
       const { getRegistry } = await import('../../src/core/registry.js') as {

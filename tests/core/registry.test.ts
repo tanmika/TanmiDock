@@ -112,6 +112,43 @@ describe('registry', () => {
       expect(registry.listProjects()).toHaveLength(1);
     });
 
+    it('提交读取状态后诊断日志异常不改变 Registry 读取结果', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {
+            'mylib:commit1:macOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 10,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-01',
+            },
+          },
+        })
+      );
+      const logger = await import('../../src/utils/logger.js');
+      vi.spyOn(logger, 'debug').mockImplementation((message) => {
+        if (message.includes('Registry 读取完成')) throw new Error('read result logger failed');
+      });
+      const fallback = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+
+      await expect(registry.load()).resolves.toBeUndefined();
+      expect(registry.getStore('mylib:commit1:macOS')).toBeDefined();
+      expect(fallback).toHaveBeenCalledWith(
+        expect.stringContaining('context=registry-read-complete:load')
+      );
+    });
+
     it('keeps project and Store inputs isolated from caller mutations', async () => {
       fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
       const { getRegistry } = await import('../../src/core/registry.js');
@@ -2004,6 +2041,62 @@ describe('registry', () => {
         lastAccess: '2026-01-02',
       });
       expect(registry.getLibrary('mylib:commit1')).toEqual(reconciled);
+    });
+
+    it('库级登记完成日志异常不改变已形成的协调结果', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {
+            'mylib:commit1': {
+              libName: 'mylib',
+              commit: 'commit1',
+              branch: 'main',
+              url: '',
+              platforms: ['macOS', 'iOS'],
+              size: 30,
+              referencedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-02',
+            },
+          },
+          stores: {
+            'mylib:commit1:macOS': {
+              libName: 'mylib',
+              commit: 'commit1',
+              platform: 'macOS',
+              branch: 'main',
+              url: '',
+              size: 10,
+              usedBy: [],
+              createdAt: '2026-01-01',
+              lastAccess: '2026-01-02',
+            },
+          },
+          manualUnavailablePlatforms: {},
+        })
+      );
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+      const logger = await import('../../src/utils/logger.js');
+      vi.spyOn(logger, 'debug').mockImplementation((message) => {
+        if (message.includes('库级登记协调完成')) {
+          throw new Error('reconcile result logger failed');
+        }
+      });
+      const fallback = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const reconciled = registry.reconcileLibraryFromStores(
+        registry.getLibrary('mylib:commit1')!
+      );
+
+      expect(reconciled).toMatchObject({ platforms: ['macOS'], size: 10 });
+      expect(registry.getLibrary('mylib:commit1')).toEqual(reconciled);
+      expect(fallback).toHaveBeenCalledWith(
+        expect.stringContaining('context=registry-library-reconcile-complete:mylib:commit1')
+      );
     });
 
     describe('hashPath', () => {
