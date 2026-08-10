@@ -96,6 +96,11 @@ import {
   type LinkScopeCompletedResult,
   type LinkScopeExecutionResult,
 } from '../core/link/types.js';
+import {
+  assessLinkDownloadResult,
+  cleanupLinkDownloadTempDir,
+  LinkDownloadCoordinator,
+} from '../core/link/download-coordinator.js';
 import { recoverCancelledLink } from '../core/link/cancellation-coordinator.js';
 
 /**
@@ -160,20 +165,8 @@ export async function cleanupDownloadTempDir(
   tempDir: string,
   context: DownloadTempCleanupContext
 ): Promise<void> {
-  debug(
-    `[link-download] 临时目录清理开始: stage=${context.stage}, lib=${context.libName}, commit=${context.commit}, temp=${tempDir}`
-  );
-  try {
-    await fs.rm(tempDir, { recursive: true, force: true });
-    debug(
-      `[link-download] 临时目录清理完成: stage=${context.stage}, lib=${context.libName}, commit=${context.commit}, temp=${tempDir}, output=removed`
-    );
-  } catch (err) {
-    warn(
-      `[link-download] 临时目录清理失败，Store 缓存保持有效: stage=${context.stage}, lib=${context.libName}, commit=${context.commit}, temp=${tempDir}, message=${(err as Error).message}`
-    );
-    if (context.failureMode === 'throw') throw err;
-  }
+  debug(`[link-download] 临时目录清理开始: stage=${context.stage}, lib=${context.libName}, commit=${context.commit}, temp=${tempDir}`);
+  await cleanupLinkDownloadTempDir({ requestId: `legacy-${context.stage}`, stage: 'integrity-repair', cleanupStage: context.stage, purpose: context.failureMode === 'throw' ? 'integrity-repair' : 'normal', libName: context.libName, commit: context.commit, platforms: [], url: '', branch: '', gitLightweightDownload: true }, tempDir, context.failureMode === 'throw');
 }
 
 /**
@@ -187,6 +180,32 @@ interface LinkOptions {
   config?: string[];
   skipAction?: string[];
   submodules: boolean; // commander --no-xxx 自动为 boolean，默认 true
+}
+
+/** 命令层保留用户文案与失败处理，下载调用统一交给核心协调器。 */
+async function downloadThroughCoordinator(
+  options: codepac.DownloadOptions,
+  stage: import('../core/link/types.js').LinkDownloadStage,
+  purpose: import('../core/link/types.js').LinkDownloadPurpose = 'normal'
+): Promise<codepac.DownloadResult> {
+  const [outcome] = await new LinkDownloadCoordinator().execute([{
+    requestId: `${options.libName}@${options.commit}:${purpose}:${options.platforms.join(',')}`,
+    stage,
+    purpose,
+    libName: options.libName,
+    commit: options.commit,
+    platforms: options.platforms,
+    sparse: options.sparse,
+    vars: options.vars,
+    url: options.url,
+    branch: options.branch,
+    gitLightweightDownload: options.useGitLightweightDownload ?? true,
+    onTempDirCreated: options.onTempDirCreated,
+    onHeartbeat: options.onHeartbeat,
+    onProgress: options.onProgress,
+  }]);
+  if (outcome.status === 'failed') throw outcome.error;
+  return outcome.result;
 }
 
 // ============ linkScope 接口定义 ============
@@ -1682,7 +1701,7 @@ async function applyPendingPlatformLayoutConversions(
         `vars=${JSON.stringify(request.vars)}, ` +
         `gitLightweightDownload=${request.useGitLightweightDownload}`
       );
-      const expandedDownload = await codepac.downloadToTemp({
+      const expandedDownload = await downloadThroughCoordinator({
         url: request.dependency.url,
         commit: request.dependency.commit,
         branch: request.dependency.branch,
@@ -1691,7 +1710,7 @@ async function applyPendingPlatformLayoutConversions(
         sparse: request.dependency.sparse,
         vars: request.vars,
         useGitLightweightDownload: request.useGitLightweightDownload,
-      });
+      }, 'layout-expansion', 'layout-expansion');
       const expandedPlatforms = [...new Set(expandedDownload.platformDirs)].sort();
       missingPlatforms = requiredPlatforms.filter(
         (platform) => !expandedPlatforms.includes(platform)
@@ -2087,36 +2106,7 @@ export function assessDownloadResult(
   downloadResult: codepac.DownloadResult,
   vars?: Record<string, string>
 ): DownloadAssessment {
-  const downloadedActual = new Set(downloadResult.platformDirs);
-  const {
-    satisfiedRequested,
-    missingRequested,
-  } = resolveRequestedPlatformsByActual(requestedPlatforms, sparse, downloadResult.platformDirs, vars);
-  const downloadedRequested = [...new Set(
-    satisfiedRequested.flatMap((requestedPlatform) =>
-      getRequestedPlatformTargets(requestedPlatform, sparse, vars)
-        .filter((target) => downloadedActual.has(target))
-    )
-  )];
-  const unavailableRequested = missingRequested;
-  const hasAnyPlatformArtifacts = downloadResult.allPlatformDirs.length > 0;
-  const resolvedSparse = resolveSparseConfig(sparse, vars);
-  const sparseAllowsGeneral = sparse === undefined ||
-    (resolvedSparse !== undefined && isSparseOnlyCommon(resolvedSparse));
-  const isPureGeneral = Boolean(
-    sparseAllowsGeneral &&
-    !hasAnyPlatformArtifacts &&
-    downloadResult.cleanedPlatforms.length === 0 &&
-    downloadResult.sharedFiles.length > 0
-  );
-
-  return {
-    downloadedRequested,
-    satisfiedRequested,
-    unavailableRequested,
-    hasAnyPlatformArtifacts,
-    isPureGeneral,
-  };
+  return assessLinkDownloadResult({ requestId: 'legacy-assessment', stage: 'missing-batch', purpose: 'normal', libName: 'unknown', commit: 'unknown', platforms: requestedPlatforms, sparse, vars, url: '', branch: '', gitLightweightDownload: true }, downloadResult);
 }
 
 function logDownloadAssessment(
@@ -3443,13 +3433,13 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
 
             let downloadResult: codepac.DownloadResult;
             try {
-              downloadResult = await codepac.downloadToTemp({
+              downloadResult = await downloadThroughCoordinator({
                 url: dependency.url, commit: dependency.commit, branch: dependency.branch,
                 libName: dependency.libName, platforms: missing, sparse: dependency.sparse, vars: configVars,
                 useGitLightweightDownload: gitLightweightDownload,
                 onTempDirCreated: (_tempDir, libDir) => { linkNewMonitor.start(libDir); },
                 onHeartbeat: (message) => { linkNewMonitor.heartbeat(message); },
-              });
+              }, 'link-new', repairDownloadTargets.length > 0 || isRepairingGeneral ? 'integrity-repair' : 'normal');
             } catch (err) {
               if (repairDownloadTargets.length > 0 || isRepairingGeneral) {
                 const repairTargetText = repairDownloadTargets.length > 0
@@ -3773,14 +3763,14 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
 
               let downloadResult: codepac.DownloadResult;
               try {
-                downloadResult = await codepac.downloadToTemp({
+                downloadResult = await downloadThroughCoordinator({
                   url: dependency.url, commit: dependency.commit, branch: dependency.branch,
                   libName: dependency.libName, platforms: dlToDownload, sparse: dependency.sparse,
                   vars: configVars,
                   useGitLightweightDownload: gitLightweightDownload,
                   onTempDirCreated: (_tempDir, libDir) => { downloadMonitor.start(libDir); },
                   onHeartbeat: (message) => { downloadMonitor.heartbeat(message); },
-                });
+                }, 'missing-batch', repairDownloadTargets.length > 0 || isRepairingGeneral ? 'integrity-repair' : 'normal');
               } finally {
                 await downloadMonitor.stop();
               }
@@ -5953,7 +5943,7 @@ async function supplementMissingPlatforms(
 
   let downloadCompleted = false;
   try {
-    const downloadResult = await codepac.downloadToTemp({
+    const downloadResult = await downloadThroughCoordinator({
       url: dependency.url,
       commit: dependency.commit,
       branch: dependency.branch,
@@ -5962,7 +5952,7 @@ async function supplementMissingPlatforms(
       sparse: dependency.sparse,
       vars: options.vars,
       useGitLightweightDownload: options.useGitLightweightDownload,
-    });
+    }, 'supplement', repairDownloadTargets.length > 0 ? 'platform-repair' : 'normal');
     downloadCompleted = true;
 
     // 提示清理的平台（如果有）
@@ -6707,7 +6697,7 @@ async function linkNestedDependencies(
           if (hasPlatformSparse && availablePlatforms.length > 0) {
             let platformDownload: codepac.DownloadResult | undefined;
             try {
-              platformDownload = await codepac.downloadToTemp({
+              platformDownload = await downloadThroughCoordinator({
                 url: dep.url,
                 commit: dep.commit,
                 branch: dep.branch,
@@ -6716,7 +6706,7 @@ async function linkNestedDependencies(
                 sparse: dep.sparse,
                 vars,
                 useGitLightweightDownload: options.gitLightweightDownload,
-              });
+              }, 'nested-general-supplement', repairRequiredPlatforms.some((platform) => availablePlatforms.includes(platform)) ? 'platform-repair' : 'normal');
 
               const assessment = assessDownloadResult(
                 availablePlatforms,
@@ -7045,7 +7035,7 @@ async function linkNestedDependencies(
         });
 
         try {
-          downloadResult = await codepac.downloadToTemp({
+          downloadResult = await downloadThroughCoordinator({
             url: dep.url,
             commit: dep.commit,
             branch: dep.branch,
@@ -7059,7 +7049,7 @@ async function linkNestedDependencies(
               downloadMonitor.start(libDir);
             },
             onHeartbeat: (message) => { downloadMonitor.heartbeat(message); },
-          });
+          }, 'nested-missing', repairTargets.length > 0 ? 'integrity-repair' : 'normal');
         } finally {
           await downloadMonitor.stop();
         }

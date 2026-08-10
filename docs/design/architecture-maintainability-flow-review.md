@@ -1544,6 +1544,20 @@ class StoreMigrationCoordinator {
   完整测试共 83 个测试文件、1,515 项通过、2 项按设计跳过，没有失败。软件包版本、配置版本、
   `package.json`、`package-lock.json`、README、CHANGELOG、`.gitignore`、`gitLightweightDownload`、
   Git sparse、Git LFS、CodePac minisize 和四份本地资料均保持原状。
+- 阶段五第二批范围确认：本批只提取 `link` 的下载协调能力，覆盖布局扩展、`LINK_NEW`、并行缺失
+  下载、平台补充、嵌套 General 补充和嵌套缺失六类入口。Store 导入、项目事务、Registry 提交、
+  布局转换状态机和总协调器保持在原模块，未扩大到下一批职责。
+- 阶段五第二批实现：新增 `LinkDownloadCoordinator` 和下载类型，统一 CodePac 下载参数、产物判定、
+  普通失败与修复失败的 `fatal` 语义、进度与心跳回调异常隔离，以及临时目录的消费方和转换队列所有权。
+  下载成功后临时目录由 Store 或布局调用方显式清理，避免协调器在产物消费前提前删除；旧的
+  `assessDownloadResult` 和 `cleanupDownloadTempDir` 测试入口继续委托核心实现。
+- 阶段五第二批独立复核：复核代理检查六类入口覆盖、参数透传、临时目录生命周期、回调异常和日志阶段，
+  发现的提前清理、所有权误标记、阶段缺失、回调异常遮蔽结果和清理日志上下文问题均已修正。Store、
+  Transaction、Registry、版本字段、`gitLightweightDownload`、Git sparse、Git LFS、CodePac minisize、
+  README、CHANGELOG、`.gitignore` 及四份本地资料保持原状。
+- 阶段五第二批验证：下载协调器、链接辅助和 `tc017-link-command` 定向测试共 131 项通过；TypeScript
+  构建、相关 ESLint 和 `git diff --check` 通过。此前单工作进程完整测试记录为 81 个测试文件、1,457 项
+  通过、2 项按设计跳过；本批新增代码未改变其结果。阶段五仍处于执行中，下一批职责为 Store 协调。
 
 ### 阶段 6 至阶段 8
 

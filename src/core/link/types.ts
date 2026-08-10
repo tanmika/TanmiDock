@@ -9,6 +9,7 @@ import type {
   ImplicitStoreReference,
   ParsedDependency,
 } from '../../types/index.js';
+import type { DownloadResult, DownloadOptions } from '../codepac.js';
 
 export interface LinkProjectPlan {
   projectRoot: string;
@@ -68,3 +69,63 @@ export class StaleLinkedDependencyError extends Error {
     this.name = 'StaleLinkedDependencyError';
   }
 }
+
+export type LinkDownloadPurpose =
+  | 'normal'
+  | 'integrity-repair'
+  | 'layout-expansion'
+  | 'platform-repair';
+export type LinkDownloadStage =
+  | 'layout-expansion' | 'link-new' | 'missing-batch' | 'supplement'
+  | 'nested-general-supplement' | 'nested-missing' | 'integrity-repair';
+
+export interface LinkDownloadRequest {
+  requestId: string;
+  purpose: LinkDownloadPurpose;
+  stage: LinkDownloadStage;
+  cleanupStage?: string;
+  libName: string;
+  commit: string;
+  platforms: string[];
+  sparse?: DownloadOptions['sparse'];
+  vars?: Record<string, string>;
+  url: string;
+  branch: string;
+  gitLightweightDownload: boolean;
+  estimatedSize?: number;
+  retainTempDir?: (tempDir: string) => boolean;
+  onTempDirCreated?: (tempDir: string, libDir: string) => void;
+  onHeartbeat?: (message: string) => void;
+  onProgress?: (message: string) => void;
+}
+
+export interface LinkDownloadAssessment {
+  downloadedRequested: string[];
+  satisfiedRequested: string[];
+  unavailableRequested: string[];
+  hasAnyPlatformArtifacts: boolean;
+  isPureGeneral: boolean;
+}
+
+export type LinkDownloadTempDirOwnership =
+  | { kind: 'coordinator'; tempDir: string }
+  | { kind: 'conversion-queue'; tempDir: string }
+  | { kind: 'released'; tempDir: string };
+
+export interface LinkDownloadCompletedOutcome {
+  status: 'completed';
+  requestId: string;
+  result: DownloadResult;
+  assessment: LinkDownloadAssessment;
+  ownership: LinkDownloadTempDirOwnership;
+}
+
+export interface LinkDownloadFailedOutcome {
+  status: 'failed';
+  requestId: string;
+  error: unknown;
+  fatal: boolean;
+  ownership: LinkDownloadTempDirOwnership | undefined;
+}
+
+export type LinkDownloadOutcome = LinkDownloadCompletedOutcome | LinkDownloadFailedOutcome;
