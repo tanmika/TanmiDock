@@ -1772,7 +1772,8 @@ describe('TC-022: Store 完整性校验', () => {
       const result = await verifyExistingPlatforms(
         'curl',
         'def1234567890123456789012345678901234567',
-        ['macOS', 'iOS']
+        ['macOS', 'iOS'],
+        'top-level-existing'
       );
 
       // 缺失版本表示 v1，保留目录并交由 link 按使用替换
@@ -1816,7 +1817,8 @@ describe('TC-022: Store 完整性校验', () => {
       const result = await verifyExistingPlatforms(
         'brotli',
         'hash123456789012345678901234567890123456',
-        ['macOS']
+        ['macOS'],
+        'top-level-existing'
       );
 
       expect(result.valid).toEqual([]);
@@ -1922,7 +1924,8 @@ describe('TC-022: Store 完整性校验', () => {
       const result = await verifyExistingPlatforms(
         'zlib',
         'bbb1234567890123456789012345678901234567',
-        ['macOS']
+        ['macOS'],
+        'top-level-existing'
       );
 
       // fileCount 不匹配 → corrupted
@@ -1979,7 +1982,8 @@ describe('TC-022: Store 完整性校验', () => {
       const result = await verifyExistingPlatforms(
         'jpeg',
         'ccc1234567890123456789012345678901234567',
-        ['macOS']
+        ['macOS'],
+        'top-level-existing'
       );
 
       // fileCount 不匹配 → corrupted
@@ -2897,7 +2901,9 @@ describe('TC-022: Store 完整性校验', () => {
         debugSpy.mock.calls.some(([message]) => {
           const text = String(message);
           return (
-            text.includes(`[link-integrity] 检查结束: lib=${libName}`) &&
+            text.includes('[link-integrity] 检查结束:') &&
+            text.includes(`lib=${libName}`) &&
+            text.includes('stage=top-level-existing') &&
             text.includes('result=valid, action=keep')
           );
         })

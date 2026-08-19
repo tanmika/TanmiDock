@@ -189,7 +189,7 @@ flowchart TD
 | 2 | 统一项目依赖图 | 完成 | `phase2_core_review_tests`、`phase2_status_unavailable`、主代理 | `phase2_final_arch_review` 等三轮复核 | 通过 |
 | 3 | 分离 Registry 读取、迁移与恢复 | 完成 | `phase3_registry_core`、`phase3_check_workflow`、`phase3_write_command_tests`、主代理 | `phase3_final_arch_review` | 通过 |
 | 4 | 拆分 Store 变更协调与操作处理 | 完成 | 主代理、`phase4_test_structure` | `phase4_final_quality_review`、`phase4_replacement_regression_review` | 通过 |
-| 5 | 拆分 `link`、`check`、`migrate` 应用协调 | 执行中 | `phase5_link_investigation`、`phase5_check_investigation`、主代理 | `phase5_planning_cancel_final`、`phase5_store_git_final` 及交叉复核 | 第一批通过 |
+| 5 | 拆分 `link`、`check`、`migrate` 应用协调 | 执行中 | `phase5_link_investigation`、`phase5_check_investigation`、主代理 | `phase5_planning_cancel_final`、`phase5_store_git_final` 及交叉复核 | 前三批通过 |
 | 6 | 拆分 CodePac 客户端与下载执行 | 未开始 | 待分配 | 待执行 | 待执行 |
 | 7 | 整理日志基础能力、类型和测试接口 | 未开始 | 待分配 | 待执行 | 待执行 |
 | 8 | 完整回归与最终架构复核 | 未开始 | 待分配 | 待执行 | 待执行 |
@@ -1558,6 +1558,43 @@ class StoreMigrationCoordinator {
 - 阶段五第二批验证：下载协调器、链接辅助和 `tc017-link-command` 定向测试共 131 项通过；TypeScript
   构建、相关 ESLint 和 `git diff --check` 通过。此前单工作进程完整测试记录为 81 个测试文件、1,457 项
   通过、2 项按设计跳过；本批新增代码未改变其结果。阶段五仍处于执行中，下一批职责为 Store 协调。
+- 阶段五第三批状态：完成。新增 `LinkStoreCoordinator`，统一请求平台映射、物理内容与
+  Registry 登记检查、当前完整性校验、历史物理缓存补登记、普通内容导入选择和导入后确认。协调器显式
+  接收 Registry 与 Store 根目录，覆盖顶层与嵌套的本地、General、具体平台、补平台和完整性替换入口。
+- 阶段五第三批边界：嵌套递归、双轮预检、同库串行、原子替换和持久恢复继续由 `StoreImportService`
+  负责；General 与具体平台转换继续使用原有两个队列和两个 `applyPending` 流程。全项目目录检查、目录
+  备份、链接重建、项目登记迁移、隐式引用、Registry 保存、项目事务提交和转换结束处理均保持原状。
+- 阶段五第三批接口：`inspect()` 返回物理平台、登记缺失、完整性状态、请求满足情况和去重后的修复目标；
+  `backfill()` 只补充缺失的 StoreEntry 与 LibraryInfo，保留既有完整性登记；`apply()` 统一调用 General、
+  平台或本地自动识别导入，并在不重复计算内容身份的前提下确认物理内容与登记结果。未知完整性版本在
+  检查、补登记和普通导入前统一停止；Store 失败保留原异常向上传递。`backfill()` 先完成全部物理状态、
+  共享目录和完整性读取，再连续修改 StoreEntry 与 LibraryInfo，后一项读取失败不会留下部分 Registry 修改。
+- 阶段五第三批复核修正：命令层的共享修复、General 下载兼容判断和可用平台提示均改为消费协调器检查
+  结果；普通 Store 导入沿用下载请求标识，顶层补平台与嵌套补平台采用独立阶段。平台导入必须完整兑现
+  全部请求平台，自动识别导入不得形成空平台结果。`_shared` 目录存在性与可链接业务内容分别表达，只有
+  隐藏 Git 元数据时仍可进行完整性核对，同时不会被识别为 General。命令层无人使用的 StoreEntry 构造
+  入口已经移除；项目事务、项目登记和双向布局转换状态机保持原状。
+- 阶段五第三批验证：协调器专项 29 项、Store 导入与替换、双向转换和恢复 148 项、协调器与链接辅助及
+  两个长集成测试 211 项全部通过；TypeScript 构建、涉及文件 ESLint 和 `git diff --check` 通过。迁移中
+  发现并修正逐平台完整性日志遗漏，实际内容损坏、纯容量变化、未知版本和历史记录继续保留原有可观察
+  行为。普通 Store 导入已经统一进入协调器，命令层只保留两个布局转换实例和静态恢复调用。完整测试为
+  85 个测试文件、1,549 项通过、2 项按设计跳过，没有失败。
+- 阶段五第三批最终文件系统边界修正：协调器内部不再使用会把全部异常解释为内容缺失的
+  `store.existsAt()`。具体平台、General 和共享内容统一通过严格物理检查读取；只有路径不存在、路径类型
+  不成立、空目录、仅空子目录和仅隐藏内容表示不可用。权限、磁盘读写及程序异常保留原异常并停止处理，
+  日志同时记录请求编号、业务阶段、检查环节、库与提交、平台、目录、错误码、异常和最终动作。
+  `_shared` 目录存在性继续与可链接业务内容分开，使用不跟随符号链接的目录检查，保证隐藏 Git 元数据
+  可以参与登记完整性判断且不会形成 General 内容。全局 `store.existsAt()` 的既有接口没有改动。
+- 阶段五第三批最终补测：协调器专项增加路径缺失、路径类型错误、空内容、隐藏内容、权限错误、磁盘读写
+  错误和 `_shared` 目录读取失败场景，并确认读取失败发生在任何导入调用与 Registry 修改之前。General
+  导入开始日志改为准确记录 `platforms=general`，自动识别模式继续记录 `auto`。测试替身同步使用严格
+  内容接口，避免旧的宽松存在性模拟掩盖文件系统错误。
+- 阶段五第三批最终独立复核：首轮发现已登记自定义平台没有进入物理平台集合，以及专项测试的内存
+  Registry 没有复用生产库级派生规则。修正后，标准平台目录与已登记具体平台合并执行严格物理检查，
+  平台转 General 判断可以继续识别有效的自定义平台；未登记自定义目录仍保持原有处理方式。测试替身
+  改为复用 `deriveLibraryInfoFromStores()`，并明确验证 `_shared` 容量、既有分支、地址、项目引用、不可用
+  平台和创建时间均被保留。修正后的高强度独立复核未发现高等级或中等级问题，确认项目事务、项目目录
+  协调、Registry 持久化和布局转换状态机均未进入本批修改范围。
 
 ### 阶段 6 至阶段 8
 

@@ -10,6 +10,14 @@ import type {
   ParsedDependency,
 } from '../../types/index.js';
 import type { DownloadResult, DownloadOptions } from '../codepac.js';
+import type {
+  AbsorbLocalResult,
+  AbsorbProgressOptions,
+  AbsorbResult,
+  NestedAbsorbInfo,
+} from '../store.js';
+import type { GeneralImportResult } from '../store-import.js';
+import type { IntegrityVersionState } from '../store-integrity.js';
 
 export interface LinkProjectPlan {
   projectRoot: string;
@@ -77,7 +85,8 @@ export type LinkDownloadPurpose =
   | 'platform-repair';
 export type LinkDownloadStage =
   | 'layout-expansion' | 'link-new' | 'missing-batch' | 'supplement'
-  | 'nested-general-supplement' | 'nested-missing' | 'integrity-repair';
+  | 'nested-supplement' | 'nested-general-supplement' | 'nested-missing'
+  | 'integrity-repair';
 
 export interface LinkDownloadRequest {
   requestId: string;
@@ -129,3 +138,104 @@ export interface LinkDownloadFailedOutcome {
 }
 
 export type LinkDownloadOutcome = LinkDownloadCompletedOutcome | LinkDownloadFailedOutcome;
+
+export type LinkStoreStage =
+  | 'top-level-existing'
+  | 'top-level-local'
+  | 'link-new'
+  | 'missing-batch'
+  | 'supplement'
+  | 'nested-supplement'
+  | 'nested-existing'
+  | 'nested-local'
+  | 'nested-general-supplement'
+  | 'nested-missing';
+
+export interface LinkStoreIdentity {
+  /** 同一次 Store 检查或导入的日志关联标识；未传入时由阶段与库身份生成。 */
+  requestId?: string;
+  stage: LinkStoreStage;
+  libName: string;
+  commit: string;
+  branch?: string;
+  url?: string;
+  requestedPlatforms?: string[];
+  sparse?: ParsedDependency['sparse'];
+  vars?: Record<string, string>;
+  allowLegacyIntegrityUpgrade?: boolean;
+  verifyIntegrity?: boolean;
+}
+
+export interface LinkStoreInspection extends LinkStoreIdentity {
+  physicalPlatforms: string[];
+  /** `_shared` 目录本身存在；其中可能仅包含用于提交身份核对的隐藏元数据。 */
+  hasSharedDirectory: boolean;
+  /** `_shared` 含可参与 General 或共享业务链接的递归可见内容。 */
+  hasSharedContent: boolean;
+  layout: 'general' | 'platforms' | 'shared-only' | 'empty';
+  registeredPlatforms: string[];
+  missingStorePlatforms: string[];
+  missingLibraryPlatforms: string[];
+  integrityStates: Record<string, IntegrityVersionState | 'unregistered'>;
+  actualExisting: string[];
+  registeredMissing: string[];
+  satisfiedRequested: string[];
+  missingRequested: string[];
+  validPlatforms: string[];
+  corruptedPlatforms: string[];
+  legacyPlatforms: string[];
+  repairRequiredPlatforms: string[];
+}
+
+export interface LinkStoreVerification {
+  valid: string[];
+  corrupted: string[];
+  repairRequired: string[];
+  legacy: string[];
+}
+
+export interface LinkStoreBackfillRequest extends LinkStoreIdentity {
+  platforms: string[];
+  isGeneral: boolean;
+  allowLegacyIntegrityUpgrade?: boolean;
+}
+
+interface LinkStoreApplyBase extends LinkStoreIdentity, AbsorbProgressOptions {
+  libDir: string;
+  sourceKind: 'download' | 'local';
+  allowLegacyIntegrityUpgrade?: boolean;
+  replaceIntegrityTargets?: string[];
+}
+
+export interface LinkStoreGeneralApplyRequest extends LinkStoreApplyBase {
+  mode: 'general';
+}
+
+export interface LinkStorePlatformApplyRequest extends LinkStoreApplyBase {
+  mode: 'platforms';
+  platforms: string[];
+}
+
+export interface LinkStoreAutoApplyRequest extends LinkStoreApplyBase {
+  mode: 'auto';
+}
+
+export type LinkStoreApplyRequest =
+  | LinkStoreGeneralApplyRequest
+  | LinkStorePlatformApplyRequest
+  | LinkStoreAutoApplyRequest;
+
+export interface LinkStoreGeneralApplyResult extends GeneralImportResult {
+  layout: 'general';
+  platforms: ['general'];
+}
+
+export interface LinkStorePlatformApplyResult extends AbsorbResult {
+  layout: 'platforms';
+  platforms: string[];
+}
+
+export interface LinkStoreAutoApplyResult extends AbsorbLocalResult {
+  layout: 'general' | 'platforms';
+  nestedLibraries: NestedAbsorbInfo[];
+}
