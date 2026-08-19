@@ -80,9 +80,6 @@ import pLimit from 'p-limit';
 import { CommandFailure, EXIT_CODES, toCommandFailure } from '../utils/exit-codes.js';
 import {
   assertPathOutsideStore,
-  inspectGeneralProjectDirectory,
-  inspectMaterializedStoreReference,
-  inspectPlatformProjectDirectory,
   prepareWritableDirectory,
 } from '../core/store-write-protection.js';
 import { LinkPlanningService } from '../core/link/planning-service.js';
@@ -103,7 +100,15 @@ import {
   assertLinkStoreRegistered,
   LinkStoreCoordinator,
 } from '../core/link/store-coordinator.js';
+import {
+  classifyLinkStatus,
+  LinkProjectCoordinator,
+  resolveLinkedDependencyPlatforms,
+} from '../core/link/project-coordinator.js';
 import { recoverCancelledLink } from '../core/link/cancellation-coordinator.js';
+
+// 阶段七再统一整理历史测试入口；阶段五仅迁移实现归属。
+export { classifyLinkStatus, resolveLinkedPlatforms } from '../core/link/project-coordinator.js';
 
 /**
  * 创建 link 命令
@@ -220,6 +225,7 @@ interface LinkScopeParams {
   scanExtraPlatforms: boolean;
   registry: ReturnType<typeof getRegistry>;
   tx: Transaction;
+  projectCoordinator: LinkProjectCoordinator;
   projectRoot: string;
   storePath: string;
   download: boolean;
@@ -302,50 +308,6 @@ function addImplicitStoreReference(
   entry.storeKeys.add(storeKey);
 }
 
-function errorCauseHasCode(errorValue: unknown, codes: Set<string>): boolean {
-  let current: unknown = errorValue;
-  while (current instanceof Error) {
-    const code = (current as NodeJS.ErrnoException).code;
-    if (code && codes.has(code)) return true;
-    current = current.cause;
-  }
-  return false;
-}
-
-function errorCauseCode(errorValue: unknown): string | undefined {
-  let current: unknown = errorValue;
-  while (current instanceof Error) {
-    const code = (current as NodeJS.ErrnoException).code;
-    if (code) return code;
-    current = current.cause;
-  }
-  return undefined;
-}
-
-function classifyLinkedReferenceFailure(errorValue: unknown): {
-  code?: string;
-  classification: 'permission-error' | 'io-error' | 'program-error';
-  exitCode: number;
-} {
-  const code = errorCauseCode(errorValue);
-  if (code === 'EACCES' || code === 'EPERM') {
-    return { code, classification: 'permission-error', exitCode: EXIT_CODES.NOPERM };
-  }
-  if (code === 'EIO') {
-    return { code, classification: 'io-error', exitCode: EXIT_CODES.IOERR };
-  }
-  return { code, classification: 'program-error', exitCode: EXIT_CODES.SOFTWARE };
-}
-
-function linkedReferenceCommandFailure(message: string, cause: unknown): CommandFailure {
-  const classification = classifyLinkedReferenceFailure(cause);
-  return new CommandFailure({
-    exitCode: classification.exitCode,
-    message,
-    cause,
-  });
-}
-
 async function retainExistingLinkedDependencies(
   project: ProjectInfo | undefined,
   currentDependencies: DependencyRef[],
@@ -401,11 +363,12 @@ async function retainExistingLinkedDependencies(
       );
     } catch (err) {
       if (!(err instanceof StaleLinkedDependencyError)) {
-        const failure = classifyLinkedReferenceFailure(err);
+        const failure = toCommandFailure(err);
         debug(
           `[link-registry] 现有依赖核对异常，停止登记提交: lib=${template.libName}, ` +
           `commit=${template.commit}, local=${localPath}, ` +
-          `classification=${failure.classification}, code=${failure.code ?? 'none'}, ` +
+          `classification=command-failure, ` +
+          `code=${(err as NodeJS.ErrnoException).code ?? 'none'}, ` +
           `finalExitCode=${failure.exitCode}, detail=${(err as Error).message}, ` +
           'action=abort-project-registry-commit'
         );
@@ -1000,14 +963,6 @@ interface MigratedPlatformProjectLayout {
   requiredPlatforms: string[];
 }
 
-interface PreparedGeneralProjectTarget {
-  target: string;
-  projectHash: string;
-  linkedPath: string;
-  action: 'retain-managed-copy' | 'create-managed-copy';
-  inputState: string;
-}
-
 function referenceOwnerKey(
   owner: NonNullable<ImplicitStoreReference['owner']> | undefined
 ): string {
@@ -1155,6 +1110,7 @@ async function applyPendingGeneralLayoutConversions(
   queue: GeneralLayoutConversionQueue,
   registry: ReturnType<typeof getRegistry>,
   tx: Transaction,
+  projectCoordinator: LinkProjectCoordinator,
   currentProjectHash: string,
   currentProjectPath: string,
   currentDependencies: DependencyRef[],
@@ -1245,18 +1201,28 @@ async function applyPendingGeneralLayoutConversions(
     nextCurrentDependencies = currentDraft.project.dependencies;
     nextCurrentImplicitReferences = currentDraft.project.implicitStoreReferences ?? [];
 
-    const projectRoots = [...migratedProjects.values()].map(({ project }) => project.path);
-    await tx.allowProjectRoots([...projectRoots, currentProjectPath]);
-    const linkTargets = new Map<string, { projectHash: string; linkedPath: string }>();
+    const linkTargets = new Map<string, {
+      projectHash: string;
+      projectRoot: string;
+      linkedPath: string;
+    }>();
     for (const [projectHash, migration] of migratedProjects) {
       for (const linkedPath of migration.linkedPaths) {
         const target = resolveProjectDependencyPath(migration.project.path, linkedPath);
-        linkTargets.set(target, { projectHash, linkedPath });
+        linkTargets.set(target, {
+          projectHash,
+          projectRoot: migration.project.path,
+          linkedPath,
+        });
       }
     }
     for (const linkedPath of currentDraft.linkedPaths) {
       const target = resolveProjectDependencyPath(currentProjectPath, linkedPath);
-      linkTargets.set(target, { projectHash: currentProjectHash, linkedPath });
+      linkTargets.set(target, {
+        projectHash: currentProjectHash,
+        projectRoot: currentProjectPath,
+        linkedPath,
+      });
     }
 
     const sharedPath = path.join(
@@ -1269,7 +1235,6 @@ async function applyPendingGeneralLayoutConversions(
     const oldConcretePlatforms = oldEntries
       .map((entry) => entry.platform)
       .filter((platform) => platform !== GENERAL_PLATFORM && platform !== SHARED_PLATFORM);
-    const preparedTargets: PreparedGeneralProjectTarget[] = [];
     debug(
       `[link-layout] 全项目目录预检开始: lib=${dependency.libName}, ` +
       `commit=${dependency.commit}, stages=${stages.join(',')}, ` +
@@ -1277,55 +1242,23 @@ async function applyPendingGeneralLayoutConversions(
       `links=${linkTargets.size}, source=${downloadResult.libDir}, target=${sharedPath}, ` +
       'state=preflighting'
     );
-    for (const [target, context] of linkTargets) {
-      const generalInspection = await inspectGeneralProjectDirectory(target, sharedPath);
-      let inputState: string = generalInspection.state;
-      let action: PreparedGeneralProjectTarget['action'];
-      if (generalInspection.state === 'managed-copy') {
-        action = 'retain-managed-copy';
-      } else if (generalInspection.state === 'physical-directory') {
-        const platformInspection = await inspectPlatformProjectDirectory(
-          target,
-          storeCommitPath,
-          oldConcretePlatforms
-        );
-        inputState = platformInspection.state;
-        if (platformInspection.state !== 'managed-platform-container') {
-          error(
-            `[link-layout] 项目目录预检失败: project=${context.projectHash}, ` +
-            `linkedPath=${context.linkedPath}, local=${target}, generalState=${generalInspection.state}, ` +
-            `platformState=${platformInspection.state}, reason=${platformInspection.reason ?? 'unmanaged-content'}, ` +
-            'action=keep-project-and-stop'
-          );
-          throw new Error(`项目依赖路径包含未受管内容，已保留并停止 Store 布局转换: ${target}`);
-        }
-        action = 'create-managed-copy';
-      } else if (generalInspection.state === 'other-node') {
-        error(
-          `[link-layout] 项目目录预检失败: project=${context.projectHash}, ` +
-          `linkedPath=${context.linkedPath}, local=${target}, state=${generalInspection.state}, ` +
-          'reason=ordinary-file, action=keep-project-and-stop'
-        );
-        throw new Error(`项目依赖路径包含未受管内容，已保留并停止 Store 布局转换: ${target}`);
-      } else {
-        action = 'create-managed-copy';
-      }
-      preparedTargets.push({ target, ...context, action, inputState });
-      debug(
-        `[link-layout] 项目目录预检完成: project=${context.projectHash}, ` +
-        `linkedPath=${context.linkedPath}, local=${target}, source=${sharedPath}, ` +
-        `inputState=${inputState}, action=${action}`
-      );
-    }
-    for (const target of preparedTargets) {
-      if (target.action === 'retain-managed-copy') continue;
-      await tx.preparePathReplacement(target.target, sharedPath);
-      debug(
-        `[link-layout] 项目目录备份完成: project=${target.projectHash}, ` +
-        `linkedPath=${target.linkedPath}, local=${target.target}, inputState=${target.inputState}, ` +
-        `transaction=${tx.id}, state=backed-up`
-      );
-    }
+    const preparedTargets = await projectCoordinator.prepareBatch({
+      requestId: `platform-to-general:${dependency.libName}@${dependency.commit}`,
+      stage: 'platform-to-general-layout-conversion',
+      direction: 'platform-to-general',
+      targets: [...linkTargets].map(([targetPath, context]) => ({
+        direction: 'platform-to-general' as const,
+        libName: dependency.libName,
+        commit: dependency.commit,
+        projectRoot: context.projectRoot,
+        projectHash: context.projectHash,
+        linkedPath: context.linkedPath,
+        targetPath,
+        storeCommitPath,
+        expectedSharedPath: sharedPath,
+        oldPlatforms: oldConcretePlatforms,
+      })),
+    });
     for (const [projectHash, migration] of migratedProjects) {
       registry.updateProject(projectHash, migration.project);
     }
@@ -1351,15 +1284,10 @@ async function applyPendingGeneralLayoutConversions(
       );
     completedConversions.push(conversion);
 
-    for (const target of preparedTargets) {
-      if (target.action === 'retain-managed-copy') continue;
-      await linker.linkGeneral(target.target, conversion.sharedPath);
-      debug(
-        `[link-layout] 项目副本创建完成: project=${target.projectHash}, ` +
-        `linkedPath=${target.linkedPath}, local=${target.target}, source=${conversion.sharedPath}, ` +
-        `inputState=${target.inputState}, output=managed-copy`
-      );
-    }
+    await projectCoordinator.applyPreparedBatch({
+      prepared: preparedTargets,
+      sourcePath: conversion.sharedPath,
+    });
 
     const importedNestedKeys = nestedStoreKeys(registry, conversion.nestedLibraries);
     for (const [projectHash, migration] of migratedProjects) {
@@ -1610,6 +1538,7 @@ async function applyPendingPlatformLayoutConversions(
   queue: PlatformLayoutConversionQueue,
   registry: ReturnType<typeof getRegistry>,
   tx: Transaction,
+  projectCoordinator: LinkProjectCoordinator,
   currentProjectHash: string,
   currentProject: ProjectInfo,
   storePath: string,
@@ -1754,15 +1683,18 @@ async function applyPendingPlatformLayoutConversions(
       SHARED_PLATFORM
     );
     const storeCommitPath = path.dirname(oldSharedPath);
-    await tx.allowProjectRoots([
-      ...[...migrations.values()].map((migration) => migration.project.path),
-      nextCurrentProject.path,
-    ]);
-    const projectTargets = new Map<string, { projectHash: string; platforms: string[] }>();
+    const projectTargets = new Map<string, {
+      projectHash: string;
+      projectRoot: string;
+      linkedPath: string;
+      platforms: string[];
+    }>();
     for (const [projectHash, migration] of migrations) {
       for (const [linkedPath, platforms] of migration.linkTargets) {
         projectTargets.set(resolveProjectDependencyPath(migration.project.path, linkedPath), {
           projectHash,
+          projectRoot: migration.project.path,
+          linkedPath,
           platforms,
         });
       }
@@ -1770,6 +1702,8 @@ async function applyPendingPlatformLayoutConversions(
     for (const [linkedPath, platforms] of currentMigration.linkTargets) {
       projectTargets.set(resolveProjectDependencyPath(nextCurrentProject.path, linkedPath), {
         projectHash: currentProjectHash,
+        projectRoot: nextCurrentProject.path,
+        linkedPath,
         platforms,
       });
     }
@@ -1780,26 +1714,22 @@ async function applyPendingPlatformLayoutConversions(
       `projects=${[...migrations.keys()].join(',') || 'none'}, links=${projectTargets.size}, ` +
       `source=${request.downloadResult.libDir}, platforms=${requiredPlatforms.join(',')}`
     );
-    for (const [target, context] of projectTargets) {
-      const inspection = await inspectGeneralProjectDirectory(target, oldSharedPath);
-      if (
-        inspection.state !== 'managed-copy' &&
-        inspection.state !== 'legacy-store-link' &&
-        inspection.state !== 'missing'
-      ) {
-        error(
-          `[link-platform-layout] 项目目录预检失败: project=${context.projectHash}, ` +
-          `local=${target}, state=${inspection.state}, ` +
-          `actualSource=${inspection.actualSourcePath ?? 'none'}, action=keep-general-and-stop`
-        );
-        throw new Error(`项目依赖路径包含未受管内容，已保留并停止平台布局转换: ${target}`);
-      }
-      await tx.preparePathReplacement(target, oldSharedPath);
-      debug(
-        `[link-platform-layout] 项目目录备份完成: project=${context.projectHash}, ` +
-        `local=${target}, inputState=${inspection.state}, transaction=${tx.id}`
-      );
-    }
+    const preparedTargets = await projectCoordinator.prepareBatch({
+      requestId: `general-to-platform:${request.dependency.libName}@${request.dependency.commit}`,
+      stage: 'general-to-platform-layout-conversion',
+      direction: 'general-to-platform',
+      targets: [...projectTargets].map(([targetPath, context]) => ({
+        direction: 'general-to-platform' as const,
+        libName: request.dependency.libName,
+        commit: request.dependency.commit,
+        projectRoot: context.projectRoot,
+        projectHash: context.projectHash,
+        linkedPath: context.linkedPath,
+        targetPath,
+        oldSharedPath,
+        platforms: context.platforms,
+      })),
+    });
 
     for (const [projectHash, migration] of migrations) {
       registry.updateProject(projectHash, migration.project);
@@ -1822,13 +1752,10 @@ async function applyPendingPlatformLayoutConversions(
       }, [...migrations.keys()]);
     completedConversions.push(conversion);
 
-    for (const [target, context] of projectTargets) {
-      await linker.linkLib(target, storeCommitPath, context.platforms);
-      debug(
-        `[link-platform-layout] 项目平台链接创建完成: project=${context.projectHash}, ` +
-        `local=${target}, platforms=${context.platforms.join(',')}, output=managed-platform-container`
-      );
-    }
+    await projectCoordinator.applyPreparedBatch({
+      prepared: preparedTargets,
+      sourcePath: storeCommitPath,
+    });
 
     const importedNestedKeys = nestedStoreKeys(registry, conversion.nestedLibraries);
     for (const [projectHash, migration] of migrations) {
@@ -2480,56 +2407,6 @@ function buildSubmoduleOptionalConfigState(
   return Object.keys(state).length > 0 ? state : undefined;
 }
 
-async function linkPlatformDirectory(
-  tx: Transaction,
-  localPath: string,
-  storeCommitPath: string,
-  platforms: string[]
-): Promise<void> {
-  await tx.preparePathReplacement(localPath, storeCommitPath);
-  await linker.linkLib(localPath, storeCommitPath, platforms);
-}
-
-async function linkGeneralDirectory(
-  tx: Transaction,
-  localPath: string,
-  storeSharedPath: string,
-  options: { replaceAbsorbedDirectory?: boolean } = {}
-): Promise<void> {
-  const inspection = await inspectGeneralProjectDirectory(localPath, storeSharedPath);
-  debug(
-    `[link-general] 项目目录准备: transaction=${tx.id}, local=${localPath}, ` +
-      `source=${storeSharedPath}, state=${inspection.state}, ` +
-      `actualSource=${inspection.actualSourcePath ?? 'none'}`
-  );
-  if (inspection.state === 'managed-copy') {
-    debug(
-      `[link-general] 项目目录保持不变: transaction=${tx.id}, local=${localPath}, ` +
-        `source=${storeSharedPath}, output=managed-copy`
-    );
-    return;
-  }
-  if (
-    (inspection.state === 'physical-directory' || inspection.state === 'other-node') &&
-    !options.replaceAbsorbedDirectory
-  ) {
-    error(
-      `[link-general] 项目目录冲突: transaction=${tx.id}, local=${localPath}, ` +
-        `source=${storeSharedPath}, state=${inspection.state}, action=keep-and-stop`
-    );
-    throw new Error(`项目依赖路径包含未受管内容，已保留并停止 General 链接: ${localPath}`);
-  }
-  if (inspection.state === 'other-node') {
-    throw new Error(`本地吸收结果不是目录，拒绝创建 General 项目副本: ${localPath}`);
-  }
-  await tx.preparePathReplacement(localPath, storeSharedPath);
-  await linker.linkGeneral(localPath, storeSharedPath);
-  debug(
-    `[link-general] 项目目录创建完成: transaction=${tx.id}, local=${localPath}, ` +
-      `source=${storeSharedPath}, previousState=${inspection.state}, output=managed-copy`
-  );
-}
-
 /**
  * 单个 scope（主项目或 submodule）的链接处理
  *
@@ -2539,7 +2416,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
   const {
     scopeName, configPath, platforms,
     scanExtraPlatforms,
-    registry, tx, projectRoot, storePath,
+    registry, tx, projectCoordinator, projectRoot, storePath,
     download, dryRun, yes, concurrency,
     gitLightweightDownload,
     optionalConfigs,
@@ -2926,7 +2803,18 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
           );
           if (linkedSupplementedPlatforms.length > 0) {
             const linkedCommitPath = path.join(storePath, dependency.libName, dependency.commit);
-            await linkPlatformDirectory(tx, localPath, linkedCommitPath, linkedExisting);
+            await projectCoordinator.apply({
+              requestId: `top-level-existing:${dependency.libName}@${dependency.commit}:${localPath}`,
+              stage: 'top-level-existing',
+              libName: dependency.libName,
+              commit: dependency.commit,
+              projectRoot,
+              linkedPath: path.relative(projectRoot, localPath),
+              targetPath: localPath,
+              layout: 'platform',
+              storeCommitPath: linkedCommitPath,
+              platforms: linkedExisting,
+            });
             success(
               `${dependency.libName} (${dependency.commit.slice(0, 7)}) - ` +
               `已补充平台 [${linkedSupplementedPlatforms.join(', ')}]`
@@ -2978,7 +2866,17 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
               true,
               'top-level-existing'
             );
-            await linkGeneralDirectory(tx, localPath, sharedPath);
+            await projectCoordinator.apply({
+              requestId: `top-level-relink:${dependency.libName}@${dependency.commit}:${localPath}`,
+              stage: 'top-level-existing',
+              libName: dependency.libName,
+              commit: dependency.commit,
+              projectRoot,
+              linkedPath: path.relative(projectRoot, localPath),
+              targetPath: localPath,
+              layout: 'general',
+              storeSharedPath: sharedPath,
+            });
             generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
             success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - General 库，重建链接`);
           } else {
@@ -3037,7 +2935,18 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
               false,
               'top-level-existing'
             );
-            await linkPlatformDirectory(tx, localPath, relinkCommitPath, relinkExisting);
+            await projectCoordinator.apply({
+              requestId: `top-level-relink:${dependency.libName}@${dependency.commit}:${localPath}`,
+              stage: 'top-level-existing',
+              libName: dependency.libName,
+              commit: dependency.commit,
+              projectRoot,
+              linkedPath: path.relative(projectRoot, localPath),
+              targetPath: localPath,
+              layout: 'platform',
+              storeCommitPath: relinkCommitPath,
+              platforms: relinkExisting,
+            });
 
             if (relinkSupplementResult.downloaded.length > 0) {
               success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - 重建链接并补充平台 [${relinkExisting.join(', ')}]`);
@@ -3089,7 +2998,17 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
               true,
               'top-level-existing'
             );
-            await linkGeneralDirectory(tx, localPath, sharedPath);
+            await projectCoordinator.apply({
+              requestId: `top-level-replace:${dependency.libName}@${dependency.commit}:${localPath}`,
+              stage: 'top-level-existing',
+              libName: dependency.libName,
+              commit: dependency.commit,
+              projectRoot,
+              linkedPath: path.relative(projectRoot, localPath),
+              targetPath: localPath,
+              layout: 'general',
+              storeSharedPath: sharedPath,
+            });
             savedBytes += replaceSize;
             generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
             success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - General 库，创建链接`);
@@ -3149,7 +3068,18 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
               false,
               'top-level-existing'
             );
-            await linkPlatformDirectory(tx, localPath, replaceCommitPath, replaceExisting);
+            await projectCoordinator.apply({
+              requestId: `top-level-replace:${dependency.libName}@${dependency.commit}:${localPath}`,
+              stage: 'top-level-existing',
+              libName: dependency.libName,
+              commit: dependency.commit,
+              projectRoot,
+              linkedPath: path.relative(projectRoot, localPath),
+              targetPath: localPath,
+              layout: 'platform',
+              storeCommitPath: replaceCommitPath,
+              platforms: replaceExisting,
+            });
             savedBytes += replaceSize;
 
             if (replaceSupplementResult.downloaded.length > 0) {
@@ -3302,7 +3232,18 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
               false,
               'top-level-local'
             );
-            await linkPlatformDirectory(tx, localPath, storeCommitPath, absorbLinkPlatforms);
+            await projectCoordinator.apply({
+              requestId: `top-level-local:${dependency.libName}@${dependency.commit}:${localPath}`,
+              stage: 'top-level-local',
+              libName: dependency.libName,
+              commit: dependency.commit,
+              projectRoot,
+              linkedPath: path.relative(projectRoot, localPath),
+              targetPath: localPath,
+              layout: 'platform',
+              storeCommitPath,
+              platforms: absorbLinkPlatforms,
+            });
 
             if (absorbSupplementResult.downloaded.length > 0) {
               hint(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - 本地已有，移入 Store 并补充平台 [${absorbLinkPlatforms.join(', ')}]`);
@@ -3320,8 +3261,17 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
               true,
               'top-level-local'
             );
-            await linkGeneralDirectory(tx, localPath, sharedPath, {
-              replaceAbsorbedDirectory: true,
+            await projectCoordinator.apply({
+              requestId: `top-level-local:${dependency.libName}@${dependency.commit}:${localPath}`,
+              stage: 'top-level-local',
+              libName: dependency.libName,
+              commit: dependency.commit,
+              projectRoot,
+              linkedPath: path.relative(projectRoot, localPath),
+              targetPath: localPath,
+              layout: 'general',
+              storeSharedPath: sharedPath,
+              replacementAuthorization: 'verified-local-absorb',
             });
             generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
             hint(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - General 库，项目副本已创建`);
@@ -3505,7 +3455,17 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
               true,
               'link-new'
             );
-            await linkGeneralDirectory(tx, localPath, sharedPath);
+            await projectCoordinator.apply({
+              requestId: `link-new:${dependency.libName}@${dependency.commit}:${localPath}`,
+              stage: 'link-new',
+              libName: dependency.libName,
+              commit: dependency.commit,
+              projectRoot,
+              linkedPath: path.relative(projectRoot, localPath),
+              targetPath: localPath,
+              layout: 'general',
+              storeSharedPath: sharedPath,
+            });
             generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
             if (isRepairingGeneral) {
               warn(`${dependency.libName} ${GENERAL_PLATFORM} 本地缓存不完整，已重新下载`);
@@ -3534,7 +3494,18 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
               false,
               'link-new'
             );
-            await linkPlatformDirectory(tx, localPath, linkNewCommitPath, linkNewExisting);
+            await projectCoordinator.apply({
+              requestId: `link-new:${dependency.libName}@${dependency.commit}:${localPath}`,
+              stage: 'link-new',
+              libName: dependency.libName,
+              commit: dependency.commit,
+              projectRoot,
+              linkedPath: path.relative(projectRoot, localPath),
+              targetPath: localPath,
+              layout: 'platform',
+              storeCommitPath: linkNewCommitPath,
+              platforms: linkNewExisting,
+            });
             success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - 创建链接 [${linkNewExisting.join(', ')}]`);
           }
           break;
@@ -3558,11 +3529,15 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
         `[link-registry] 本地平台清理准备: lib=${dependency.libName}, commit=${dependency.commit}, ` +
         `requested=${finalLinkPlatforms.join(',')}, desired=${desiredLocalPlatforms.join(',')}, local=${localPath}`
       );
-      await linker.cleanupLocalExtraPlatforms(
-        localPath,
-        desiredLocalPlatforms,
-        (entryPath) => tx.preparePathReplacement(entryPath, 'extra-platform-cleanup')
-      );
+      await projectCoordinator.cleanupExtraPlatforms({
+        requestId: `top-level-extra-platforms:${dependency.libName}@${dependency.commit}:${localPath}`,
+        stage: 'top-level-extra-platform-cleanup',
+        libName: dependency.libName,
+        commit: dependency.commit,
+        projectRoot,
+        targetPath: localPath,
+        desiredPlatforms: desiredLocalPlatforms,
+      });
       await tx.save();
     }
 
@@ -3621,7 +3596,15 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
                 pLog.warn(
                   `${dependency.libName} 请求平台 [${platforms.join(', ')}] 均已按规则跳过，没有可链接产物`
                 );
-                if (await linker.cleanupEmptyLocalDirectory(localPath)) {
+                if (await projectCoordinator.cleanupEmptyDirectory({
+                  requestId: `missing-empty:${dependency.libName}@${dependency.commit}:${localPath}`,
+                  stage: 'missing-batch',
+                  libName: dependency.libName,
+                  commit: dependency.commit,
+                  projectRoot,
+                  targetPath: localPath,
+                  reason: 'missing-no-requested-platforms',
+                })) {
                   pLog.warn(`${dependency.libName} 已清理历史遗留的空本地目录`);
                 }
                 return {
@@ -3669,7 +3652,15 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
                   pLog.warn(
                     `${dependency.libName} 请求平台 [${requestedPlatforms.join(', ')}] 在 Store 中没有可链接产物，已拒绝创建空目录`
                   );
-                  if (await linker.cleanupEmptyLocalDirectory(localPath)) {
+                  if (await projectCoordinator.cleanupEmptyDirectory({
+                    requestId: `missing-empty:${dependency.libName}@${dependency.commit}:${localPath}`,
+                    stage: 'missing-batch',
+                    libName: dependency.libName,
+                    commit: dependency.commit,
+                    projectRoot,
+                    targetPath: localPath,
+                    reason: 'missing-no-store-platforms',
+                  })) {
                     pLog.warn(`${dependency.libName} 已清理历史遗留的空本地目录`);
                   }
                   return {
@@ -3688,7 +3679,18 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
                   false,
                   'missing-batch'
                 );
-                await linkPlatformDirectory(tx, localPath, storeCommitPath, existing);
+                await projectCoordinator.apply({
+                  requestId: `missing-existing:${dependency.libName}@${dependency.commit}:${localPath}`,
+                  stage: 'missing-batch',
+                  libName: dependency.libName,
+                  commit: dependency.commit,
+                  projectRoot,
+                  linkedPath: path.relative(projectRoot, localPath),
+                  targetPath: localPath,
+                  layout: 'platform',
+                  storeCommitPath,
+                  platforms: existing,
+                });
                 pLog.success(`${dependency.libName} (${dependency.commit.slice(0, 7)}) - 链接完成 [${existing.join(', ')}]`);
                 linkedMissingDependencyKeys.add(
                   dependencyIdentityKey(dependency, localPath)
@@ -3706,7 +3708,15 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
                 if (knownUnavailable.length > 0) {
                   pLog.warn(`${dependency.libName} 平台 [${knownUnavailable.join(', ')}] 已按规则跳过`);
                 }
-                if (await linker.cleanupEmptyLocalDirectory(localPath)) {
+                if (await projectCoordinator.cleanupEmptyDirectory({
+                  requestId: `missing-empty:${dependency.libName}@${dependency.commit}:${localPath}`,
+                  stage: 'missing-batch',
+                  libName: dependency.libName,
+                  commit: dependency.commit,
+                  projectRoot,
+                  targetPath: localPath,
+                  reason: 'missing-no-download-targets',
+                })) {
                   pLog.warn(`${dependency.libName} 已清理历史遗留的空本地目录`);
                 }
                 return { success: false, name: dependency.libName, skipped: true, skippedPlatforms: missing, unsupported: true };
@@ -3787,12 +3797,18 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
                       false,
                       'missing-batch'
                     );
-                    await linkPlatformDirectory(
-                      tx,
-                      localPath,
+                    await projectCoordinator.apply({
+                      requestId: `missing-layout-pending:${dependency.libName}@${dependency.commit}:${localPath}`,
+                      stage: 'missing-batch',
+                      libName: dependency.libName,
+                      commit: dependency.commit,
+                      projectRoot,
+                      linkedPath: path.relative(projectRoot, localPath),
+                      targetPath: localPath,
+                      layout: 'platform',
                       storeCommitPath,
-                      compatibility.platforms
-                    );
+                      platforms: compatibility.platforms,
+                    });
                     pLog.warn(
                       `${dependency.libName} 已确认属于 General，` +
                       `将在依赖处理完成后统一修复旧平台链接 [${compatibility.platforms.join(', ')}]`
@@ -3831,7 +3847,17 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
                     'missing-batch'
                   );
                   const sharedPath = path.join(storeCommitPath, '_shared');
-                  await linkGeneralDirectory(tx, localPath, sharedPath);
+                  await projectCoordinator.apply({
+                    requestId: `missing-general:${dependency.libName}@${dependency.commit}:${localPath}`,
+                    stage: 'missing-batch',
+                    libName: dependency.libName,
+                    commit: dependency.commit,
+                    projectRoot,
+                    linkedPath: path.relative(projectRoot, localPath),
+                    targetPath: localPath,
+                    layout: 'general',
+                    storeSharedPath: sharedPath,
+                  });
                   generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
                   if (isRepairingGeneral) {
                     pLog.warn(`${dependency.libName} ${GENERAL_PLATFORM} 本地缓存不完整，已重新下载`);
@@ -3915,7 +3941,15 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
                   pLog.warn(
                     `${dependency.libName} 下载后没有生成请求平台 [${requestedPlatforms.join(', ')}] 的可链接产物，已拒绝创建空目录`
                   );
-                  if (await linker.cleanupEmptyLocalDirectory(localPath)) {
+                  if (await projectCoordinator.cleanupEmptyDirectory({
+                    requestId: `missing-empty:${dependency.libName}@${dependency.commit}:${localPath}`,
+                    stage: 'missing-batch',
+                    libName: dependency.libName,
+                    commit: dependency.commit,
+                    projectRoot,
+                    targetPath: localPath,
+                    reason: 'missing-download-produced-no-platforms',
+                  })) {
                     pLog.warn(`${dependency.libName} 已清理历史遗留的空本地目录`);
                   }
                   return {
@@ -3934,7 +3968,18 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
                   false,
                   'missing-batch'
                 );
-                await linkPlatformDirectory(tx, localPath, storeCommitPath, linkPlatforms);
+                await projectCoordinator.apply({
+                  requestId: `missing-platform:${dependency.libName}@${dependency.commit}:${localPath}`,
+                  stage: 'missing-batch',
+                  libName: dependency.libName,
+                  commit: dependency.commit,
+                  projectRoot,
+                  linkedPath: path.relative(projectRoot, localPath),
+                  targetPath: localPath,
+                  layout: 'platform',
+                  storeCommitPath,
+                  platforms: linkPlatforms,
+                });
 
                 const notLinkedPlatforms = resolveRequestedPlatformsByActual(
                   requestedPlatforms,
@@ -4066,7 +4111,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
 
       for (const action of actions) {
         await processAction(action, nestedContext, new Set(), {
-          tx, registry, projectRoot, storePath, dryRun, download, yes,
+          tx, projectCoordinator, registry, projectRoot, storePath, dryRun, download, yes,
           gitLightweightDownload, skipActions: new Set(params.skipActions ?? []),
           scope, generalDependencyKeys, implicitStoreReferences, downloadedLibs, nestedLinkedDeps,
           generalLayoutConversions,
@@ -4545,6 +4590,7 @@ async function executeLinkProjectFlow(
   }
   const projectHash = registry.hashPath(finalPath);
   const tx = new Transaction(finalPath, storePath);
+  const projectCoordinator = new LinkProjectCoordinator(tx);
   if (!options.dryRun) {
     reportTrace('start-project-transaction', 'begin-project-transaction', finalPath);
     await tx.begin();
@@ -4653,7 +4699,7 @@ async function executeLinkProjectFlow(
       platforms,
       finalLinkPlatforms: platforms,
       scanExtraPlatforms: true,
-      registry, tx,
+      registry, tx, projectCoordinator,
       projectRoot: finalPath,
       storePath,
       download: options.download,
@@ -4690,7 +4736,7 @@ async function executeLinkProjectFlow(
           platforms,
           finalLinkPlatforms,
           scanExtraPlatforms: false,
-          registry, tx,
+          registry, tx, projectCoordinator,
           projectRoot: finalPath,
           storePath,
           download: options.download,
@@ -4724,7 +4770,7 @@ async function executeLinkProjectFlow(
         platforms,
         finalLinkPlatforms,
         scanExtraPlatforms: false,
-        registry, tx,
+        registry, tx, projectCoordinator,
         projectRoot: finalPath,
         storePath,
         download: options.download,
@@ -4799,6 +4845,7 @@ async function executeLinkProjectFlow(
       generalLayoutConversions,
       registry,
       tx,
+      projectCoordinator,
       projectHash,
       finalPath,
       allLinkedDeps,
@@ -4820,6 +4867,7 @@ async function executeLinkProjectFlow(
       platformLayoutConversions,
       registry,
       tx,
+      projectCoordinator,
       projectHash,
       {
         path: finalPath,
@@ -5161,145 +5209,6 @@ function hintStoreRepairCommand(err: Error): void {
   hint('请运行 `td check --fix` 清理损坏的 Store 条目后再重试。');
 }
 
-interface LinkedPlatformResolutionInput {
-  libName: string;
-  commit: string;
-  localPath: string;
-  storeCommitPath: string;
-}
-
-/**
- * 项目引用登记以当前项目中的真实链接为准。任何无法证明的目录形态都会终止项目事务，
- * 避免根据请求平台写入推测的 dependency 和 Store usedBy。
- */
-export async function resolveLinkedPlatforms(
-  input: LinkedPlatformResolutionInput
-): Promise<string[]> {
-  const { libName, commit, localPath, storeCommitPath } = input;
-  debug(
-    `[link-registry] 真实平台核对开始: lib=${libName}, commit=${commit}, local=${localPath}, store=${storeCommitPath}`
-  );
-  try {
-    const stat = await fs.lstat(localPath);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      throw new StaleLinkedDependencyError(
-        `项目库应为包含平台链接的物理目录: isDirectory=${stat.isDirectory()}, isSymbolicLink=${stat.isSymbolicLink()}`
-      );
-    }
-    const entries = await fs.readdir(localPath, { withFileTypes: true });
-    const linkedPlatforms: string[] = [];
-    for (const entry of entries) {
-      if (!KNOWN_PLATFORM_VALUES.includes(entry.name)) continue;
-      const entryPath = path.join(localPath, entry.name);
-      if (!entry.isSymbolicLink()) {
-        throw new StaleLinkedDependencyError(
-          `平台项不是符号链接: platform=${entry.name}, path=${entryPath}`
-        );
-      }
-      const rawTarget = await fs.readlink(entryPath);
-      const target = path.resolve(localPath, rawTarget);
-      const expectedTarget = path.join(storeCommitPath, entry.name);
-      const expectedTargetStat = await fs.lstat(expectedTarget);
-      if (!expectedTargetStat.isDirectory() || expectedTargetStat.isSymbolicLink()) {
-        throw new StaleLinkedDependencyError(
-          `Store 平台目标不是实体目录: platform=${entry.name}, expected=${expectedTarget}, ` +
-          `isDirectory=${expectedTargetStat.isDirectory()}, ` +
-          `isSymbolicLink=${expectedTargetStat.isSymbolicLink()}`
-        );
-      }
-      if (!pathsEqual(target, expectedTarget)) {
-        throw new StaleLinkedDependencyError(
-          `平台链接目标不属于当前 Store 版本: platform=${entry.name}, path=${entryPath}, target=${target}, expected=${expectedTarget}`
-        );
-      }
-      linkedPlatforms.push(entry.name);
-      debug(
-        `[link-registry] 真实平台链接确认: lib=${libName}, commit=${commit}, ` +
-        `platform=${entry.name}, path=${entryPath}, target=${target}, ` +
-        `storeTargetState=physical-directory`
-      );
-    }
-    if (linkedPlatforms.length === 0) {
-      throw new StaleLinkedDependencyError('项目目录中没有指向当前 Store 版本的平台链接');
-    }
-    const resolved = [...new Set(linkedPlatforms)];
-    debug(
-      `[link-registry] 真实平台核对完成: lib=${libName}, commit=${commit}, platforms=${resolved.join(',')}`
-    );
-    return resolved;
-  } catch (err) {
-    const message =
-      `无法确认项目真实平台: lib=${libName}, commit=${commit}, local=${localPath}, ` +
-      `store=${storeCommitPath}, detail=${(err as Error).message}`;
-    const stale = err instanceof StaleLinkedDependencyError ||
-      errorCauseHasCode(err, new Set(['ENOENT', 'ENOTDIR']));
-    const failure = classifyLinkedReferenceFailure(err);
-    const classification = stale
-      ? 'stale-link'
-      : failure.classification;
-    debug(
-      `[link-registry] 真实平台核对未通过: ${message}, ` +
-      `classification=${classification}, code=${failure.code ?? 'none'}, ` +
-      `action=${stale ? 'let-caller-remove-previous-reference-or-stop' : 'propagate-and-stop'}`
-    );
-    if (stale) throw new StaleLinkedDependencyError(message, { cause: err });
-    throw linkedReferenceCommandFailure(message, err);
-  }
-}
-
-async function resolveLinkedDependencyPlatforms(
-  input: LinkedPlatformResolutionInput & { isGeneral: boolean }
-): Promise<string[]> {
-  if (!input.isGeneral) return resolveLinkedPlatforms(input);
-
-  const expectedTarget = path.join(input.storeCommitPath, SHARED_PLATFORM);
-  debug(
-    `[link-registry] General 链接核对开始: lib=${input.libName}, commit=${input.commit}, ` +
-    `local=${input.localPath}, expected=${expectedTarget}`
-  );
-  let status: Awaited<ReturnType<typeof linker.getPathStatus>> | 'unresolved' = 'unresolved';
-  let materializedInspection:
-    | Awaited<ReturnType<typeof inspectMaterializedStoreReference>>
-    | undefined;
-  try {
-    status = await linker.getPathStatus(input.localPath, expectedTarget);
-    materializedInspection = status === 'directory'
-      ? await inspectMaterializedStoreReference(input.localPath, expectedTarget)
-      : undefined;
-  } catch (err) {
-    const failure = classifyLinkedReferenceFailure(err);
-    debug(
-      `[link-registry] General 链接核对异常: lib=${input.libName}, commit=${input.commit}, ` +
-      `local=${input.localPath}, expected=${expectedTarget}, status=${status}, ` +
-      `classification=${failure.classification}, code=${failure.code ?? 'none'}, ` +
-      `finalExitCode=${failure.exitCode}, ` +
-      `detail=${(err as Error).message}, action=propagate-and-stop`
-    );
-    throw linkedReferenceCommandFailure(
-      `无法核对项目 General 引用: lib=${input.libName}, commit=${input.commit}, ` +
-      `local=${input.localPath}, expected=${expectedTarget}, detail=${(err as Error).message}`,
-      err
-    );
-  }
-  const materialized = materializedInspection?.state === 'managed-copy';
-  if (status !== 'linked' && !materialized) {
-    const message =
-      `无法确认项目 General 引用: lib=${input.libName}, commit=${input.commit}, ` +
-      `local=${input.localPath}, expected=${expectedTarget}, status=${status}, ` +
-      `reason=${materializedInspection?.state === 'stale' ? materializedInspection.reason : 'path-status'}`;
-    debug(
-      `[link-registry] General 链接核对未通过: ${message}, ` +
-      'classification=stale-link, action=let-caller-remove-previous-reference-or-stop'
-    );
-    throw new StaleLinkedDependencyError(message);
-  }
-  debug(
-    `[link-registry] General 链接核对完成: lib=${input.libName}, commit=${input.commit}, ` +
-    `local=${input.localPath}, status=${status}, materialized=${materialized}, platform=${GENERAL_PLATFORM}`
-  );
-  return [GENERAL_PLATFORM];
-}
-
 async function recordLinkedDependency(
   dependencies: DependencyRef[],
   dependency: Pick<DependencyRef, 'libName' | 'commit'>,
@@ -5424,75 +5333,6 @@ async function registerNestedLibraryReferences(
       .flatMap((reference) => reference.storeKeys)
       .join(',') || 'none'}`
   );
-}
-
-/**
- * 分类依赖的链接状态
- *
- * 统一检查逻辑，用于顶层 classifyDependencies 和嵌套依赖处理。
- * - General 库：检查根目录是否为指向 _shared 的正确符号链接
- * - 平台库：检查各平台子目录的符号链接状态
- */
-export async function classifyLinkStatus(
-  localPath: string,
-  storeCommitPath: string,
-  isGeneral: boolean,
-  existingPlatforms: string[],
-): Promise<'linked' | 'relink' | 'replace' | 'link_new'> {
-  if (isGeneral) {
-    const expectedTarget = path.join(storeCommitPath, '_shared');
-    const inspection = await inspectGeneralProjectDirectory(localPath, expectedTarget);
-    debug(
-      `[link-general] 项目目录分类: local=${localPath}, source=${expectedTarget}, ` +
-        `state=${inspection.state}, actualSource=${inspection.actualSourcePath ?? 'none'}`
-    );
-    switch (inspection.state) {
-      case 'managed-copy': return 'linked';
-      case 'managed-copy-other-source':
-      case 'legacy-store-link':
-      case 'foreign-link': return 'relink';
-      case 'missing': return 'link_new';
-      case 'physical-directory':
-      case 'other-node':
-        error(
-          `[link-general] 项目目录分类冲突: local=${localPath}, source=${expectedTarget}, ` +
-            `state=${inspection.state}, action=keep-and-stop`
-        );
-        throw new Error(
-          `项目依赖路径包含未受管内容，已保留并停止 General 链接: ${localPath}`
-        );
-    }
-  }
-
-  // 平台库：检查各平台子目录的链接状态
-  let allLinked = true;
-  let hasBrokenOrWrong = false;
-  let checkedCount = 0;
-
-  for (const platform of existingPlatforms) {
-    const platformLocalPath = path.join(localPath, platform);
-    const platformStorePath = path.join(storeCommitPath, platform);
-    const status = await linker.getPathStatus(platformLocalPath, platformStorePath);
-    checkedCount++;
-    if (status !== 'linked') {
-      allLinked = false;
-      if (status === 'wrong_link' || status === 'broken_link') {
-        hasBrokenOrWrong = true;
-      }
-    }
-  }
-
-  if (checkedCount > 0 && allLinked) return 'linked';
-  if (hasBrokenOrWrong) return 'relink';
-
-  // Fallback：根据根路径是否存在判断
-  try {
-    await fs.lstat(localPath);
-    return 'replace';
-  } catch (err) {
-    if (isPathMissingError(err)) return 'link_new';
-    throw err;
-  }
 }
 
 /**
@@ -6035,6 +5875,7 @@ type NestedLinkedDep = DependencyRef;
 
 interface ProcessActionOptions {
   tx: Transaction;
+  projectCoordinator: LinkProjectCoordinator;
   registry: ReturnType<typeof getRegistry>;
   projectRoot: string;  // 项目根目录，用于计算 linkedPath
   storePath: string;
@@ -6255,7 +6096,7 @@ async function resolveLocalAndAbsorb(
     url: string;
     allowLegacyIntegrityUpgrade: boolean;
     onMismatch?: (actualCommit?: string) => void | Promise<void>;
-    onDelete?: () => void | Promise<void>;
+    deleteLocalPath?: () => void | Promise<void>;
   }
 ): Promise<ResolveLocalResult> {
   const { unverifiedStrategy, dryRun, indent } = options;
@@ -6295,8 +6136,7 @@ async function resolveLocalAndAbsorb(
       );
       if (!dryRun) {
         await options.onMismatch?.(verifyResult.actualCommit);
-        await options.onDelete?.();
-        await fs.rm(localPath, { recursive: true, force: true });
+        await options.deleteLocalPath?.();
       }
       return { action: 'deleted' };
     }
@@ -6329,8 +6169,7 @@ async function resolveLocalAndAbsorb(
       } else {
         warn(`${indent}  ${libName}: 本地无 .git 目录，无法验证 commit，将重新下载`);
         if (!dryRun) {
-          await options.onDelete?.();
-          await fs.rm(localPath, { recursive: true, force: true });
+          await options.deleteLocalPath?.();
         }
         return { action: 'deleted' };
       }
@@ -6530,7 +6369,17 @@ async function linkNestedDependencies(
         branch: dep.branch,
         url: dep.url,
         allowLegacyIntegrityUpgrade,
-        onDelete: () => tx.preparePathReplacement(localPath, storeCommitPath),
+        deleteLocalPath: async () => {
+          await options.projectCoordinator.removeProjectPath({
+            requestId: `nested-local-delete:${dep.libName}@${dep.commit}:${localPath}`,
+            stage: 'nested-local',
+            libName: dep.libName,
+            commit: dep.commit,
+            projectRoot,
+            targetPath: localPath,
+            reason: storeCommitPath,
+          });
+        },
       });
 
       if (resolveResult.action === 'absorbed' && !dryRun) {
@@ -6744,7 +6593,18 @@ async function linkNestedDependencies(
           'nested-existing'
         );
         if (supplementedPlatforms.length > 0 && !dryRun) {
-          await linkPlatformDirectory(tx, localPath, storeCommitPath, linkedPlatforms);
+          await options.projectCoordinator.apply({
+            requestId: `nested-supplement:${dep.libName}@${dep.commit}:${localPath}`,
+            stage: 'nested-supplement',
+            libName: dep.libName,
+            commit: dep.commit,
+            projectRoot,
+            linkedPath: path.relative(projectRoot, localPath),
+            targetPath: localPath,
+            layout: 'platform',
+            storeCommitPath,
+            platforms: linkedPlatforms,
+          });
           success(`${indent}  ${dep.libName} - 重新链接完成 [${linkedPlatforms.join(', ')}]`);
         }
 
@@ -6759,11 +6619,15 @@ async function linkNestedDependencies(
             `[link-registry] 嵌套平台清理准备: lib=${dep.libName}, commit=${dep.commit}, ` +
             `requested=${platforms.join(',')}, desired=${desiredNestedPlatforms.join(',')}, local=${localPath}`
           );
-          await linker.cleanupLocalExtraPlatforms(
-            localPath,
-            desiredNestedPlatforms,
-            (entryPath) => tx.preparePathReplacement(entryPath, 'nested-extra-platform-cleanup')
-          );
+          await options.projectCoordinator.cleanupExtraPlatforms({
+            requestId: `nested-extra-platforms:${dep.libName}@${dep.commit}:${localPath}`,
+            stage: 'nested-extra-platform-cleanup',
+            libName: dep.libName,
+            commit: dep.commit,
+            projectRoot,
+            targetPath: localPath,
+            desiredPlatforms: desiredNestedPlatforms,
+          });
           await tx.save();
         }
         if (isGeneral) {
@@ -6808,8 +6672,19 @@ async function linkNestedDependencies(
           true,
           'nested-existing'
         );
-        await linkGeneralDirectory(tx, localPath, sharedPath, {
-          replaceAbsorbedDirectory: replaceAbsorbedGeneralDirectory,
+        await options.projectCoordinator.apply({
+          requestId: `nested-existing:${dep.libName}@${dep.commit}:${localPath}`,
+          stage: 'nested-existing',
+          libName: dep.libName,
+          commit: dep.commit,
+          projectRoot,
+          linkedPath: path.relative(projectRoot, localPath),
+          targetPath: localPath,
+          layout: 'general',
+          storeSharedPath: sharedPath,
+          replacementAuthorization: replaceAbsorbedGeneralDirectory
+            ? 'verified-local-absorb'
+            : undefined,
         });
         generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
         await recordLinkedDependency(
@@ -6852,7 +6727,17 @@ async function linkNestedDependencies(
 
         if (supplementResult.pendingPlatformConversion) {
           const sharedPath = path.join(storeCommitPath, SHARED_PLATFORM);
-          await linkGeneralDirectory(tx, localPath, sharedPath);
+          await options.projectCoordinator.apply({
+            requestId: `nested-platform-conversion:${dep.libName}@${dep.commit}:${localPath}`,
+            stage: 'nested-existing',
+            libName: dep.libName,
+            commit: dep.commit,
+            projectRoot,
+            linkedPath: path.relative(projectRoot, localPath),
+            targetPath: localPath,
+            layout: 'general',
+            storeSharedPath: sharedPath,
+          });
           generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
           await recordLinkedDependency(
             nestedLinkedDeps,
@@ -6882,7 +6767,18 @@ async function linkNestedDependencies(
           false,
           'nested-existing'
         );
-        await linkPlatformDirectory(tx, localPath, storeCommitPath, allPlatforms);
+        await options.projectCoordinator.apply({
+          requestId: `nested-existing:${dep.libName}@${dep.commit}:${localPath}`,
+          stage: 'nested-existing',
+          libName: dep.libName,
+          commit: dep.commit,
+          projectRoot,
+          linkedPath: path.relative(projectRoot, localPath),
+          targetPath: localPath,
+          layout: 'platform',
+          storeCommitPath,
+          platforms: allPlatforms,
+        });
         await recordLinkedDependency(
           nestedLinkedDeps,
           dep,
@@ -6987,12 +6883,18 @@ async function linkNestedDependencies(
               false,
               'nested-missing'
             );
-            await linkPlatformDirectory(
-              tx,
-              localPath,
+            await options.projectCoordinator.apply({
+              requestId: `nested-layout-pending:${dep.libName}@${dep.commit}:${localPath}`,
+              stage: 'nested-missing',
+              libName: dep.libName,
+              commit: dep.commit,
+              projectRoot,
+              linkedPath: path.relative(projectRoot, localPath),
+              targetPath: localPath,
+              layout: 'platform',
               storeCommitPath,
-              compatibility.platforms
-            );
+              platforms: compatibility.platforms,
+            });
             await recordLinkedDependency(
               nestedLinkedDeps,
               dep,
@@ -7033,7 +6935,17 @@ async function linkNestedDependencies(
           );
 
           const sharedPath = path.join(storeCommitPath, '_shared');
-          await linkGeneralDirectory(tx, localPath, sharedPath);
+          await options.projectCoordinator.apply({
+            requestId: `nested-missing:${dep.libName}@${dep.commit}:${localPath}`,
+            stage: 'nested-missing',
+            libName: dep.libName,
+            commit: dep.commit,
+            projectRoot,
+            linkedPath: path.relative(projectRoot, localPath),
+            targetPath: localPath,
+            layout: 'general',
+            storeSharedPath: sharedPath,
+          });
           generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
           downloadedLibs.push(dep.libName);
           await recordLinkedDependency(
@@ -7062,7 +6974,17 @@ async function linkNestedDependencies(
             options.gitLightweightDownload
           )) {
             const sharedPath = path.join(storeCommitPath, SHARED_PLATFORM);
-            await linkGeneralDirectory(tx, localPath, sharedPath);
+            await options.projectCoordinator.apply({
+              requestId: `nested-platform-conversion:${dep.libName}@${dep.commit}:${localPath}`,
+              stage: 'nested-missing',
+              libName: dep.libName,
+              commit: dep.commit,
+              projectRoot,
+              linkedPath: path.relative(projectRoot, localPath),
+              targetPath: localPath,
+              layout: 'general',
+              storeSharedPath: sharedPath,
+            });
             generalDependencyKeys.add(dependencyIdentityKey(dep, localPath));
             await recordLinkedDependency(
               nestedLinkedDeps,
@@ -7108,12 +7030,18 @@ async function linkNestedDependencies(
             'nested-missing'
           );
 
-          await linkPlatformDirectory(
-            tx,
-            localPath,
+          await options.projectCoordinator.apply({
+            requestId: `nested-missing:${dep.libName}@${dep.commit}:${localPath}`,
+            stage: 'nested-missing',
+            libName: dep.libName,
+            commit: dep.commit,
+            projectRoot,
+            linkedPath: path.relative(projectRoot, localPath),
+            targetPath: localPath,
+            layout: 'platform',
             storeCommitPath,
-            assessment.downloadedRequested
-          );
+            platforms: assessment.downloadedRequested,
+          });
           downloadedLibs.push(dep.libName);
           await recordLinkedDependency(
             nestedLinkedDeps,

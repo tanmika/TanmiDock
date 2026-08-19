@@ -18,6 +18,7 @@ import type {
 } from '../store.js';
 import type { GeneralImportResult } from '../store-import.js';
 import type { IntegrityVersionState } from '../store-integrity.js';
+import type { Transaction } from '../transaction.js';
 
 export interface LinkProjectPlan {
   projectRoot: string;
@@ -238,4 +239,149 @@ export interface LinkStorePlatformApplyResult extends AbsorbResult {
 export interface LinkStoreAutoApplyResult extends AbsorbLocalResult {
   layout: 'general' | 'platforms';
   nestedLibraries: NestedAbsorbInfo[];
+}
+
+/** 项目目录协调只依赖事务的目录保护能力，不负责事务开始、提交或恢复。 */
+export type LinkProjectTransaction = Pick<
+  Transaction,
+  'id' | 'allowProjectRoots' | 'preparePathReplacement'
+>;
+
+export interface LinkedPlatformResolutionInput {
+  libName: string;
+  commit: string;
+  localPath: string;
+  storeCommitPath: string;
+}
+
+export type LinkProjectDirectoryStatus = 'linked' | 'relink' | 'replace' | 'link_new';
+
+interface LinkProjectApplyBase {
+  requestId: string;
+  stage: string;
+  libName: string;
+  commit: string;
+  projectRoot: string;
+  projectHash?: string;
+  linkedPath?: string;
+  targetPath: string;
+}
+
+export interface LinkPlatformProjectApplyRequest extends LinkProjectApplyBase {
+  layout: 'platform';
+  storeCommitPath: string;
+  platforms: string[];
+}
+
+export interface LinkGeneralProjectApplyRequest extends LinkProjectApplyBase {
+  layout: 'general';
+  storeSharedPath: string;
+  /** 仅用于本地内容已经成功吸收到 Store 后替换原目录。 */
+  replacementAuthorization?: 'verified-local-absorb';
+}
+
+export type LinkProjectApplyRequest =
+  | LinkPlatformProjectApplyRequest
+  | LinkGeneralProjectApplyRequest;
+
+export interface LinkProjectApplyOutcome {
+  status: 'completed';
+  requestId: string;
+  layout: 'platform' | 'general';
+  targetPath: string;
+  linkedPlatforms: string[];
+  previousState: string;
+  changed: boolean;
+}
+
+interface LinkProjectBatchTargetBase {
+  libName: string;
+  commit: string;
+  projectRoot: string;
+  projectHash: string;
+  linkedPath: string;
+  targetPath: string;
+}
+
+export interface LinkPlatformToGeneralBatchTarget extends LinkProjectBatchTargetBase {
+  direction: 'platform-to-general';
+  storeCommitPath: string;
+  expectedSharedPath: string;
+  oldPlatforms: string[];
+}
+
+export interface LinkGeneralToPlatformBatchTarget extends LinkProjectBatchTargetBase {
+  direction: 'general-to-platform';
+  oldSharedPath: string;
+  platforms: string[];
+}
+
+export type LinkProjectBatchTarget =
+  | LinkPlatformToGeneralBatchTarget
+  | LinkGeneralToPlatformBatchTarget;
+
+export interface LinkProjectBatchPrepareRequest {
+  requestId: string;
+  stage: string;
+  direction: LinkProjectBatchTarget['direction'];
+  targets: LinkProjectBatchTarget[];
+}
+
+export interface LinkProjectPreparedTarget {
+  libName: string;
+  commit: string;
+  projectRoot: string;
+  projectHash: string;
+  linkedPath: string;
+  targetPath: string;
+  action: 'retain-managed-copy' | 'replace';
+  inputState: string;
+  transactionSource: string;
+  platforms: string[];
+}
+
+export interface LinkProjectPreparedBatch {
+  requestId: string;
+  stage: string;
+  direction: LinkProjectBatchTarget['direction'];
+  targets: LinkProjectPreparedTarget[];
+}
+
+export interface LinkProjectBatchApplyRequest {
+  prepared: LinkProjectPreparedBatch;
+  /** 转换完成后的 General `_shared` 或平台 Store 版本目录。 */
+  sourcePath: string;
+}
+
+export interface LinkProjectBatchOutcome {
+  status: 'completed';
+  requestId: string;
+  direction: LinkProjectBatchTarget['direction'];
+  targets: Array<{
+    projectHash: string;
+    linkedPath: string;
+    targetPath: string;
+    linkedPlatforms: string[];
+    changed: boolean;
+  }>;
+}
+
+export interface LinkProjectExtraPlatformCleanupRequest {
+  requestId: string;
+  stage: string;
+  libName: string;
+  commit: string;
+  projectRoot: string;
+  targetPath: string;
+  desiredPlatforms: string[];
+}
+
+export interface LinkProjectPathCleanupRequest {
+  requestId: string;
+  stage: string;
+  libName: string;
+  commit: string;
+  projectRoot: string;
+  targetPath: string;
+  reason: string;
 }
