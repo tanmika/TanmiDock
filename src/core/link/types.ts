@@ -71,6 +71,302 @@ export type LinkScopeExecutionResult =
   | LinkScopeCompletedResult
   | LinkScopeCancelledResult;
 
+/** 单次作用域执行期间累计的隐式 Store 引用；主作用域与嵌套 action 共用同一容器。 */
+export interface ImplicitStoreReferenceAccumulatorEntry {
+  owner: NonNullable<ImplicitStoreReference['owner']>;
+  storeKeys: Set<string>;
+}
+
+export type ImplicitStoreReferenceAccumulator = Map<
+  string,
+  ImplicitStoreReferenceAccumulatorEntry
+>;
+
+/** 单个主项目或子模块作用域的固定业务阶段。 */
+export type LinkScopeExecutionStage =
+  | 'parsing-scope'
+  | 'classifying-scope'
+  | 'dry-run'
+  | 'checking-download-capacity'
+  | 'selecting-extra-platforms'
+  | 'confirming-downloads'
+  | 'processing-scope-dependencies'
+  | 'downloading-missing-dependencies'
+  | 'processing-nested-actions'
+  | 'synchronizing-project-cache'
+  | 'summarizing-real-registrations';
+
+type ScopePresentationEvent<Action extends string, Fields = object> =
+  Action extends unknown ? { kind: 'scope'; action: Action } & Fields : never;
+type DependencyPresentationEvent<Action extends string, Fields = object> =
+  Action extends unknown
+    ? { kind: 'dependency'; action: Action; libName: string } & Fields
+    : never;
+type NestedPresentationEvent<Action extends string, Fields = object> =
+  Action extends unknown
+    ? { kind: 'nested-action'; action: Action; indent: string } & Fields
+    : never;
+type DryRunPresentationEvent<Action extends string, Fields = object> =
+  Action extends unknown ? { kind: 'dry-run'; action: Action } & Fields : never;
+
+type LinkScopeEvent =
+  | ScopePresentationEvent<'analysis-started', { scopeName: string; configPath: string }>
+  | ScopePresentationEvent<'optional-config-resolved', {
+      optionalConfigName: string;
+      dependencyCount: number;
+    }>
+  | ScopePresentationEvent<'dependencies-found', {
+      dependencyCount: number;
+      platforms: string[];
+    }>
+  | ScopePresentationEvent<'legacy-integrity-deferred', {
+      libName: string;
+      commit: string;
+      platforms: string[] | undefined;
+    }>
+  | ScopePresentationEvent<'download-capacity-unknown', { warnings: string[] }>
+  | ScopePresentationEvent<'disk-space-unavailable'>
+  | ScopePresentationEvent<'extra-platform-scan-failed', { reason: string }>
+  | ScopePresentationEvent<'extra-platforms-found', { extraPlatforms: string[] }>
+  | ScopePresentationEvent<'cancelled'>
+  | ScopePresentationEvent<'download-plan-found', { dependencyCount: number }>
+  | ScopePresentationEvent<'download-plan-item', {
+      libName: string;
+      commit: string;
+      reason: string;
+    }>
+  | ScopePresentationEvent<'downloads-skipped'>
+  | ScopePresentationEvent<'parallel-download-started', {
+      requested: number;
+      concurrency: number;
+    }>
+  | ScopePresentationEvent<'parallel-download-completed', {
+      requested: number;
+      succeeded: number;
+      failed: number;
+    }>
+  | ScopePresentationEvent<'unavailable-list-started'>
+  | ScopePresentationEvent<'unavailable-list-item', { libName: string; platforms: string[] }>
+  | ScopePresentationEvent<'missing-download-disabled', { libName: string; commit: string }>
+  | ScopePresentationEvent<'nested-actions-found', { dependencyCount: number }>
+  | ScopePresentationEvent<'section-break' | 'blank-line'>;
+
+type LinkDependencyEvent =
+  | DependencyPresentationEvent<'platform-layout-conversion-pending', {
+      commit: string;
+      platforms: string[];
+    }>
+  | DependencyPresentationEvent<'general-layout-conflict', { commit: string }>
+  | DependencyPresentationEvent<
+      | 'linked-supplemented'
+      | 'relinked-supplemented'
+      | 'relinked'
+      | 'replaced-supplemented'
+      | 'replaced'
+      | 'absorbed-supplemented'
+      | 'absorbed'
+      | 'linked'
+      | 'downloaded'
+      | 'batch-existing-linked',
+      { commit: string; platforms: string[] }
+    >
+  | DependencyPresentationEvent<
+      | 'general-relinked'
+      | 'general-linked'
+      | 'local-analysis-started'
+      | 'general-absorbed'
+      | 'general-created'
+      | 'downloaded-general',
+      { commit: string }
+    >
+  | DependencyPresentationEvent<'platforms-skipped', {
+      commit: string;
+      requestedPlatforms: string[];
+      availablePlatforms: string[];
+    }>
+  | DependencyPresentationEvent<'local-platforms-skipped', {
+      commit: string;
+      requestedPlatforms: string[];
+      platforms: string[];
+    }>
+  | DependencyPresentationEvent<
+      | 'download-started'
+      | 'integrity-repair-failed'
+      | 'download-filtered'
+      | 'integrity-repaired'
+      | 'supplement-disabled'
+      | 'supplement-skipped'
+      | 'supplement-started'
+      | 'unavailable-recorded'
+      | 'supplemented'
+      | 'requested-platforms-skipped'
+      | 'batch-download-started',
+      { commit?: string; platforms: string[] }
+    >
+  | DependencyPresentationEvent<'reset-hint', { commit?: string }>
+  | DependencyPresentationEvent<'unsupported-platforms', {
+      commit: string;
+      requestedPlatforms: string[];
+      availablePlatforms: string[];
+    }>
+  | DependencyPresentationEvent<'local-commit-mismatch', {
+      commit: string;
+      actualCommit: string | undefined;
+    }>
+  | DependencyPresentationEvent<'local-unverified-absorbed' | 'local-unverified-download', {
+      commit?: string;
+    }>
+  | DependencyPresentationEvent<'general-conversion-pending', {
+      commit?: string;
+      platforms?: string[];
+    }>
+  | DependencyPresentationEvent<
+      'download-failed' | 'download-import-failed' | 'batch-download-failed',
+      { commit?: string; error: unknown }
+    >
+  | DependencyPresentationEvent<'downloaded-no-platforms' | 'no-linkable-artifacts', {
+      commit?: string;
+      requestedPlatforms: string[];
+    }>
+  | DependencyPresentationEvent<'empty-directory-removed' | 'existing-link-started', {
+      commit?: string;
+    }>;
+
+type LinkNestedActionEvent =
+  | NestedPresentationEvent<'skipped-by-name', { actionName: string | undefined }>
+  | NestedPresentationEvent<'missing-config', {
+      actionName: string | undefined;
+      configPath: string;
+    }>
+  | NestedPresentationEvent<'missing-config-hint', { configDir: string }>
+  | NestedPresentationEvent<'started', {
+      actionName: string | undefined;
+      configPath: string;
+      targetPath: string;
+      libs: string[] | undefined;
+    }>
+  | NestedPresentationEvent<'empty', {
+      actionName: string | undefined;
+      configPath: string;
+      libs: string[] | undefined;
+    }>
+  | NestedPresentationEvent<'dependencies-found', {
+      actionName: string | undefined;
+      dependencyCount: number;
+      inheritedPlatforms: string[];
+      effectivePlatforms: string[];
+    }>
+  | NestedPresentationEvent<'disabled-recursion', { actionName: string | undefined }>
+  | NestedPresentationEvent<
+      | 'local-commit-matched'
+      | 'local-unverified-absorbed'
+      | 'local-unverified-download'
+      | 'linked'
+      | 'relink-required'
+      | 'would-link'
+      | 'linked-general'
+      | 'general-conversion-pending'
+      | 'download-started'
+      | 'would-download'
+      | 'downloaded-general'
+      | 'reset-hint'
+      | 'missing-download-disabled'
+      | 'general-layout-conflict',
+      { libName: string; commit: string }
+    >
+  | NestedPresentationEvent<'platform-download-failed', {
+      libName: string;
+      commit: string;
+      error: unknown;
+    }>
+  | NestedPresentationEvent<'local-commit-mismatch', {
+      libName: string;
+      commit: string;
+      actualCommit: string | undefined;
+    }>
+  | NestedPresentationEvent<
+      | 'platforms-skipped'
+      | 'platform-supplement-started'
+      | 'platform-download-filtered'
+      | 'supplemented'
+      | 'relinked'
+      | 'integrity-repaired'
+      | 'unavailable-recorded'
+      | 'downloaded'
+      | 'downloaded-no-platforms'
+      | 'integrity-repair-failed'
+      | 'linked-platforms'
+      | 'general-download-conversion-pending',
+      { libName: string; commit: string; platforms: string[] }
+    >
+  | NestedPresentationEvent<'download-failed', {
+      libName: string;
+      commit: string;
+      error: unknown;
+    }>
+  | NestedPresentationEvent<'local-state-read-failed' | 'local-state-recheck-failed', {
+      libName: string;
+      commit: string;
+      localPath: string;
+      error: unknown;
+    }>;
+
+type LinkDryRunEvent =
+  | DryRunPresentationEvent<'started' | 'execution-hint'>
+  | DryRunPresentationEvent<'legacy-integrity', {
+      libName: string;
+      commit: string;
+      platforms: string[] | undefined;
+    }>
+  | DryRunPresentationEvent<'dependency', {
+      libName: string;
+      commit: string;
+      status: 'linked' | 'relink' | 'replace' | 'absorb' | 'missing' | 'link-new';
+    }>
+  | DryRunPresentationEvent<'summary', { stats: LinkScopeStatistics }>;
+
+/** 命令展示只接收业务语义事件，每个 action 明确声明形成文案所需的数据。 */
+export type LinkScopePresentationEvent =
+  | LinkScopeEvent
+  | LinkDependencyEvent
+  | LinkNestedActionEvent
+  | LinkDryRunEvent;
+
+export interface LinkScopePresentation {
+  present(event: LinkScopePresentationEvent): void;
+  forParallelProgress(manager: LinkScopeParallelProgress): LinkScopePresentation;
+}
+export interface LinkScopeProgressTracker {
+  start(): void;
+  update(currentBytes: number): void;
+  stop(): void;
+}
+
+export interface LinkScopeDownloadProgress {
+  start(libDir: string): void;
+  heartbeat(message: string): void;
+  stop(): Promise<void>;
+}
+
+export interface LinkScopeParallelProgress {
+  log(message: string): void;
+  stop(): void;
+}
+
+export interface LinkScopeProgressFactory {
+  createImportProgress(options: {
+    name: string;
+    total: number;
+    showSpeed: boolean;
+  }): LinkScopeProgressTracker;
+  createDownloadProgress(options: {
+    name: string;
+    estimatedSize?: number;
+    manager?: LinkScopeParallelProgress;
+  }): LinkScopeDownloadProgress;
+  createParallelProgress(enabled: boolean): LinkScopeParallelProgress | null;
+}
+
 /** 历史项目登记对应的链接已经消失或指向其他 Store 版本，可以安全移除旧引用。 */
 export class StaleLinkedDependencyError extends Error {
   constructor(message: string, options?: ErrorOptions) {

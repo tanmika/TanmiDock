@@ -1,0 +1,362 @@
+import os from 'os';
+import path from 'path';
+import fs from 'fs/promises';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { GENERAL_PLATFORM } from '../../src/core/platform.js';
+import {
+  DependencyRequestTracker,
+  type DependencyScopeAction,
+  type ProjectDependencyNode,
+} from '../../src/core/project-dependency-graph.js';
+import {
+  NestedDependencyCoordinator,
+  type NestedDependencyCoordinatorRequest,
+  type NestedDependencyOperations,
+} from '../../src/core/link/nested-dependency-coordinator.js';
+import { CommandFailure, EXIT_CODES } from '../../src/utils/exit-codes.js';
+import type { LinkScopePresentationEvent } from '../../src/core/link/types.js';
+
+function actionCandidate(name: string): DependencyScopeAction {
+  return {
+    action: { name, command: `codepac install ${name}` },
+    parentConfigPath: '/project/3rdparty/codepac-dep.json',
+    parentTargetDir: '/project/3rdparty',
+    source: 'direct',
+  };
+}
+
+type NestedOperationOverrides = Partial<
+  NestedDependencyOperations['filesystem'] &
+  NestedDependencyOperations['identity'] &
+  NestedDependencyOperations['store'] &
+  NestedDependencyOperations['registry'] &
+  NestedDependencyOperations['download']
+>;
+
+function createOperations(overrides: NestedOperationOverrides = {}): NestedDependencyOperations {
+  const unexpected = (name: string) => vi.fn(() => {
+    throw new Error(`测试调用了未配置的嵌套 operation: ${name}`);
+  });
+  return {
+    filesystem: {
+      prepareWritableDirectory: overrides.prepareWritableDirectory ?? unexpected('prepareWritableDirectory'),
+      assertPathOutsideStore: overrides.assertPathOutsideStore ?? unexpected('assertPathOutsideStore'),
+      syncCodepacCache: overrides.syncCodepacCache ?? unexpected('syncCodepacCache'),
+    },
+    identity: {
+      verifyLocalCommit: overrides.verifyLocalCommit ?? unexpected('verifyLocalCommit'),
+      dependencyIdentityKey: overrides.dependencyIdentityKey ?? unexpected('dependencyIdentityKey'),
+      implicitReferenceOwner: overrides.implicitReferenceOwner ?? unexpected('implicitReferenceOwner'),
+    },
+    store: {
+      assertNoUnknownIntegrityVersionsBeforeRepair: overrides.assertNoUnknownIntegrityVersionsBeforeRepair ?? unexpected('assertNoUnknownIntegrityVersionsBeforeRepair'),
+      prepareGeneralStoreRepair: overrides.prepareGeneralStoreRepair ?? unexpected('prepareGeneralStoreRepair'),
+      prepareSharedStoreRepair: overrides.prepareSharedStoreRepair ?? unexpected('prepareSharedStoreRepair'),
+      resolveLibraryGeneralState: overrides.resolveLibraryGeneralState ?? unexpected('resolveLibraryGeneralState'),
+      resolveRequestedStoreState: overrides.resolveRequestedStoreState ?? unexpected('resolveRequestedStoreState'),
+      requiresDownloadedStoreRepair: overrides.requiresDownloadedStoreRepair ?? unexpected('requiresDownloadedStoreRepair'),
+    },
+    registry: {
+      getBlockedRequestedPlatforms: overrides.getBlockedRequestedPlatforms ?? unexpected('getBlockedRequestedPlatforms'),
+      registerNestedLibraryReferences: overrides.registerNestedLibraryReferences ?? unexpected('registerNestedLibraryReferences'),
+      clearSatisfiedAutoUnavailablePlatforms: overrides.clearSatisfiedAutoUnavailablePlatforms ?? unexpected('clearSatisfiedAutoUnavailablePlatforms'),
+      upsertLibraryAvailability: overrides.upsertLibraryAvailability ?? unexpected('upsertLibraryAvailability'),
+      recordLinkedDependency: overrides.recordLinkedDependency ?? unexpected('recordLinkedDependency'),
+    },
+    download: {
+      assessDownloadResult: overrides.assessDownloadResult ?? unexpected('assessDownloadResult'),
+      logDownloadAssessment: overrides.logDownloadAssessment ?? unexpected('logDownloadAssessment'),
+      resolveGeneralDownloadCompatibility: overrides.resolveGeneralDownloadCompatibility ?? unexpected('resolveGeneralDownloadCompatibility'),
+      queuePlatformLayoutConversionIfNeeded: overrides.queuePlatformLayoutConversionIfNeeded ?? unexpected('queuePlatformLayoutConversionIfNeeded'),
+      cleanupDownloadTempDir: overrides.cleanupDownloadTempDir ?? unexpected('cleanupDownloadTempDir'),
+    },
+  } as NestedDependencyOperations;
+}
+
+function createRequest(
+  actions: DependencyScopeAction[],
+  expandAction: ReturnType<typeof vi.fn>,
+  events: LinkScopePresentationEvent[],
+  overrides: Partial<NestedDependencyCoordinatorRequest> = {}
+): NestedDependencyCoordinatorRequest {
+  return {
+    actions,
+    context: {
+      depth: 0,
+      platforms: ['macOS'],
+      codepacPlatforms: ['mac'],
+      vars: { feature: 'enabled' },
+    },
+    tx: {} as NestedDependencyCoordinatorRequest['tx'],
+    platformSupplementCoordinator: {
+      execute: vi.fn(() => {
+        throw new Error('测试调用了未配置的平台补充协调器');
+      }),
+    } as unknown as NestedDependencyCoordinatorRequest['platformSupplementCoordinator'],
+    projectCoordinator: {
+      apply: vi.fn(),
+      cleanupExtraPlatforms: vi.fn(),
+      removeProjectPath: vi.fn(),
+    } as unknown as NestedDependencyCoordinatorRequest['projectCoordinator'],
+    storeCoordinator: {
+      apply: vi.fn(),
+      assertRegistered: vi.fn(),
+      verifyPlatforms: vi.fn(async () => ({ valid: [], corrupted: [], repairRequired: [], legacy: [] })),
+      backfill: vi.fn(),
+    } as unknown as NestedDependencyCoordinatorRequest['storeCoordinator'],
+    downloadCoordinator: {
+      download: vi.fn(() => {
+        throw new Error('测试调用了未配置的下载协调器');
+      }),
+    } as unknown as NestedDependencyCoordinatorRequest['downloadCoordinator'],
+    registry: {
+      getLibraryKey: vi.fn((libName, commit) => `${libName}:${commit}`),
+      getLibrary: vi.fn(),
+    } as unknown as NestedDependencyCoordinatorRequest['registry'],
+    projectRoot: '/project',
+    storePath: '/store',
+    dryRun: false,
+    download: false,
+    gitLightweightDownload: true,
+    unverifiedLocalStrategy: 'download',
+    progress: { createDownloadProgress: vi.fn() } as unknown as NestedDependencyCoordinatorRequest['progress'],
+    skipActions: new Set(),
+    generalDependencyKeys: new Set(),
+    implicitStoreReferences: new Map(),
+    downloadedLibs: [],
+    generalLayoutConversions: {} as NestedDependencyCoordinatorRequest['generalLayoutConversions'],
+    platformLayoutConversions: {} as NestedDependencyCoordinatorRequest['platformLayoutConversions'],
+    dependencyRequests: new DependencyRequestTracker(),
+    planningService: { expandAction } as unknown as NestedDependencyCoordinatorRequest['planningService'],
+    presentation: { present: (event) => events.push(event) },
+    ...overrides,
+  };
+}
+
+describe('NestedDependencyCoordinator', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
+  });
+
+  it('向 action 计划传递平台和变量，并展示跳过结果', async () => {
+    const candidate = actionCandidate('skip-me');
+    const events: LinkScopePresentationEvent[] = [];
+    const expandAction = vi.fn().mockResolvedValue({
+      status: 'skipped',
+      nodes: [],
+      actions: [],
+      vars: {},
+      effectiveLinkPlatforms: [],
+      ancestry: new Set(),
+      diagnostics: [],
+    });
+
+    const linked = await new NestedDependencyCoordinator(createOperations()).execute(
+      createRequest([candidate], expandAction, events, {
+        skipActions: new Set(['skip-me']),
+      })
+    );
+
+    expect(expandAction).toHaveBeenCalledWith(expect.objectContaining({
+      candidate,
+      inheritedCodepacPlatforms: ['mac'],
+      inheritedLinkPlatforms: ['macOS'],
+      inheritedVars: { feature: 'enabled' },
+      skipActionNames: new Set(['skip-me']),
+    }));
+    expect(events).toEqual([
+      { kind: 'scope', action: 'blank-line' },
+      { kind: 'scope', action: 'section-break' },
+      { kind: 'scope', action: 'nested-actions-found', dependencyCount: 1 },
+      { kind: 'nested-action', action: 'skipped-by-name', actionName: 'skip-me', indent: '' },
+    ]);
+    expect(linked).toEqual([]);
+  });
+
+  it('传播 action cycle 诊断并保留明确退出码', async () => {
+    const events: LinkScopePresentationEvent[] = [];
+    const expandAction = vi.fn().mockResolvedValue({
+      status: 'diagnostic',
+      nodes: [],
+      actions: [],
+      vars: {},
+      effectiveLinkPlatforms: [],
+      ancestry: new Set(),
+      diagnostics: [{
+        code: 'action-cycle',
+        severity: 'error',
+        message: '检测到嵌套 action 循环',
+      }],
+    });
+
+    const execution = new NestedDependencyCoordinator(createOperations()).execute(
+      createRequest([actionCandidate('cycle')], expandAction, events)
+    );
+
+    await expect(execution).rejects.toMatchObject<Partial<CommandFailure>>({
+      exitCode: EXIT_CODES.DATAERR,
+      message: '检测到嵌套 action 循环',
+    });
+    expect(events.slice(0, 3)).toEqual([
+      { kind: 'scope', action: 'blank-line' },
+      { kind: 'scope', action: 'section-break' },
+      { kind: 'scope', action: 'nested-actions-found', dependencyCount: 1 },
+    ]);
+  });
+
+  it('链接嵌套 General 依赖并累计实际登记结果', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tanmi-dock-nested-coordinator-'));
+    tempDirs.push(tempRoot);
+    const projectRoot = path.join(tempRoot, 'project');
+    const targetDir = path.join(projectRoot, '3rdparty', 'nested');
+    const configPath = path.join(targetDir, 'codepac-dep.json');
+    const storePath = path.join(tempRoot, 'store');
+    await fs.mkdir(targetDir, { recursive: true });
+    await fs.mkdir(storePath, { recursive: true });
+
+    const dependency = {
+      libName: 'nested-general',
+      commit: 'nested-general-commit',
+      branch: 'main',
+      url: 'https://example.com/nested-general.git',
+    };
+    const node: ProjectDependencyNode = {
+      dependency,
+      source: 'action',
+      configPath,
+      targetDir,
+      linkedPath: path.join('3rdparty', 'nested', dependency.libName),
+      effectiveCodepacPlatforms: ['mac'],
+      effectiveLinkPlatforms: ['macOS'],
+      effectiveVars: { feature: 'enabled' },
+    };
+    const childAction = actionCandidate('child-action');
+    const expandAction = vi.fn().mockResolvedValueOnce({
+      status: 'resolved',
+      plan: {
+        actionName: 'install-nested-general',
+        command: 'codepac install nested-general',
+        parsed: {
+          libraries: ['nested-general'],
+          configDir: '.',
+          targetDir: '.',
+          disableAction: false,
+          hasExplicitPlatform: false,
+          platforms: [],
+          hasExplicitFullGit: false,
+          hasExplicitUnshallow: false,
+          hasExplicitDisableSparse: false,
+        },
+        configDir: '.',
+        targetDir: '.',
+        nestedConfigPath: configPath,
+        nestedTargetDir: targetDir,
+        inheritedPlatforms: ['mac'],
+        effectiveCodepacPlatforms: ['mac'],
+        libraries: ['nested-general'],
+      },
+      nodes: [node],
+      actions: [childAction],
+      vars: { feature: 'merged', child: 'enabled' },
+      effectiveLinkPlatforms: ['iOS'],
+      ancestry: new Set([configPath]),
+      diagnostics: [],
+    }).mockResolvedValueOnce({
+      status: 'skipped',
+      nodes: [],
+      actions: [],
+      vars: {},
+      effectiveLinkPlatforms: [],
+      ancestry: new Set(),
+      diagnostics: [],
+    });
+    const events: LinkScopePresentationEvent[] = [];
+    const apply = vi.fn();
+    const operations = createOperations({
+      prepareWritableDirectory: vi.fn(async (requestedPath) => ({
+        requestedPath,
+        status: 'safe' as const,
+        materializedPaths: [],
+      })),
+      syncCodepacCache: vi.fn(async () => ({
+        cachePath: path.join(targetDir, '.cache', 'codepac-dep.json'),
+        directoryPreparation: {
+          requestedPath: targetDir,
+          status: 'safe' as const,
+          materializedPaths: [],
+        },
+      })),
+      assertPathOutsideStore: vi.fn(),
+      implicitReferenceOwner: vi.fn(() => ({
+        libName: dependency.libName,
+        commit: dependency.commit,
+        linkedPath: node.linkedPath,
+      })),
+      assertNoUnknownIntegrityVersionsBeforeRepair: vi.fn(),
+      getBlockedRequestedPlatforms: vi.fn(() => []),
+      resolveRequestedStoreState: vi.fn(async () => ({
+        actualExisting: [],
+        registeredMissing: [],
+        satisfiedRequested: [],
+        missingRequested: ['macOS'],
+        physicalPlatforms: [],
+        hasSharedDirectory: false,
+        hasSharedContent: false,
+        layout: 'empty' as const,
+      })),
+      prepareGeneralStoreRepair: vi.fn(async () => false),
+      resolveLibraryGeneralState: vi.fn(async () => true),
+      dependencyIdentityKey: vi.fn(() => 'nested-general-identity'),
+      recordLinkedDependency: vi.fn(async (dependencies, currentDependency, localPath) => {
+        dependencies.push({
+          libName: currentDependency.libName,
+          commit: currentDependency.commit,
+          platform: GENERAL_PLATFORM,
+          linkedPath: path.relative(projectRoot, localPath),
+        });
+      }),
+    });
+
+    const linked = await new NestedDependencyCoordinator(operations).execute(
+      createRequest([actionCandidate('install-nested-general')], expandAction, events, {
+        projectRoot,
+        storePath,
+        projectCoordinator: {
+          apply,
+          cleanupExtraPlatforms: vi.fn(),
+          removeProjectPath: vi.fn(),
+        } as unknown as NestedDependencyCoordinatorRequest['projectCoordinator'],
+        registry: {
+          getLibraryKey: vi.fn((libName, commit) => `${libName}:${commit}`),
+          getLibrary: vi.fn(() => ({ isGeneral: true })),
+        } as unknown as NestedDependencyCoordinatorRequest['registry'],
+      })
+    );
+
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({
+      libName: dependency.libName,
+      layout: 'general',
+      targetPath: path.join(targetDir, dependency.libName),
+    }));
+    expect(linked).toEqual([{
+      libName: dependency.libName,
+      commit: dependency.commit,
+      platform: GENERAL_PLATFORM,
+      linkedPath: path.join('3rdparty', 'nested', dependency.libName),
+    }]);
+    expect(expandAction).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      candidate: childAction,
+      inheritedCodepacPlatforms: ['mac'],
+      inheritedLinkPlatforms: ['iOS'],
+      inheritedVars: { feature: 'merged', child: 'enabled' },
+      ancestry: new Set([configPath]),
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      kind: 'nested-action',
+      action: 'linked-general',
+      libName: dependency.libName,
+    }));
+  });
+});

@@ -7,7 +7,9 @@ import type {
   LinkDownloadCompletedOutcome,
   LinkDownloadFailedOutcome,
   LinkDownloadOutcome,
+  LinkDownloadPurpose,
   LinkDownloadRequest,
+  LinkDownloadStage,
 } from './types.js';
 
 function assess(request: LinkDownloadRequest, result: codepac.DownloadResult): LinkDownloadAssessment {
@@ -35,6 +37,31 @@ async function cleanup(request: LinkDownloadRequest, tempDir: string, strict = f
 }
 
 export class LinkDownloadCoordinator {
+  async download(
+    options: codepac.DownloadOptions,
+    stage: LinkDownloadStage,
+    purpose: LinkDownloadPurpose = 'normal'
+  ): Promise<codepac.DownloadResult & { requestId: string }> {
+    const [outcome] = await this.execute([{
+      requestId: `${options.libName}@${options.commit}:${purpose}:${options.platforms.join(',')}`,
+      stage,
+      purpose,
+      libName: options.libName,
+      commit: options.commit,
+      platforms: options.platforms,
+      sparse: options.sparse,
+      vars: options.vars,
+      url: options.url,
+      branch: options.branch,
+      gitLightweightDownload: options.useGitLightweightDownload ?? true,
+      onTempDirCreated: options.onTempDirCreated,
+      onHeartbeat: options.onHeartbeat,
+      onProgress: options.onProgress,
+    }]);
+    if (outcome.status === 'failed') throw outcome.error;
+    return { ...outcome.result, requestId: outcome.requestId };
+  }
+
   async execute(requests: LinkDownloadRequest[]): Promise<LinkDownloadOutcome[]> {
     debug(`[link-download] 批次开始: count=${requests.length}, requests=${requests.map((r) => r.requestId).join(',') || 'none'}`);
     const outcomes = await Promise.all(requests.map((request) => this.executeOne(request)));

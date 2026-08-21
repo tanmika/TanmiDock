@@ -306,7 +306,10 @@ describe('link helpers', () => {
 
       await expect(
         runParallelDownloadBatch(
-          () => [Promise.resolve('ok'), Promise.reject(new Error('task failed'))],
+          (register) => {
+            register(Promise.resolve('ok'));
+            register(Promise.reject(new Error('task failed')));
+          },
           { stop }
         )
       ).rejects.toThrow('task failed');
