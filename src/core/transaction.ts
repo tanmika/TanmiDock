@@ -998,8 +998,17 @@ export class Transaction {
       }
     }
 
-    this.log.status = errors.length === 0 ? 'rolledback' : 'pending';
-    await this.save();
+    const rollbackStatus: TransactionLog['status'] =
+      errors.length === 0 ? 'rolledback' : 'pending';
+    this.log.status = rollbackStatus;
+    try {
+      await this.save();
+    } catch (err) {
+      // 状态文件没有完成原子替换时，磁盘仍保留 pending 日志；内存必须保持一致，
+      // 避免调用方把未持久化的 rolledback 当作可恢复 Registry 和 Store 的依据。
+      this.log.status = 'pending';
+      throw err;
+    }
 
     // 回滚完成后删除日志
     if (errors.length === 0) {

@@ -988,6 +988,33 @@ describe('Transaction', () => {
   });
 
   describe('rollback', () => {
+    it('should keep pending status when rollback completion cannot be persisted', async () => {
+      const id = 'rollback-status-save-failure';
+      const pendingLog = {
+        version: 1,
+        id,
+        startTime: '2026-08-21T00:00:00Z',
+        projectRoot: '/test/project',
+        projectRealRoot: '/test/project',
+        storeRoot: '/store',
+        storeRealRoot: '/store',
+        allowedProjectRoots: ['/test/project'],
+        allowedProjectRealRoots: ['/test/project'],
+        operations: [],
+        status: 'pending',
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(pendingLog));
+      fsMock.rm.mockResolvedValue(undefined);
+      fsMock.writeFile.mockRejectedValueOnce(new Error('rollback status save failed'));
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = await Transaction.recover(id);
+
+      await expect(tx!.rollback()).rejects.toThrow('rollback status save failed');
+      expect(tx!.getStatus()).toBe('pending');
+      expect(fsMock.unlink).not.toHaveBeenCalled();
+    });
+
     it('should refuse to roll back a committed transaction', async () => {
       const committedLog = {
         version: 1,
