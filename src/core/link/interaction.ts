@@ -22,6 +22,18 @@ export interface LinkExtraPlatformSelectionRequest extends LinkInteractionContex
   extraPlatforms: string[];
 }
 
+export interface LinkSubmoduleSelectionCandidate {
+  name: string;
+  relativePath: string;
+  dependencyCount: number;
+}
+
+export interface LinkSubmoduleSelectionRequest extends LinkInteractionContext {
+  projectRoot: string;
+  candidates: LinkSubmoduleSelectionCandidate[];
+  remembered?: string[];
+}
+
 export interface LinkDownloadConfirmationRequest extends LinkInteractionContext {
   items: Array<{ libName: string; commit: string; reason: string }>;
   defaultValue: boolean;
@@ -43,6 +55,7 @@ export interface LinkInteraction {
   selectPlatforms(request: LinkPlatformSelectionRequest): Promise<LinkInteractionResult<string[]>>;
   selectOptionalConfigs(request: LinkOptionalConfigSelectionRequest): Promise<LinkInteractionResult<OptionalConfigInfo[]>>;
   selectExtraPlatforms(request: LinkExtraPlatformSelectionRequest): Promise<LinkInteractionResult<string[]>>;
+  selectSubmodules(request: LinkSubmoduleSelectionRequest): Promise<LinkInteractionResult<string[]>>;
   confirmDownloads(request: LinkDownloadConfirmationRequest): Promise<LinkInteractionResult<boolean>>;
   selectCapacityCleanup(
     request: LinkCapacityCleanupSelectionRequest

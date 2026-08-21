@@ -84,4 +84,33 @@ describe('link presentation adapter', () => {
       { name: '全部清理 (释放约 2.0 KB)', value: 'all' },
     ]);
   });
+
+  it('子模块选择保留既有文案、历史选择和统一取消结果', async () => {
+    promptMocks.checkboxWithCancel.mockClear();
+    promptMocks.checkboxWithCancel
+      .mockResolvedValueOnce(['modules/a'])
+      .mockResolvedValueOnce(Symbol.for('prompt-cancelled'));
+    const presentation = createLinkPresentation();
+    const request = {
+      requestId: 'req-submodules',
+      projectRoot: '/project',
+      stage: 'select-submodules',
+      candidates: [
+        { name: 'A', relativePath: 'modules/a', dependencyCount: 3 },
+        { name: 'B', relativePath: 'modules/b', dependencyCount: 5 },
+      ],
+      remembered: ['modules/b'],
+    };
+
+    await expect(presentation.selectSubmodules(request)).resolves.toEqual(['modules/a']);
+    expect(promptMocks.checkboxWithCancel).toHaveBeenNthCalledWith(1, {
+      message: '选择要一并链接的子模块:',
+      choices: [
+        { name: 'A (3 个库)', value: 'modules/a', checked: false },
+        { name: 'B (5 个库)', value: 'modules/b', checked: true },
+      ],
+    });
+    await expect(presentation.selectSubmodules(request))
+      .resolves.toBe(LINK_INTERACTION_CANCELLED);
+  });
 });

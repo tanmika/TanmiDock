@@ -119,9 +119,11 @@ function createContext(options: {
   const order: string[] = [];
   const generalCleanup = vi.fn(async () => { order.push('cleanup-general'); });
   const platformCleanup = vi.fn(async () => { order.push('cleanup-platform'); });
+  const generalList = vi.fn(() => []);
+  const platformList = vi.fn(() => []);
   const layoutCoordinator = {
-    generalQueue: { list: () => [], cleanup: generalCleanup },
-    platformQueue: { list: () => [], cleanup: platformCleanup },
+    generalQueue: { list: generalList, cleanup: generalCleanup },
+    platformQueue: { list: platformList, cleanup: platformCleanup },
   } as unknown as LinkLayoutConversionCoordinator;
   const candidates = options.candidates ?? [];
   const plan = cleanupPlan();
@@ -204,6 +206,8 @@ function createContext(options: {
     executePrepared,
     generalCleanup,
     platformCleanup,
+    generalList,
+    platformList,
   };
 }
 
@@ -363,8 +367,8 @@ describe('LinkPostCommitCoordinator', () => {
   });
 
   it.each([
-    { queue: 'general' as const, operation: 'cleanup-layout-downloads-after-failure' },
-    { queue: 'platform' as const, operation: 'cleanup-layout-downloads-after-failure' },
+    { queue: 'general' as const, operation: 'cleanup-general-layout-downloads' },
+    { queue: 'platform' as const, operation: 'cleanup-platform-layout-downloads' },
   ])('$queue 布局下载队列失败时报告准确队列并保持提交状态', async ({ queue, operation }) => {
     const context = createContext();
     const cleanupFailure = new Error(`${queue} cleanup failed`);
@@ -382,10 +386,50 @@ describe('LinkPostCommitCoordinator', () => {
       originalError: cleanupFailure,
     });
     if (queue === 'general') {
-      expect(context.platformCleanup).not.toHaveBeenCalled();
+      expect(context.generalCleanup).toHaveBeenCalledTimes(2);
+      expect(context.platformCleanup).toHaveBeenCalledOnce();
     } else {
       expect(context.generalCleanup).toHaveBeenCalledTimes(2);
+      expect(context.platformCleanup).toHaveBeenCalledTimes(2);
     }
+  });
+
+  it('主要异常发生后两类下载清理全部执行且清理异常不替代主要异常', async () => {
+    const primaryFailure = new Error('completion presentation failed');
+    const generalCleanupFailure = new Error('general cleanup failed');
+    const context = createContext();
+    context.presentation.present.mockRejectedValueOnce(primaryFailure);
+    context.generalCleanup
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(generalCleanupFailure);
+
+    const error = await new LinkPostCommitCoordinator()
+      .execute(context.request)
+      .catch((cause) => cause);
+
+    expect(error).toMatchObject({
+      stage: 'build-completion-summary',
+      operation: 'present-completion-summary',
+      originalError: primaryFailure,
+    });
+    expect(context.generalCleanup).toHaveBeenCalledTimes(2);
+    expect(context.platformCleanup).toHaveBeenCalledTimes(2);
+  });
+
+  it('失败收尾读取队列状态异常时仍清理两类队列并保留主要异常', async () => {
+    const primaryFailure = new Error('finalize failed');
+    const context = createContext({
+      conversion: conversion(vi.fn().mockRejectedValue(primaryFailure)),
+    });
+    context.generalList.mockImplementationOnce(() => { throw new Error('list failed'); });
+
+    const error = await new LinkPostCommitCoordinator()
+      .execute(context.request)
+      .catch((cause) => cause);
+
+    expect(error.originalError).toBe(primaryFailure);
+    expect(context.generalCleanup).toHaveBeenCalledOnce();
+    expect(context.platformCleanup).toHaveBeenCalledOnce();
   });
 
   it('结构化展示失败时报告对应展示操作且保持已完成的清理状态', async () => {

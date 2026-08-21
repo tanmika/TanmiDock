@@ -2,7 +2,7 @@ import { debug } from '../../utils/logger.js';
 
 export interface LinkCancellationCleanupParticipant {
   name: 'general-layout-downloads' | 'platform-layout-downloads';
-  pendingCount: number;
+  pendingCount: number | 'unknown';
   cleanup: () => Promise<void>;
 }
 

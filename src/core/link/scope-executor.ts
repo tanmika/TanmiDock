@@ -110,8 +110,9 @@ export interface LinkScopeRequest {
   finalLinkPlatforms: string[];
   scanExtraPlatforms: boolean;
   registry: RegistryManager;
-  tx: Transaction;
-  projectCoordinator: LinkProjectCoordinator;
+  // 预演在分类结果返回前不创建事务；实际执行必须同时提供这两个上下文。
+  tx?: Transaction;
+  projectCoordinator?: LinkProjectCoordinator;
   projectRoot: string;
   storePath: string;
   download: boolean;
@@ -1184,6 +1185,10 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
       linkedDeps: [], nestedLinkedDeps: [], implicitStoreReferences: [], downloadedLibs,
       savedBytes: 0, finalLinkPlatforms, stats,
     };
+  }
+
+  if (!tx || !projectCoordinator) {
+    throw new Error(`非预演作用域缺少项目事务上下文: scope=${scopeName}`);
   }
 
   // 4. 磁盘空间预检

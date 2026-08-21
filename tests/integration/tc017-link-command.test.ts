@@ -350,7 +350,9 @@ describe('TC-017: link 命令测试', () => {
           ([message]) =>
             String(message).includes('stage=parsing-scope') &&
             String(message).includes('failedOperation=parse-dependencies:主项目') &&
-            String(message).includes('projectRegistryState=unchanged') &&
+            String(message).includes('transactionStatus=rolledback') &&
+            String(message).includes('projectRegistration=not-started') &&
+            String(message).includes('storeRecovery=completed-no-pending') &&
             String(message).includes('rollback=completed')
         )
       ).toBe(true);

@@ -11,6 +11,22 @@ export interface LinkSubmoduleScope<TRequest> {
   createRequest: (finalLinkPlatforms: string[], dryRun: boolean) => TRequest;
 }
 
+export interface LinkScopeCoordinatorPresentationEvent {
+  kind: 'submodule-scope';
+  action: 'started';
+  requestId: string;
+  projectRoot: string;
+  transactionId: string;
+  scopeName: string;
+  scopePath: string;
+  dryRun: boolean;
+}
+
+/** 外层作用域顺序的展示端口；命令适配器负责把业务事件转换为终端内容。 */
+export interface LinkScopeCoordinatorPresentation {
+  present(event: LinkScopeCoordinatorPresentationEvent): void;
+}
+
 export interface LinkScopeCoordinatorRequest<TRequest> {
   requestId: string;
   projectRoot: string;
@@ -19,8 +35,7 @@ export interface LinkScopeCoordinatorRequest<TRequest> {
   mainRequest: TRequest;
   submodules: LinkSubmoduleScope<TRequest>[];
   executeScope: (request: TRequest) => Promise<LinkScopeExecutionResult>;
-  cancel: (context: LinkScopeCancellationContext) => Promise<void>;
-  presentSubmodule: (scope: LinkSubmoduleScope<TRequest>, dryRun: boolean) => void;
+  presentation: LinkScopeCoordinatorPresentation;
 }
 
 export interface LinkScopeCancellationContext {
@@ -42,7 +57,7 @@ export type LinkScopeCoordinatorResult =
     }
   | {
       status: 'cancelled';
-      cancellation: LinkScopeCancelledResult;
+      cancellation: LinkScopeCancellationContext;
     };
 
 /**
@@ -64,13 +79,12 @@ export class LinkScopeCoordinator<TRequest> {
 
     const mainResult = await this.executeOne(request, 'main', '主项目', request.mainRequest);
     if (mainResult.status === 'cancelled') {
-      await this.cancel(request, {
+      return this.cancelledResult(request, {
         result: mainResult,
         scopePath: 'main',
         completedSubmodules: [],
         remainingSubmodules: request.submodules.map((item) => item.scopePath),
       });
-      return { status: 'cancelled', cancellation: mainResult };
     }
 
     if (request.dryRun) {
@@ -83,7 +97,7 @@ export class LinkScopeCoordinator<TRequest> {
           submodule.createRequest(mainResult.finalLinkPlatforms, true)
         );
         if (result.status === 'cancelled') {
-          await this.cancel(request, {
+          return this.cancelledResult(request, {
             result,
             scopePath: submodule.scopePath,
             completedSubmodules: request.submodules
@@ -93,7 +107,6 @@ export class LinkScopeCoordinator<TRequest> {
               .slice(index + 1)
               .map((item) => item.scopePath),
           });
-          return { status: 'cancelled', cancellation: result };
         }
       }
       debug(
@@ -117,7 +130,7 @@ export class LinkScopeCoordinator<TRequest> {
         submodule.createRequest(mainResult.finalLinkPlatforms, false)
       );
       if (result.status === 'cancelled') {
-        await this.cancel(request, {
+        return this.cancelledResult(request, {
           result,
           scopePath: submodule.scopePath,
           completedSubmodules: request.submodules
@@ -127,7 +140,6 @@ export class LinkScopeCoordinator<TRequest> {
             .slice(index + 1)
             .map((item) => item.scopePath),
         });
-        return { status: 'cancelled', cancellation: result };
       }
       subResults.push(result);
     }
@@ -174,39 +186,21 @@ export class LinkScopeCoordinator<TRequest> {
     }
   }
 
-  private async cancel(
+  private cancelledResult(
     request: LinkScopeCoordinatorRequest<TRequest>,
     context: LinkScopeCancellationContext
-  ): Promise<void> {
+  ): Extract<LinkScopeCoordinatorResult, { status: 'cancelled' }> {
     const { result, scopePath, completedSubmodules, remainingSubmodules } = context;
     debug(
-      `[link-scope] 整体链接取消开始: request=${request.requestId}, ` +
+      `[link-scope] 作用域协调取消: request=${request.requestId}, ` +
         `project=${request.projectRoot}, transaction=${request.transactionId}, ` +
         `scope=${scopePath}, scopeName=${result.scopeName}, stage=${result.stage}, ` +
-        `reason=${result.reason}, completedSubmodules=${completedSubmodules.length}, ` +
-        `remainingSubmodules=${remainingSubmodules.length}, action=restore-and-stop-all-scopes`
+        `reason=${result.reason}, ` +
+        `completedSubmodules=${completedSubmodules.join(',') || 'none'}, ` +
+        `remainingSubmodules=${remainingSubmodules.join(',') || 'none'}, ` +
+        'remainingScopes=skipped, action=return-cancellation-context, output=cancelled'
     );
-    try {
-      await request.cancel(context);
-    } catch (err) {
-      debug(
-        `[link-scope] 整体链接取消失败: request=${request.requestId}, ` +
-          `project=${request.projectRoot}, transaction=${request.transactionId}, ` +
-          `scope=${scopePath}, scopeName=${result.scopeName}, stage=${result.stage}, ` +
-          `completedSubmodules=${completedSubmodules.length}, ` +
-          `remainingSubmodules=${remainingSubmodules.length}, output=failed, ` +
-          `message=${err instanceof Error ? err.message : String(err)}`
-      );
-      throw err;
-    }
-    debug(
-      `[link-scope] 整体链接取消完成: request=${request.requestId}, ` +
-        `project=${request.projectRoot}, transaction=${request.transactionId}, ` +
-        `scope=${scopePath}, scopeName=${result.scopeName}, stage=${result.stage}, ` +
-        `completedSubmodules=${completedSubmodules.length}, ` +
-        `remainingSubmodules=${remainingSubmodules.length}, remainingScopes=skipped, ` +
-        'registryCommit=skipped, output=cancelled'
-    );
+    return { status: 'cancelled', cancellation: context };
   }
 
   private presentSubmodule(
@@ -220,7 +214,16 @@ export class LinkScopeCoordinator<TRequest> {
         `scope=${submodule.scopePath}, scopeName=${submodule.scopeName}, dryRun=${dryRun}`
     );
     try {
-      request.presentSubmodule(submodule, dryRun);
+      request.presentation.present({
+        kind: 'submodule-scope',
+        action: 'started',
+        requestId: request.requestId,
+        projectRoot: request.projectRoot,
+        transactionId: request.transactionId,
+        scopeName: submodule.scopeName,
+        scopePath: submodule.scopePath,
+        dryRun,
+      });
     } catch (err) {
       debug(
         `[link-scope] 子模块展示失败: request=${request.requestId}, ` +

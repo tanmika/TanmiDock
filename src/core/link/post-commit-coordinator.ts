@@ -500,18 +500,7 @@ export class LinkPostCommitCoordinator {
           `message=${error instanceof Error ? error.message : String(error)}, ` +
           `action=preserve-committed-project-and-cleanup-downloads`
       );
-      try {
-        await this.cleanupRetainedDownloads(request);
-      } catch (cleanupError) {
-        throw new LinkPostCommitError(
-          request.requestId,
-          'cleanup-layout-downloads',
-          'cleanup-layout-downloads-after-failure',
-          layoutState,
-          capacityState,
-          cleanupError
-        );
-      }
+      await this.cleanupRetainedDownloads(request);
       throw new LinkPostCommitError(
         request.requestId,
         stage,
@@ -550,7 +539,7 @@ export class LinkPostCommitCoordinator {
   private async cleanupLayoutQueue(
     request: LinkPostCommitRequest,
     queue: 'general' | 'platform',
-    pending: number,
+    pending: number | 'unknown',
     cleanup: () => Promise<void>
   ): Promise<void> {
     debug(
@@ -575,17 +564,55 @@ export class LinkPostCommitCoordinator {
   }
 
   private async cleanupRetainedDownloads(request: LinkPostCommitRequest): Promise<void> {
-    for (const [name, cleanup] of [
-      ['general', () => request.layoutCoordinator.generalQueue.cleanup()],
-      ['platform', () => request.layoutCoordinator.platformQueue.cleanup()],
-    ] as const) {
-      await this.cleanupLayoutQueue(request, name, name === 'general'
-        ? request.layoutCoordinator.generalQueue.list().length
-        : request.layoutCoordinator.platformQueue.list().length, cleanup);
-    }
+    const participants = [
+      {
+        name: 'general' as const,
+        pending: () => request.layoutCoordinator.generalQueue.list().length,
+        cleanup: () => request.layoutCoordinator.generalQueue.cleanup(),
+      },
+      {
+        name: 'platform' as const,
+        pending: () => request.layoutCoordinator.platformQueue.list().length,
+        cleanup: () => request.layoutCoordinator.platformQueue.cleanup(),
+      },
+    ];
+    const results = await Promise.allSettled(
+      participants.map(async (participant) => {
+        let pending: number | 'unknown' = 'unknown';
+        try {
+          pending = participant.pending();
+        } catch (error) {
+          debug(
+            `[link-post-commit] 失败后布局下载队列读取异常: requestId=${request.requestId}, ` +
+              `project=${request.projectRoot}, transaction=${request.transactionId}, ` +
+              `participant=${participant.name}, ` +
+              `error=${error instanceof Error ? error.message : String(error)}, ` +
+              'action=continue-cleanup'
+          );
+        }
+        await this.cleanupLayoutQueue(
+          request,
+          participant.name,
+          pending,
+          participant.cleanup
+        );
+      })
+    );
+    results.forEach((result, index) => {
+      if (result.status === 'fulfilled') return;
+      const participant = participants[index];
+      debug(
+        `[link-post-commit] 失败后布局下载清理参与者异常: requestId=${request.requestId}, ` +
+          `project=${request.projectRoot}, transaction=${request.transactionId}, ` +
+          `participant=${participant.name}, ` +
+          `error=${result.reason instanceof Error ? result.reason.message : String(result.reason)}, ` +
+          'action=preserve-primary-error-and-continue'
+      );
+    });
     debug(
       `[link-post-commit] 失败后布局下载清理返回: requestId=${request.requestId}, ` +
-        `transaction=${request.transactionId}, output=completed`
+        `transaction=${request.transactionId}, failedParticipants=${results.filter((result) => result.status === 'rejected').length}, ` +
+        'output=completed'
     );
   }
 }

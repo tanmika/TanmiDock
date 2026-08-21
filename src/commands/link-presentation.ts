@@ -6,7 +6,7 @@ import {
   selectOptionalConfigs,
   selectPlatforms,
 } from '../utils/prompt.js';
-import { debug } from '../utils/logger.js';
+import { blank, debug, info, separator } from '../utils/logger.js';
 import { formatSize } from '../utils/disk.js';
 import { LINK_INTERACTION_CANCELLED } from '../core/link/interaction.js';
 import type {
@@ -21,7 +21,11 @@ import type {
   LinkPlatformSelectionRequest,
   LinkPresentationEvent,
   LinkPresentationObserver,
+  LinkSubmoduleSelectionRequest,
 } from '../core/link/interaction.js';
+import type {
+  LinkScopeCoordinatorPresentation,
+} from '../core/link/scope-coordinator.js';
 
 function safeObserve(observer: LinkPresentationObserver | undefined, event: LinkPresentationEvent): void {
   if (!observer) return;
@@ -110,6 +114,21 @@ export function createLinkPresentation(options: LinkPresentationOptions = {}): L
         })
       );
     },
+    selectSubmodules(request: LinkSubmoduleSelectionRequest) {
+      const choices = request.candidates.map((candidate) => ({
+        name: `${candidate.name} (${candidate.dependencyCount} 个库)`,
+        value: candidate.relativePath,
+        checked: request.remembered
+          ? request.remembered.includes(candidate.relativePath)
+          : true,
+      }));
+      return run(request, { optionCount: choices.length, choices }, () =>
+        checkboxWithCancel({
+          message: '选择要一并链接的子模块:',
+          choices,
+        })
+      );
+    },
     confirmDownloads(request: LinkDownloadConfirmationRequest) {
       return run(request, { optionCount: request.items.length, items: request.items }, () =>
         confirmAction(`是否下载以上 ${request.items.length} 个库?`, request.defaultValue)
@@ -132,5 +151,13 @@ export function createLinkPresentation(options: LinkPresentationOptions = {}): L
 }
 
 export const defaultLinkPresentation = createLinkPresentation();
+
+export const defaultLinkScopeCoordinatorPresentation: LinkScopeCoordinatorPresentation = {
+  present(event) {
+    blank();
+    separator();
+    info(`${event.dryRun ? '子模块' : '链接子模块'}: ${event.scopeName}`);
+  },
+};
 
 export { LINK_INTERACTION_CANCELLED };
