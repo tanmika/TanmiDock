@@ -17,45 +17,31 @@ import {
   resolveSparseConfig,
 } from './platform.js';
 import type { ProxyConfig } from '../types/index.js';
-import * as logger from '../utils/logger.js';
+import {
+  isCodepacInstalled as inspectCodepacInstalled,
+  checkCodepacEnvironment as inspectCodepacEnvironment,
+} from './download/codepac-environment.js';
+import { setProxyConfig as setProxyEnvironmentConfig, getProxyEnvironmentSnapshot } from './download/proxy-environment.js';
+import {
+  analyzeDownloadedArtifact,
+  inspectDownloadedArtifact,
+} from './download/downloaded-artifact-analyzer.js';
 
 const execAsync = promisify(exec);
 
-// 代理配置缓存
-let cachedProxyEnv: Record<string, string> | null = null;
 
 /**
  * 设置代理配置（由外部调用）
  */
 export function setProxyConfig(proxy: ProxyConfig | undefined): void {
-  if (!proxy) {
-    cachedProxyEnv = null;
-    return;
-  }
-
-  cachedProxyEnv = {};
-  if (proxy.http) {
-    cachedProxyEnv['HTTP_PROXY'] = proxy.http;
-    cachedProxyEnv['http_proxy'] = proxy.http;
-  }
-  if (proxy.https) {
-    cachedProxyEnv['HTTPS_PROXY'] = proxy.https;
-    cachedProxyEnv['https_proxy'] = proxy.https;
-  }
-  if (proxy.noProxy && proxy.noProxy.length > 0) {
-    cachedProxyEnv['NO_PROXY'] = proxy.noProxy.join(',');
-    cachedProxyEnv['no_proxy'] = proxy.noProxy.join(',');
-  }
+  setProxyEnvironmentConfig(proxy);
 }
 
 /**
  * 获取带代理配置的环境变量
  */
 function getEnvWithProxy(): NodeJS.ProcessEnv {
-  if (!cachedProxyEnv) {
-    return process.env;
-  }
-  return { ...process.env, ...cachedProxyEnv };
+  return getProxyEnvironmentSnapshot();
 }
 
 /**
@@ -63,7 +49,6 @@ function getEnvWithProxy(): NodeJS.ProcessEnv {
  */
 const CODEPAC_CMD = 'codepac';
 const GIT_CMD = 'git';
-const MIN_GIT_VERSION = '2.22.0';
 
 export interface CommandProbeResult {
   ok: boolean;
@@ -113,90 +98,13 @@ export interface CodepacEnvironmentCheck {
  * 检查 codepac 是否已安装
  */
 export async function isCodepacInstalled(): Promise<boolean> {
-  try {
-    await execAsync(`${CODEPAC_CMD} --version`, { encoding: 'utf8' });
-    return true;
-  } catch {
-    return false;
-  }
+  return inspectCodepacInstalled();
 }
 
 export async function checkCodepacEnvironment(): Promise<CodepacEnvironmentCheck> {
-  const commandProbe = await runShellProbe(`command -v ${CODEPAC_CMD}`);
-  logger.debug(
-    `[codepac-env] CodePac 命令检测: command="${commandProbe.command}", ok=${commandProbe.ok}, stdout="${summarizeProbeText(commandProbe.stdout)}", stderr="${summarizeProbeText(commandProbe.stderr)}", error="${commandProbe.error ?? ''}"`
-  );
-
-  const gitProbe = await runShellProbe(`${GIT_CMD} --version`);
-  const gitRaw = gitProbe.stdout.trim() || gitProbe.stderr.trim();
-  const gitVersion = extractVersion(gitRaw);
-  const gitOk = gitProbe.ok && !!gitVersion && compareVersions(gitVersion, MIN_GIT_VERSION) >= 0;
-  logger.debug(
-    `[codepac-env] Git 版本检测: command="${gitProbe.command}", ok=${gitProbe.ok}, raw="${summarizeProbeText(gitRaw)}", parsed="${gitVersion ?? ''}", minimum="${MIN_GIT_VERSION}", pass=${gitOk}, error="${gitProbe.error ?? ''}"`
-  );
-
-  const gitLfsVersion = await runShellProbe('git-lfs --version');
-  const gitLfsSubcommand = await runShellProbe(`${GIT_CMD} lfs --version`);
-  const gitLfsOk = gitLfsVersion.ok && gitLfsSubcommand.ok;
-  logger.debug(
-    `[codepac-env] Git LFS 检测: git-lfs ok=${gitLfsVersion.ok}, stdout="${summarizeProbeText(gitLfsVersion.stdout)}", stderr="${summarizeProbeText(gitLfsVersion.stderr)}", error="${gitLfsVersion.error ?? ''}"; git lfs ok=${gitLfsSubcommand.ok}, stdout="${summarizeProbeText(gitLfsSubcommand.stdout)}", stderr="${summarizeProbeText(gitLfsSubcommand.stderr)}", error="${gitLfsSubcommand.error ?? ''}"`
-  );
-
-  const versionProbe = await runShellProbe(`${CODEPAC_CMD} --version`);
-  const versionRaw = versionProbe.stdout.trim() || versionProbe.stderr.trim();
-  logger.debug(
-    `[codepac-env] CodePac 版本检测: command="${versionProbe.command}", ok=${versionProbe.ok}, stdout="${summarizeProbeText(versionProbe.stdout)}", stderr="${summarizeProbeText(versionProbe.stderr)}", error="${versionProbe.error ?? ''}"`
-  );
-
-  const codepacCommand = {
-    ok: commandProbe.ok,
-    command: commandProbe.command,
-    path: commandProbe.ok ? commandProbe.stdout.trim() : undefined,
-    message: commandProbe.ok ? `已找到: ${commandProbe.stdout.trim()}` : '未找到 codepac 命令',
-    error: commandProbe.error || commandProbe.stderr.trim() || undefined,
-  };
-  const git = {
-    ok: gitOk,
-    command: gitProbe.command,
-    minimumVersion: MIN_GIT_VERSION,
-    version: gitVersion ?? undefined,
-    raw: gitRaw || undefined,
-    message: gitOk
-      ? `${gitVersion} 可用`
-      : gitProbe.ok
-        ? `Git 版本需不低于 ${MIN_GIT_VERSION}${gitVersion ? `，当前 ${gitVersion}` : ''}`
-        : '无法执行 git --version',
-    error: gitProbe.error || gitProbe.stderr.trim() || undefined,
-  };
-  const gitLfs = {
-    ok: gitLfsOk,
-    commands: {
-      gitLfsVersion,
-      gitLfsSubcommand,
-    },
-    message: gitLfsOk ? '已安装' : 'Git LFS 不可用',
-  };
-  const codepacVersion = {
-    ok: versionProbe.ok,
-    command: versionProbe.command,
-    version: versionProbe.ok ? versionRaw : undefined,
-    raw: versionRaw || undefined,
-    message: versionProbe.ok ? versionRaw || '可执行' : 'codepac --version 执行失败',
-    error: versionProbe.error || versionProbe.stderr.trim() || undefined,
-  };
-
-  const result = {
-    ok: codepacCommand.ok && git.ok && gitLfs.ok && codepacVersion.ok,
-    codepacCommand,
-    git,
-    gitLfs,
-    codepacVersion,
-  };
-  logger.debug(
-    `[codepac-env] 环境检测结果: ok=${result.ok}, codepac=${result.codepacCommand.ok}, git=${result.git.ok}, gitLfs=${result.gitLfs.ok}, version=${result.codepacVersion.ok}`
-  );
-  return result;
+  return inspectCodepacEnvironment();
 }
+
 
 /**
  * 获取 codepac 版本
@@ -208,59 +116,6 @@ export async function getVersion(): Promise<string | null> {
   } catch {
     return null;
   }
-}
-
-async function runShellProbe(command: string): Promise<CommandProbeResult> {
-  try {
-    const output = await execAsync(command, { encoding: 'utf8' });
-    const { stdout, stderr } = normalizeExecOutput(output);
-    return { ok: true, command, stdout: stdout ?? '', stderr: stderr ?? '' };
-  } catch (err) {
-    const execError = err as Error & { stdout?: string; stderr?: string };
-    return {
-      ok: false,
-      command,
-      stdout: execError.stdout ?? '',
-      stderr: execError.stderr ?? '',
-      error: execError.message,
-    };
-  }
-}
-
-function normalizeExecOutput(output: unknown): { stdout: string; stderr: string } {
-  if (typeof output === 'string') {
-    return { stdout: output, stderr: '' };
-  }
-  if (output && typeof output === 'object') {
-    const value = output as { stdout?: unknown; stderr?: unknown };
-    return {
-      stdout: typeof value.stdout === 'string' ? value.stdout : '',
-      stderr: typeof value.stderr === 'string' ? value.stderr : '',
-    };
-  }
-  return { stdout: '', stderr: '' };
-}
-
-function extractVersion(text: string): string | null {
-  const match = text.match(/(\d+\.\d+\.\d+)/);
-  return match ? match[1] : null;
-}
-
-function compareVersions(left: string, right: string): number {
-  const leftParts = left.split('.').map((part) => Number.parseInt(part, 10));
-  const rightParts = right.split('.').map((part) => Number.parseInt(part, 10));
-  const length = Math.max(leftParts.length, rightParts.length);
-  for (let index = 0; index < length; index++) {
-    const leftValue = leftParts[index] ?? 0;
-    const rightValue = rightParts[index] ?? 0;
-    if (leftValue > rightValue) return 1;
-    if (leftValue < rightValue) return -1;
-  }
-  return 0;
-}
-
-function summarizeProbeText(text: string): string {
-  return text.replace(/\s+/g, ' ').trim().slice(0, 240);
 }
 
 /**
@@ -552,11 +407,6 @@ interface CommandRunOptions {
   forwardStdout?: boolean;
 }
 
-interface DownloadedLibraryEntries {
-  downloadedPlatforms: string[];
-  sharedFiles: string[];
-}
-
 /**
  * 生成唯一临时目录名
  */
@@ -658,7 +508,7 @@ export async function downloadToTemp(options: DownloadOptions): Promise<Download
       await spawnCodepac(args, tempDir, onProgress, onHeartbeat);
     }
 
-    return analyzeDownloadedLibrary({ tempDir, libDir, platforms, sparse, vars });
+    return analyzeDownloadedArtifact({ tempDir, libDir, platforms, sparse, vars });
   } catch (error) {
     // 清理临时目录
     try {
@@ -957,9 +807,11 @@ async function verifyGitDownloadResult(options: {
   expectedLfsPaths: string[];
 }): Promise<void> {
   const { libDir, platforms, sparse, vars, expectedLfsPaths } = options;
-  const result = await inspectDownloadedLibrary(libDir);
+  const result = await inspectDownloadedArtifact(libDir);
   const requestedTargets = new Set(collectRequestedPlatformTargets(platforms, sparse, vars));
-  const missingTargets = [...requestedTargets].filter((platform) => !result.downloadedPlatforms.includes(platform));
+  const missingTargets = [...requestedTargets].filter((platform) => (
+    !result.downloadedPlatforms.some((item) => item.normalizedName === platform)
+  ));
 
   if (missingTargets.length > 0) {
     throw new Error(`Git 下载结果缺少请求平台目录: ${missingTargets.join(', ')}`);
@@ -1147,104 +999,6 @@ async function readSmallTextFile(filePath: string): Promise<string | null> {
     return await fs.readFile(filePath, 'utf-8');
   } catch {
     return null;
-  }
-}
-
-async function analyzeDownloadedLibrary(options: {
-  tempDir: string;
-  libDir: string;
-  platforms: string[];
-  sparse?: object | string;
-  vars?: Record<string, string>;
-}): Promise<DownloadResult> {
-  const { tempDir, libDir, platforms, sparse, vars } = options;
-  const { downloadedPlatforms, sharedFiles } = await inspectDownloadedLibrary(libDir);
-
-  // 后处理：清理用户未请求的平台目录
-  // 例如用户只请求 macOS，但 codepac 下载了 macOS 和 macOS-asan
-  const requestedTargets = new Set(collectRequestedPlatformTargets(platforms, sparse, vars));
-  const platformDirs: string[] = [];
-  const cleanedPlatforms: string[] = [];
-
-  for (const platform of downloadedPlatforms) {
-    if (requestedTargets.has(platform)) {
-      // 请求平台直接命中，或通过 sparse 映射命中承载目录时保留
-      platformDirs.push(platform);
-    } else {
-      // 用户未请求的平台，删除
-      const platformPath = path.join(libDir, platform);
-      try {
-        await fs.rm(platformPath, { recursive: true, force: true });
-        cleanedPlatforms.push(platform);
-      } catch (err) {
-        logger.warn(`清理平台目录 ${platform} 失败: ${(err as Error).message}`);
-      }
-    }
-  }
-
-  return {
-    tempDir,
-    libDir,
-    allPlatformDirs: downloadedPlatforms,
-    platformDirs,
-    sharedFiles,
-    cleanedPlatforms,
-  };
-}
-
-async function inspectDownloadedLibrary(libDir: string): Promise<DownloadedLibraryEntries> {
-  let entries: Array<string | { name: string; isDirectory: () => boolean }> = [];
-  try {
-    const dirEntries = await fs.readdir(libDir, { withFileTypes: true });
-    entries = Array.isArray(dirEntries)
-      ? dirEntries as Array<string | { name: string; isDirectory: () => boolean }>
-      : [];
-  } catch {
-    entries = [];
-  }
-
-  const downloadedPlatforms: string[] = [];
-  const sharedFiles: string[] = [];
-
-  for (const entry of entries) {
-    const name = typeof entry === 'string' ? entry : entry.name;
-    const isDirectory = typeof entry === 'string' ? false : entry.isDirectory();
-    if (isDirectory && isPlatformDir(name)) {
-      const platformPath = path.join(libDir, name);
-      const platformHasFiles = await directoryHasFiles(platformPath);
-      if (platformHasFiles) {
-        // 标准化平台目录名（例如 "macos" -> "macOS"）
-        downloadedPlatforms.push(normalizePlatformValue(name));
-      } else {
-        sharedFiles.push(name);
-      }
-    } else {
-      sharedFiles.push(name);
-    }
-  }
-
-  return { downloadedPlatforms, sharedFiles };
-}
-
-async function directoryHasFiles(dirPath: string, depth: number = 0): Promise<boolean> {
-  if (depth > 32) {
-    return true;
-  }
-  try {
-    const entries = await fs.readdir(dirPath, { withFileTypes: true });
-    for (const entry of entries) {
-      const name = typeof entry === 'string' ? entry : entry.name;
-      if (name.startsWith('.')) continue;
-      if (typeof entry === 'string') return true;
-      if (typeof entry.isFile === 'function' && entry.isFile()) return true;
-      if (typeof entry.isSymbolicLink === 'function' && entry.isSymbolicLink()) return true;
-      if (entry.isDirectory() && await directoryHasFiles(path.join(dirPath, name), depth + 1)) {
-        return true;
-      }
-    }
-    return false;
-  } catch {
-    return false;
   }
 }
 

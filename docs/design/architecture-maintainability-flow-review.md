@@ -17,14 +17,14 @@
 ## 二、当前状态
 
 - 当前分支：`develop`
-- 本批基准提交：`44c5a2d`
+- 当前基准提交：`92aa1bf`
 - 软件包版本：`1.1.0-beta`
 - 配置版本：`1.2.0`
-- `v1.0.3..44c5a2d`：14 个提交，138 个文件发生变化
-- 当前生产代码：约 44,922 行
-- 当前测试代码：约 54,132 行
-- 最近验证：83 个测试文件，1,515 项通过，2 项跳过
-- 本轮开始时工作区存在四个未跟踪本地资料和 `log.txt`，实施过程不得删除或覆盖
+- `v1.0.3..92aa1bf`：24 个提交，179 个文件发生变化
+- 当前生产代码：约 51,366 行
+- 当前测试代码：约 60,956 行
+- 最近验证：100 个测试文件，1,682 项通过，2 项跳过
+- 本轮开始时工作区存在三份未跟踪本地文档和 `log.txt`，共四项，实施过程不得删除或覆盖
 
 ## 三、总体判断
 
@@ -189,8 +189,8 @@ flowchart TD
 | 2 | 统一项目依赖图 | 完成 | `phase2_core_review_tests`、`phase2_status_unavailable`、主代理 | `phase2_final_arch_review` 等三轮复核 | 通过 |
 | 3 | 分离 Registry 读取、迁移与恢复 | 完成 | `phase3_registry_core`、`phase3_check_workflow`、`phase3_write_command_tests`、主代理 | `phase3_final_arch_review` | 通过 |
 | 4 | 拆分 Store 变更协调与操作处理 | 完成 | 主代理、`phase4_test_structure` | `phase4_final_quality_review`、`phase4_replacement_regression_review` | 通过 |
-| 5 | 拆分 `link`、`check`、`migrate` 应用协调 | 执行中 | `phase5_link_investigation`、`phase5_check_investigation`、主代理 | `phase5_planning_cancel_final`、`phase5_store_git_final` 及交叉复核 | 前三批通过 |
-| 6 | 拆分 CodePac 客户端与下载执行 | 未开始 | 待分配 | 待执行 | 待执行 |
+| 5 | 拆分 `link`、`check`、`migrate` 应用协调 | 完成 | `phase5_link_investigation`、`phase5_check_investigation`、主代理 | `phase5_planning_cancel_final`、`phase5_store_git_final` 及交叉复核 | 通过 |
+| 6 | 拆分 CodePac 客户端与下载执行 | 执行中 | `stage6_codepac_download_review`、`stage6_git_features_review`、`stage6_architecture_scope_review`、主代理 | `stage6_batch1_review`、`stage6_batch2_review` | 第一、二批通过，第三至第六批未开始 |
 | 7 | 整理日志基础能力、类型和测试接口 | 未开始 | 待分配 | 待执行 | 待执行 |
 | 8 | 完整回归与最终架构复核 | 未开始 | 待分配 | 待执行 | 待执行 |
 
@@ -1196,9 +1196,264 @@ class StoreMigrationCoordinator {
 
 ### 阶段六：CodePac 与下载
 
-- 分离环境检查、命令执行器、CodePac 客户端、Git 轻量下载和下载产物分析。
-- `gitLightweightDownload` 的配置、迁移、命令行为、文档和测试原样保留。
-- Git sparse、Git LFS 和 minisize 现有算法原样保留。
+#### 目标与现状
+
+阶段六分离环境检查、外部命令执行、CodePac 客户端、Git 轻量下载、下载产物分析和下载方式选择。
+当前 `src/core/codepac.ts` 共 1,368 行，集中承担以上职责；对应测试文件共 2,257 行，也通过整模块模拟
+耦合所有场景。阶段五已经建立 `LinkDownloadCoordinator`，负责链接业务中的批次等待、失败等级、产物
+满足度和临时目录消费。阶段六继续使用该应用层边界，只替换其底层下载端口。
+
+三组独立调查同时确认以下现存问题：
+
+1. Git 失败后删除半成品目录失败仍会继续运行 CodePac，可能形成来源混合的临时产物。
+2. 下载库目录缺失、不可访问或枚举失败会被解释为空产物，上层可能把下载失败登记为平台不可用。
+3. 修复类下载的严格清理失败会覆盖主要下载异常，并使并行批次提前结束等待。
+4. Git 轻量下载只清理已有子模块的 Git 载荷，没有初始化递归子模块，也没有拉取和验证子模块 LFS。
+5. 嵌套 action 已解析 `fullgit`、`unshallow`、`disable_sparse`，执行下载时没有传递，配置声明没有生效。
+6. CodePac、Git 和环境检测使用三套进程执行方式，错误、保活、代理和输出处理不一致。
+7. 下载链缺少下载方式、回退原因、外部返回、产物检查和清理结果日志，用户复测后无法判断失败位置。
+8. 代理状态为进程内共享状态；无代理配置的链接请求没有主动清空前一请求设置。
+9. 平台名称规范化后再拼接删除路径，在大小写敏感文件系统中可能删除不到实际平台目录。
+10. `td config` 将关闭 Git 轻量下载描述为“完整拉取”，与 CodePac 默认 minisize 行为不一致。
+
+其中子模块、三项 action 参数和 sparse 路径校验已经由
+`docs/design/codepac-source-adaptation-flow-review.md` 明确要求，属于既定能力尚未完整实现。阶段六将这些问题
+放回各自职责模块修正，不增加迁移状态、延期记录或新旧并行流程。
+
+#### 修改边界
+
+允许修改：
+
+- `src/core/codepac.ts`：保留现有公开导出和默认导出，改为委托唯一的新实现。
+- 新增 `src/core/download/`：承载下载类型、命令执行、环境检查、CodePac 客户端、Git 轻量下载、产物分析和下载服务。
+- `src/core/check/collector.ts`：继续消费原有环境检查结果，只调整实现来源。
+- `src/core/link/download-coordinator.ts` 与下载相关类型：接入明确的下载端口，修正批次等待、错误保留和真实临时目录所有权。
+- `src/core/link/scope-executor.ts`：只移除产物判定和临时目录清理所构造的假下载请求，改用窄输入接口。
+- `src/core/link/coordinator.ts`：每次链接均传入本次代理设置，包含显式清空无代理状态。
+- `src/core/parser.ts`、`src/core/project-dependency-graph.ts`、`src/core/link/nested-dependency-coordinator.ts`、`src/types/index.ts`：只补齐三项 action 下载参数的计划构造、继承和传递。
+- `src/commands/config.ts`、README、CLI、CHANGELOG：只修正关闭轻量下载的行为描述，不改变配置名称和默认值。
+- 对应单元测试、链接交叉测试和集成测试。
+
+保持不变：
+
+- `LinkDownloadCoordinator` 继续决定普通失败跳过、完整性修复和布局扩展失败停止，以及同批任务全部结束后汇总。
+- Store 导入、布局转换、项目事务、Registry、空间计算和配置迁移不进入本阶段。
+- `utils/git.ts` 继续负责项目本地提交识别和项目子模块配置发现。
+- `codepac-cache.ts` 继续负责项目 `.cache` 的事务同步。
+- `DownloadResult` 字段及字段含义、Store 布局和 Registry 格式保持不变。
+- 空平台目录继续按共享内容处理；隐藏文件继续不用于认定平台目录包含业务内容。
+- `gitLightweightDownload` 配置项、默认值、`1.1.0` 至 `1.2.0` 迁移、命令入口和开关含义保持不变。
+- 软件包版本保持 `1.1.0-beta`，配置版本保持 `1.2.0`。
+- 阶段七的持久日志基础设施、公共类型整理和测试专用接口清理不提前实施。
+
+#### 目标调用关系
+
+```mermaid
+flowchart LR
+    CHECK[健康检查收集器] --> ENV[环境检查器]
+    LINK[LinkDownloadCoordinator] --> SERVICE[依赖下载服务]
+    SERVICE --> GIT[Git 轻量下载器]
+    SERVICE --> CP[CodePac 客户端]
+    SERVICE --> ART[下载产物分析器]
+    GIT --> RUN[外部命令执行器]
+    CP --> RUN
+    ENV --> RUN
+    FACADE[core/codepac.ts 公开入口] --> ENV
+    FACADE --> CP
+    FACADE --> SERVICE
+```
+
+`core/codepac.ts` 只保留历史公开入口的委托，不保留第二套 Git、CodePac 或产物分析算法。
+
+#### 核心接口
+
+```ts
+interface ProcessRequest {
+  command: string;
+  args: string[];
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  mode: 'argv' | 'shell-probe';
+  onProgress?: (message: string) => void;
+  onHeartbeat?: (message: string) => void;
+  onStdoutLine?: (line: string) => void;
+}
+
+interface ProcessResult {
+  started: boolean;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  durationMs: number;
+  stdoutTail: string;
+  stderrTail: string;
+  startError?: Error;
+}
+
+interface DependencyDownloader {
+  download(request: DependencyDownloadRequest): Promise<DownloadResult>;
+}
+
+interface DependencyDownloadRequest {
+  requestId: string;
+  url: string;
+  commit: string;
+  branch: string;
+  libName: string;
+  platforms: string[];
+  sparse?: object | string;
+  vars?: Record<string, string>;
+  behavior: DownloadBehavior;
+  onProgress?: (message: string) => void;
+  onHeartbeat?: (message: string) => void;
+  onTempDirCreated?: (tempDir: string, libDir: string) => void;
+}
+
+interface DownloadBehavior {
+  gitLightweightDownload: boolean;
+  fullGit: boolean;
+  unshallow: boolean;
+  disableSparse: boolean;
+}
+
+interface DownloadedPlatformEntry {
+  actualName: string;
+  normalizedName: string;
+}
+
+interface DownloadFailureCleanup {
+  status: 'not-created' | 'completed' | 'failed';
+  tempDir?: string;
+  error?: unknown;
+}
+
+class DependencyDownloadError extends Error {
+  readonly stage: 'prepare' | 'git' | 'fallback-cleanup' | 'codepac' | 'artifact' | 'final-cleanup';
+  readonly backend: 'none' | 'git' | 'codepac';
+  readonly primaryError: unknown;
+  readonly attempts: Array<{ backend: 'git' | 'codepac'; stage: string; error: unknown }>;
+  readonly cleanup: DownloadFailureCleanup;
+}
+```
+
+接口约束：
+
+- 外部命令执行器只返回结构化执行事实；环境检查器、Git 下载器和 CodePac 客户端分别解释业务含义。
+- 每次命令启动取得本次代理环境副本，日志只记录是否配置，不记录代理地址和变量值。
+- 默认下载服务持有唯一代理环境提供器；`setProxyConfig()` 更新其配置，`LinkCoordinator` 每次请求均调用该入口，下载服务开始处理请求时取得不可变环境副本。并行下载共享同一次请求配置，不读取后续变化中的对象。
+- 进度回调继续流式接收输出；标准输出和标准错误只保留有限尾部。`git ls-tree` 与 `git lfs ls-files` 等需要完整列表的命令通过逐行回调形成结构化结果，不在内存中保留整段原始输出。
+- Git 下载器返回“完成、条件不适用、失败”三种结果及明确原因；只有依赖下载服务决定是否改用 CodePac。
+- 产物分析器保存实际目录名与规范平台名的对应关系，删除实际目录，严格区分空目录、目录缺失和读取失败。
+- 下载服务唯一拥有临时根目录、Git 至 CodePac 的切换顺序和失败清理；`attempts` 保留 Git 与 CodePac 每次尝试的失败阶段，`primaryError` 保留最终导致请求失败的异常，`cleanup` 独立保留清理事实。
+- 下载服务成功返回时，临时目录所有权交给 `LinkDownloadCoordinator`；后者立即表达为 `consumer` 或 `conversion-queue`。失败清理完成时表达为 `released`，失败清理未完成时表达为 `retained-after-cleanup-failure`，并保留目录位置和清理异常。
+- `fullgit`、`unshallow`、`disable_sparse` 由 action 计划逐层继承。任一参数要求 CodePac 原生行为时，跳过自有 Git 轻量下载，并把对应参数交给 CodePac。
+- 三项 action 参数只作用于该 action 产生的依赖及其后代 action，不传播到同级或父级依赖；父级值与当前 action 显式值合并后写入执行计划和嵌套上下文。
+- `DownloadOptions` 在保留现有字段的基础上增加三项可选下载行为，默认均为 `false`；内部请求统一转换为必填的 `DownloadBehavior`。
+- CodePac 平台列表为空时不生成 `-p` 参数，避免形成缺少参数值的命令。
+- `setProxyConfig`、`isCodepacInstalled`、`checkCodepacEnvironment`、`getVersion`、`install`、`installSingle`、`update`、`downloadToTemp`、相关公开类型和默认导出继续存在，统一委托新模块。
+- 下载业务和公开 CodePac 客户端的 `onProgress`、`onHeartbeat`、`onTempDirCreated` 均为观察回调。回调异常只记录调试日志，不改变外部命令、下载结果或临时目录状态。
+
+外部行为保持项：
+
+- Git 轻量下载资格仍为平台列表非空、commit 格式有效、sparse 配置能够解析；任一条件不满足时直接使用 CodePac。
+- 十秒保活间隔和“仍在处理中，可能在同步大文件，期间无新日志”文案保持；每个并行命令使用独立计时器。
+- 外部命令失败仍优先使用标准错误作为错误信息；没有标准错误时再使用退出码、信号或启动错误。
+- `install` 的静默模式、CodePac 与 Git 参数数组、包含空格或特殊字符的目录行为保持。
+- `CodepacEnvironmentCheck`、`CommandProbeResult` 和健康检查展示结构保持。
+
+#### 下载顺序与失败规则
+
+```mermaid
+sequenceDiagram
+    participant Link as LinkDownloadCoordinator
+    participant Service as 依赖下载服务
+    participant Git as Git轻量下载器
+    participant CP as CodePac客户端
+    participant Artifact as 产物分析器
+
+    Link->>Service: 依赖、平台、变量、下载行为、请求编号
+    Service->>Service: 创建本次临时目录和配置
+    alt 允许自有Git轻量下载
+        Service->>Git: clone、sparse、checkout、LFS、submodule、minisize
+        alt Git失败
+            Git-->>Service: 失败阶段和原因
+            Service->>Service: 严格删除Git半成品
+            Service->>CP: CodePac install
+        end
+    else 使用CodePac原生行为
+        Service->>CP: CodePac install及action参数
+    end
+    Service->>Artifact: 严格检查并筛选实际下载内容
+    Artifact-->>Service: DownloadResult
+    Service-->>Link: 成功产物或保留原因链的错误
+```
+
+失败规则：
+
+1. Git 半成品清理成功后才能运行 CodePac；清理失败立即返回同时包含 Git 失败和清理失败的错误。
+2. 外部命令退出成功但库目录缺失、不是目录、不可读取或没有任何业务内容时，按下载失败处理。
+3. 未请求平台清理后再次检查实际结果；清理失败或目标仍存在时按产物处理失败，不返回成功结果。
+4. `LinkDownloadCoordinator.executeOne()` 捕获下载和清理异常并返回失败结果，失败所有权按实际清理结果记录；`execute()` 始终等待同批任务结束。
+5. 普通下载失败继续由上层跳过；完整性修复、平台修复和布局扩展失败继续由上层停止。
+6. 成功临时目录继续保留到 Store 或布局转换消费完成；下载服务只清理失败请求创建的临时目录。
+
+#### Git 轻量下载完整行为
+
+- 保持 `clone --filter=blob:none`、浅拉取、指定分支、关闭自动 LFS、远端过滤能力核验。
+- 保持目标提交直接检出失败后按提交浅拉取并重试。
+- 保持按 sparse 和请求平台选择主仓库 LFS 内容，未解析 LFS 指针触发 CodePac 切换。
+- 补齐 `git submodule update --init --recursive`。主仓库继续按请求平台和 sparse 选择 LFS；各递归子模块没有独立平台映射，按 CodePac 的递归 submodule 行为拉取该子模块全部 LFS，并验证子模块已经初始化且工作区内没有未解析 LFS 指针。
+- minisize 在主仓库和全部子模块验证完成后清理 Git 载荷，最后写入主仓库 `commit_hash`，该标记继续代表完整下载。
+- sparse 路径继续拒绝空值、绝对路径和 `..`，并补齐前导 `-` 与 Git 路径参数不能安全表达的字符校验。
+- 任一 Git、LFS、子模块、验证或 minisize 阶段失败均返回明确阶段，由下载服务执行一次严格切换。
+
+#### 六批实施顺序
+
+1. 外部命令执行与环境检查：提取统一执行器、代理环境副本和环境检查器；同批切换 `setProxyConfig`、`isCodepacInstalled`、`checkCodepacEnvironment` 及环境检查内部的 CodePac 版本探针并删除原实现，修正无代理请求未清空状态及 CodePac 存在性误判。公开 `getVersion` 归第三批迁移。
+2. 下载产物分析：提取平台与共享内容识别；同批让现有 `downloadToTemp` 委托新分析器并删除原分析实现，修正缺失目录误判、实际平台目录删除和清理后验证。
+3. CodePac 客户端：提取安装、单库安装、更新、版本和临时配置参数；同批切换对应公开入口并删除原实现，保留公开参数与错误含义。
+4. Git 轻量下载：提取 clone、sparse、LFS 和 minisize；同批让现有 `downloadToTemp` 委托新下载器并删除原 Git 实现，同时补齐递归子模块、子模块 LFS 和路径校验。
+5. 依赖下载服务与链接接入：提取唯一的方式选择、严格切换、临时目录和错误原因链；同批让 `downloadToTemp` 与 `LinkDownloadCoordinator` 委托该服务，删除原下载编排，修正并行批次清理异常覆盖主要错误并移除假请求。
+6. action 参数贯通与公开入口核对：在 action 计划和嵌套上下文贯通三项参数，核对所有公开导出只委托新模块，修正文档与配置帮助。
+
+每批完成后进行专项测试、构建、代码规范检查和差异检查。每批只提交该批职责，发现跨批问题先记录到
+本节，不在当前批次扩大修改。每批提取一个职责时必须在同批切换全部对应入口并删除原实现，任何提交均不得
+同时保留可执行的新旧两套实现。
+
+#### 验证矩阵
+
+| 批次 | 必须验证的场景 | 验证方式 |
+|---|---|---|
+| 1 | 命令成功、非零退出、信号退出、启动失败、分段输出、并行保活、回调异常、代理设置与清空、四项环境结果 | `npm test -- tests/core/process-runner.test.ts tests/core/codepac-environment.test.ts tests/commands/check-environment.test.ts` |
+| 2 | 普通平台、平台变体、纯 General、空平台目录、隐藏内容、缺失或不可读目录、大小写目录、未请求平台清理及清理失败 | `npm test -- tests/core/downloaded-artifact-analyzer.test.ts` |
+| 3 | 安装、单库安装、更新、版本、空平台参数、变量、sparse、代理、静默模式、特殊字符目录、标准错误和启动失败 | `npm test -- tests/core/codepac-client.test.ts` |
+| 4 | Git 成功、提交补拉、sparse 推导、LFS 选择与指针、递归子模块、子模块 LFS、危险路径、minisize 标记顺序 | `npm test -- tests/core/git-lightweight-downloader.test.ts` |
+| 5 | Git 成功、直接 CodePac、Git 切换 CodePac、切换清理失败、空产物、并行等待、主要异常与清理异常、临时目录消费 | `npm test -- tests/core/dependency-download-service.test.ts tests/core/link-download-coordinator.test.ts` |
+| 6 | 三项 action 参数继承与执行、七类链接下载阶段、配置开关传递、全部公开入口与类型委托及用户帮助 | `npm test -- tests/core/project-dependency-graph.test.ts tests/core/link-nested-dependency-coordinator.test.ts tests/integration/tc017-link-command.test.ts tests/commands/config-command.test.ts` |
+| 完整 | 健康检查、Store 完整性、配置迁移、全部链接流程和发布保护 | `npm run build`、`npm run lint`、`npm test`、`git diff --check` |
+
+新增测试文件名可以按现有测试目录调整，但每项场景必须有明确归属。原 `tests/core/codepac.test.ts` 的场景按职责迁移，
+不得通过删除断言减少覆盖。
+
+七类真实链接下载阶段逐项验收：`layout-expansion`、`link-new`、`missing-batch`、`supplement`、
+`nested-supplement`、`nested-general-supplement`、`nested-missing`。当前 `integrity-repair` 阶段只服务假清理请求，
+第五批移除假请求时同步从 `LinkDownloadStage` 删除；修复语义继续由用途表达。四种用途分别核对
+`normal`、`integrity-repair`、`platform-repair`、`layout-expansion` 的失败等级和清理行为。
+
+第五批接入验证必须同时运行 `link-scope-executor`、`link-nested-dependency-coordinator`、
+`link-layout-conversion-coordinator`、`link-platform-supplement-coordinator`、`link-download-coordinator` 和
+`tc017-link-command` 测试。第一至第五批每次切换公开入口后均运行仍保留在 `tests/core/codepac.test.ts` 的相关场景，
+直到这些场景按职责迁移完成，防止测试模拟旧模块后失去生产覆盖。
+
+#### 日志要求
+
+- 外部命令：请求编号、命令种类、参数摘要、工作目录、开始、结束、时长、退出码、信号和错误摘要。
+- 环境检查：CodePac 命令、Git 版本、两种 Git LFS 检查和 CodePac 版本的输入及结构化结果。
+- 下载服务：库、提交、请求平台、开关、action 下载参数、选择方式、切换原因、清理结果和最终结果。
+- Git 下载：clone、过滤能力、sparse、checkout、补拉、主仓库 LFS、子模块、子模块 LFS、验证和 minisize 各阶段返回。
+- CodePac：调用参数类别、平台键、临时配置位置、外部返回和失败类别。
+- 产物分析：实际平台、规范平台、保留平台、清理平台、共享文件数量、读取异常和清理后检查结果。
+- 链接层：继续记录业务失败等级、批次汇总和临时目录消费方，避免重复输出同一用户错误。
+- 所有日志隐藏代理地址、带身份信息的仓库地址、配置变量值和可能含凭据的环境变量。
 
 ### 阶段七：基础能力
 
@@ -1799,9 +2054,61 @@ class StoreMigrationCoordinator {
   跳过。TypeScript 构建、全项目 ESLint、`git diff --check` 和暂存差异检查通过。软件包版本保持 `1.1.0-beta`，配置版本
   保持 `1.2.0`；配置迁移、README、CHANGELOG、`.gitignore`、`gitLightweightDownload` 及四份本地资料保持原状。
 
-### 阶段 6 至阶段 8
+### 阶段 6
 
-- 状态：未开始。阶段五的 `link` 应用协调完成后才能进入。
+- 状态：执行中。阶段五应用协调已经完成，阶段六设计和第一批已经通过核对，后续批次尚未开始。
+- 调查范围：三个独立调查任务分别核对 CodePac 与下载全链、Git 轻量下载和 action 参数、阶段五与阶段六职责边界。
+  调查均为只读，没有修改生产代码和测试。
+- 架构判断：`codepac.ts` 仍属于“需要重构”；阶段五的 `LinkDownloadCoordinator` 边界可以保留。目标结构为唯一的
+  依赖下载服务依次调用 Git 或 CodePac，再调用严格产物分析器；历史公开入口只委托该服务。
+- 行为完整性：递归子模块、子模块 LFS、三项 action 参数和 sparse 路径约束属于既有 CodePac 源码适配计划，当前实现
+  尚未完整兑现。失败清理、空产物、批次等待、平台实际目录和代理清空属于本次调查发现的下载链缺陷，分别在所属模块
+  修正，不建立附加状态。
+- 实施计划：按外部命令与环境、产物分析、CodePac 客户端、Git 轻量下载、统一下载服务、action 参数与公开入口六批推进。
+  每批均有专项测试、日志要求、构建、代码规范和差异检查；第六批后运行完整测试和发布保护核对。
+- 发布保护：软件包版本保持 `1.1.0-beta`，配置版本保持 `1.2.0`；配置迁移、README、CHANGELOG、`.gitignore`、
+  `gitLightweightDownload` 配置与命令入口以及四份本地资料保持完整。
+
+#### 阶段六第一批：外部命令执行与环境检查
+
+- 状态：完成。新增 `src/core/download/process-runner.ts`、`proxy-environment.ts` 和
+  `codepac-environment.ts`，统一处理外部命令事实、代理环境快照和 CodePac/Git/Git LFS 环境检测。
+- 公开入口：`codepac.ts` 的 `setProxyConfig`、`isCodepacInstalled`、`checkCodepacEnvironment` 已委托新模块；
+  `getVersion`、`install`、`installSingle`、`update`、`downloadToTemp` 和 Git/CodePac 下载算法保持原实现，留待后续批次。
+  原环境探针、旧代理缓存和相关辅助函数已删除，没有保留第二套环境检查流程。
+- 执行器事实：`ProcessRunner` 返回启动状态、退出码、信号、耗时、有限 stdout/stderr 尾部和启动错误；支持 argv 与
+  shell probe、分段输出、跨数据块逐行输出、十秒独立保活、回调异常隔离和同步启动失败转结构化结果。
+- 代理与安全：每次命令取得不可变环境副本；显式无代理会清空本模块配置；日志统一隐藏 URL、SSH/scp 仓库地址、
+  带身份参数、敏感字段值、标准错误和启动错误中的凭据，不记录代理地址、环境变量值或配置变量值。
+- 环境结果：继续提供 `CommandProbeResult`、`CodepacEnvironmentCheck` 四项结果和既有健康检查展示；
+  `isCodepacInstalled` 改为检查 `command -v codepac`，不再把 Git 或 Git LFS 异常误报为 CodePac 未安装。
+- 测试：新增 `tests/core/process-runner.test.ts` 8 项、`tests/core/codepac-environment.test.ts` 3 项，覆盖启动失败、
+  非零退出、信号、输出上限、并行保活、代理设置与清空、回调异常、日志脱敏和环境结果分项；与既有 CodePac、健康检查
+  专项合计 85 项通过、1 项按设计跳过。`npm run build`、`npm run lint`、`git diff --check` 通过。
+- 范围核对：未修改下载算法、Link、Store、Registry、配置版本、软件包版本、README、CHANGELOG、`.gitignore` 或四份
+  历史未跟踪资料。独立复核任务 `stage6_batch1_review` 已核对职责、行为、日志安全和边界测试，最终结果为高等级 0、中等级 0、低等级 0。
+
+#### 阶段六第二批：下载产物分析
+
+- 状态：完成。独立复核高等级 0、中等级 0；深度目录边界已改为真实目录超限即明确失败。
+- 新增 `src/core/download/downloaded-artifact-analyzer.ts`，统一执行下载目录读取、平台目录识别、共享内容识别、General
+  空业务校验、未请求平台清理和清理后目录验证；`codepac.ts` 的 `downloadToTemp` 与 Git 下载结果校验均委托该模块，旧的
+  产物分析实现已删除，没有保留两套平台识别流程。
+- 识别规则：平台目录按大小写不敏感名称标准化，保留实际目录名用于删除；空平台目录作为共享条目处理；隐藏业务文件计入
+  内容；`.git`、`.gitmodules`、`commit_hash` 和 `commit_message` 只作为下载元数据，不单独构成业务内容。库目录缺失、不可读取、
+  只有元数据或真实目录为空时返回明确下载失败。
+- 清理规则：未请求平台使用实际目录路径删除，删除后再次读取验证；删除失败或目录仍存在会中止本次下载并保留错误原因。
+  分析日志覆盖输入目录、请求平台、识别结果、清理对象、验证结果和最终产物摘要。
+- 测试：新增 `tests/core/downloaded-artifact-analyzer.test.ts` 9 项，覆盖普通平台、平台变体、纯 General、空平台目录、空共享目录、隐藏内容、
+  元数据-only 产物、缺失目录和非目录路径；与既有 `tests/core/codepac.test.ts` 合计 81 项通过、1 项按设计跳过。定向构建、ESLint 和差异检查通过。
+  完整测试主体 103 个文件中 102 个文件通过、1692 项通过、2 项按设计跳过；10 项失败均为既有初始化测试在全量运行时共同使用
+  `~/.tanmi-dock-test-tmp` 产生的 EPERM，单独运行 `tc022-init-command.test.ts` 的 13 项全部通过，未发现本批代码相关失败。
+- 范围核对：未修改 CodePac 安装、更新、Git 下载算法、Link、Store、Registry、配置版本、软件包版本、README、CHANGELOG、
+  `.gitignore` 或四份历史未跟踪资料。
+
+### 阶段 7 至阶段 8
+
+- 状态：未开始。阶段六完成并通过独立复核后才能进入。
 - 每阶段进入实施时追加独立记录，禁止一次性标记完成。
 
 ## 十五、最终验收
