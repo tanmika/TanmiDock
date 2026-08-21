@@ -91,4 +91,31 @@ describe('LinkDownloadCoordinator', () => {
     const result = await new LinkDownloadCoordinator().execute([{ ...request(), onHeartbeat: () => { throw new Error('heartbeat callback'); }, onProgress: () => { throw new Error('progress callback'); } }]);
     expect(result[0].status).toBe('completed');
   });
+
+  it('临时目录回调异常不会中断下载', async () => {
+    vi.spyOn(codepac, 'downloadToTemp').mockImplementationOnce(async (options) => {
+      options.onTempDirCreated?.('/tmp/callback-temp', '/tmp/callback-temp/demo');
+      return { tempDir: '/tmp/callback-temp', libDir: '/tmp/callback-temp/demo', allPlatformDirs: [], platformDirs: [], sharedFiles: ['README'], cleanedPlatforms: [] };
+    });
+    const result = await new LinkDownloadCoordinator().execute([{ ...request(), onTempDirCreated: () => { throw new Error('callback'); } }]);
+    expect(result[0].status).toBe('completed');
+  });
+
+  it('严格清理失败返回失败结果且不阻断同批其他请求', async () => {
+    const tempDir = '/tmp/cleanup-failed';
+    vi.spyOn(codepac, 'downloadToTemp').mockImplementation(async (options) => {
+      options.onTempDirCreated?.(tempDir, `${tempDir}/demo`);
+      throw new Error('download-failed');
+    });
+    const rm = vi.spyOn(fs, 'rm').mockRejectedValue(new Error('cleanup-failed'));
+    const outcomes = await new LinkDownloadCoordinator().execute([
+      { ...request(), purpose: 'layout-expansion' },
+      { ...request(), requestId: 'second', purpose: 'normal' },
+    ]);
+    expect(outcomes).toHaveLength(2);
+    expect(outcomes[0].status === 'failed' && outcomes[0].ownership?.kind).toBe('retained-after-cleanup-failure');
+    expect(outcomes[1].status).toBe('failed');
+    expect(outcomes[1].status === 'failed' && outcomes[1].ownership?.kind).toBe('retained-after-cleanup-failure');
+    rm.mockRestore();
+  });
 });

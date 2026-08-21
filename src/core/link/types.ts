@@ -416,7 +416,8 @@ export interface LinkDownloadAssessment {
 export type LinkDownloadTempDirOwnership =
   | { kind: 'coordinator'; tempDir: string }
   | { kind: 'conversion-queue'; tempDir: string }
-  | { kind: 'released'; tempDir: string };
+  | { kind: 'released'; tempDir: string }
+  | { kind: 'retained-after-cleanup-failure'; tempDir: string; error: unknown };
 
 export interface LinkDownloadCompletedOutcome {
   status: 'completed';

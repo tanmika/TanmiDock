@@ -1,0 +1,181 @@
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import * as logger from '../../utils/logger.js';
+import { getBaseKeyForCodepac } from '../platform.js';
+import { analyzeDownloadedArtifact } from './downloaded-artifact-analyzer.js';
+import { tryDownloadWithGit, generateTempDirName } from './git-lightweight-downloader.js';
+import { install } from './codepac-client.js';
+
+export interface DependencyDownloadOptions {
+  url: string;
+  commit: string;
+  branch: string;
+  libName: string;
+  platforms: string[];
+  sparse?: object | string;
+  vars?: Record<string, string>;
+  useGitLightweightDownload?: boolean;
+  fullGit?: boolean;
+  unshallow?: boolean;
+  disableSparse?: boolean;
+  onProgress?: (msg: string) => void;
+  onHeartbeat?: (msg: string) => void;
+  onTempDirCreated?: (tempDir: string, libDir: string) => void;
+}
+
+export interface DependencyDownloadResult {
+  tempDir: string;
+  libDir: string;
+  allPlatformDirs: string[];
+  platformDirs: string[];
+  sharedFiles: string[];
+  cleanedPlatforms: string[];
+}
+
+export type DownloadFailureCleanup =
+  | { status: 'not-created' }
+  | { status: 'completed'; tempDir: string }
+  | { status: 'failed'; tempDir: string; error: unknown };
+
+export class DependencyDownloadError extends Error {
+  readonly stage: 'prepare' | 'git' | 'fallback-cleanup' | 'codepac' | 'artifact' | 'final-cleanup';
+  readonly backend: 'none' | 'git' | 'codepac';
+  readonly primaryError: unknown;
+  readonly attempts: Array<{ backend: 'git' | 'codepac'; stage: string; error: unknown }>;
+  readonly cleanup: DownloadFailureCleanup;
+  readonly cleanupAttempts: DownloadFailureCleanup[];
+
+  constructor(message: string, options: {
+    stage: DependencyDownloadError['stage'];
+    backend: DependencyDownloadError['backend'];
+    primaryError: unknown;
+    attempts?: DependencyDownloadError['attempts'];
+    cleanup?: DownloadFailureCleanup;
+    cleanupAttempts?: DownloadFailureCleanup[];
+  }) {
+    super(message);
+    this.name = 'DependencyDownloadError';
+    this.stage = options.stage;
+    this.backend = options.backend;
+    this.primaryError = options.primaryError;
+    this.attempts = options.attempts ?? [];
+    this.cleanup = options.cleanup ?? { status: 'not-created' };
+    this.cleanupAttempts = options.cleanupAttempts ?? (this.cleanup.status === 'failed' ? [this.cleanup] : []);
+  }
+}
+
+function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+
+function observe<T extends unknown[]>(label: string, callback: ((...args: T) => void) | undefined, ...args: T): void {
+  if (!callback) return;
+  try {
+    callback(...args);
+  } catch (error) {
+    logger.debug(`[download-service] 观察回调异常: callback=${label}, message=${messageOf(error)}, action=continue`);
+  }
+}
+
+async function removeDirectory(tempDir: string): Promise<DownloadFailureCleanup> {
+  try {
+    await fs.rm(tempDir, { recursive: true, force: true });
+    return { status: 'completed', tempDir };
+  } catch (error) {
+    return { status: 'failed', tempDir, error };
+  }
+}
+
+/** 唯一负责一次依赖下载的方式选择、切换、临时目录和失败原因链。 */
+export async function downloadDependency(options: DependencyDownloadOptions): Promise<DependencyDownloadResult> {
+  const tempDir = path.join(os.tmpdir(), generateTempDirName());
+  const libDir = path.join(tempDir, options.libName);
+  const configPath = path.join(tempDir, 'codepac-dep.json');
+  const behavior = {
+    gitLightweightDownload: options.useGitLightweightDownload ?? true,
+    fullGit: options.fullGit ?? false,
+    unshallow: options.unshallow ?? false,
+    disableSparse: options.disableSparse ?? false,
+  };
+  const attempts: DependencyDownloadError['attempts'] = [];
+  let backend: DependencyDownloadError['backend'] = 'none';
+  logger.debug(`[download-service] 开始: lib=${options.libName}, commit=${options.commit}, platforms=${options.platforms.join(',') || 'none'}, ` +
+    `gitLightweight=${behavior.gitLightweightDownload}, fullGit=${behavior.fullGit}, unshallow=${behavior.unshallow}, disableSparse=${behavior.disableSparse}`);
+
+  try {
+    await fs.mkdir(tempDir, { recursive: true });
+    observe('onTempDirCreated', options.onTempDirCreated, tempDir, libDir);
+    const config: Record<string, unknown> = {
+      version: '1.0.0',
+      repos: { common: [{ url: options.url, commit: options.commit, branch: options.branch, dir: options.libName, ...(options.sparse && !behavior.disableSparse ? { sparse: options.sparse } : {}) }] },
+      ...(options.vars && Object.keys(options.vars).length > 0 ? { vars: options.vars } : {}),
+    };
+    await fs.writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
+
+    const canUseGit = behavior.gitLightweightDownload && !behavior.fullGit && !behavior.unshallow && !behavior.disableSparse;
+    let gitCompleted = false;
+    if (canUseGit) {
+      backend = 'git';
+      try {
+        gitCompleted = await tryDownloadWithGit({
+          ...options,
+          onProgress: (message) => observe('onProgress', options.onProgress, message),
+          onHeartbeat: (message) => observe('onHeartbeat', options.onHeartbeat, message),
+        }, tempDir, libDir);
+      } catch (error) {
+        attempts.push({ backend: 'git', stage: 'git', error });
+        observe('onProgress', options.onProgress, `Git 轻量下载失败，切换 codepac 下载: ${messageOf(error)}`);
+        const cleanup = await removeDirectory(libDir);
+        if (cleanup.status === 'failed') {
+          throw new DependencyDownloadError(`Git 轻量下载失败: ${messageOf(error)}; 半成品清理失败: ${messageOf(cleanup.error)}`, {
+            stage: 'fallback-cleanup', backend: 'git', primaryError: error, attempts, cleanup,
+          });
+        }
+        logger.debug(`[download-service] Git 半成品已清理，允许切换: lib=${options.libName}`);
+      }
+    }
+    if (!gitCompleted) {
+      backend = 'codepac';
+      try {
+        const platforms = [...new Set(options.platforms.map(getBaseKeyForCodepac))];
+        await install({
+          configPath,
+          targetDir: tempDir,
+          platform: platforms,
+          onProgress: (message) => observe('onProgress', options.onProgress, message),
+          onHeartbeat: (message) => observe('onHeartbeat', options.onHeartbeat, message),
+        });
+      } catch (error) {
+        attempts.push({ backend: 'codepac', stage: 'codepac', error });
+        throw new DependencyDownloadError(`CodePac 下载失败: ${messageOf(error)}`, {
+          stage: 'codepac', backend: 'codepac', primaryError: error, attempts,
+        });
+      }
+    }
+
+    try {
+      const result = await analyzeDownloadedArtifact({ tempDir, libDir, platforms: options.platforms, sparse: behavior.disableSparse ? undefined : options.sparse, vars: options.vars });
+      logger.debug(`[download-service] 完成: lib=${options.libName}, backend=${backend}, temp=${tempDir}, platforms=${result.platformDirs.join(',') || 'none'}, shared=${result.sharedFiles.length}`);
+      return result;
+    } catch (error) {
+      throw new DependencyDownloadError(`下载产物分析失败: ${messageOf(error)}`, {
+        stage: 'artifact', backend, primaryError: error, attempts,
+      });
+    }
+  } catch (error) {
+    const failure = error instanceof DependencyDownloadError ? error : new DependencyDownloadError(`下载库失败: ${messageOf(error)}`, {
+      stage: 'prepare', backend, primaryError: error, attempts,
+    });
+    const cleanup = await removeDirectory(tempDir);
+    const finalMessage = failure.message.startsWith('下载库失败') ? failure.message : `下载库失败: ${failure.message}`;
+    const preservedCleanup = failure.cleanup.status === 'failed' ? failure.cleanup : cleanup;
+    const cleanupAttempts = [
+      ...failure.cleanupAttempts,
+      ...(cleanup.status === 'failed' && !failure.cleanupAttempts.includes(cleanup) ? [cleanup] : []),
+    ];
+    const final = cleanup.status === 'failed'
+      ? new DependencyDownloadError(`${finalMessage}; 最终清理失败: ${messageOf(cleanup.error)}`, { stage: 'final-cleanup', backend: failure.backend, primaryError: failure.primaryError, attempts: failure.attempts, cleanup, cleanupAttempts })
+      : new DependencyDownloadError(finalMessage, { stage: failure.stage, backend: failure.backend, primaryError: failure.primaryError, attempts: failure.attempts, cleanup: preservedCleanup, cleanupAttempts });
+    logger.warn(`[download-service] 失败: lib=${options.libName}, backend=${final.backend}, stage=${final.stage}, cleanup=${final.cleanup.status}, message=${final.message}`);
+    throw final;
+  }
+}

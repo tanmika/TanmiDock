@@ -2132,6 +2132,21 @@ sequenceDiagram
 - 范围核对：未修改依赖下载服务、Link、Store、Registry、配置版本、软件包版本、README、CHANGELOG、`.gitignore` 或四份历史
   未跟踪资料。
 
+#### 阶段六第五批：统一依赖下载服务与链接接入
+
+- 状态：完成。新增 `src/core/download/dependency-download-service.ts`，统一负责临时目录、Git/CodePac 选择、严格切换、产物分析、
+  失败清理和错误原因链；`codepac.ts` 已精简为公开门面，`LinkDownloadCoordinator` 继续通过该门面调用唯一下载实现，没有保留
+  第二套下载编排。
+- 切换与清理：Git 失败后先清理半成品，清理失败立即停止并保留 Git 与清理错误；CodePac、产物分析和最终临时目录清理失败均保留
+  阶段、后端、主要错误和全部清理事实，`DependencyDownloadError.cleanupAttempts` 同时记录多次清理失败。成功目录继续交给 Store 或布局转换消费；链接层清理失败表达为
+  `retained-after-cleanup-failure`，批次继续等待其余请求完成。
+- 链接接入：普通下载失败继续返回可跳过结果，完整性修复、平台修复和布局扩展保持致命等级；`onTempDirCreated`、进度和保活回调
+  均作为观察通知，异常记录调试信息后继续业务流程。CodePac 安装支持多平台参数，空平台不生成 `-p`。
+- 测试与验证：新增下载服务专项测试 6 项，协调器专项 8 项；与 CodePac、Git 下载器和客户端专项合计 97 项通过、1 项按设计跳过。
+  `npm run build`、`npm run lint` 和 `git diff --check` 均通过，独立复核确认高等级问题为 0。
+- 范围核对：`fullGit`、`unshallow`、`disableSparse` 到 action 参数的贯通留待第六批；本批未修改 Store、Registry、配置版本、软件包
+  版本、README、CHANGELOG、`.gitignore` 或四份历史未跟踪资料。
+
 ### 阶段 7 至阶段 8
 
 - 状态：未开始。阶段六完成并通过独立复核后才能进入。

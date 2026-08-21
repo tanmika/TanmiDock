@@ -11,8 +11,9 @@ let temporaryConfigSequence = 0;
 export interface InstallOptions {
   configPath: string;
   targetDir: string;
-  platform?: string;
+  platform?: string | string[];
   onProgress?: (message: string) => void;
+  onHeartbeat?: (message: string) => void;
   silent?: boolean;
 }
 
@@ -24,6 +25,7 @@ export interface InstallSingleOptions {
   platform?: string;
   sparse?: object | string;
   onProgress?: (message: string) => void;
+  onHeartbeat?: (message: string) => void;
   silent?: boolean;
 }
 
@@ -38,6 +40,7 @@ interface CodepacCommandOptions {
   args: string[];
   cwd: string;
   onProgress?: (message: string) => void;
+  onHeartbeat?: (message: string) => void;
   silent?: boolean;
   failurePrefix: string;
 }
@@ -50,6 +53,7 @@ async function runCodepacCommand(options: CodepacCommandOptions): Promise<void> 
     mode: 'argv',
     stdio: options.silent ? 'ignore' : 'pipe',
     onProgress: options.silent ? undefined : options.onProgress,
+    onHeartbeat: options.onHeartbeat,
   });
 
   logger.debug(
@@ -95,12 +99,13 @@ export async function install(options: InstallOptions): Promise<void> {
     '--configfile', configFileName,
     '--targetdir', options.targetDir,
   ];
-  if (options.platform) args.push('-p', options.platform);
+  if (options.platform && (!Array.isArray(options.platform) || options.platform.length > 0)) args.push('-p', ...(Array.isArray(options.platform) ? options.platform : [options.platform]));
 
   await runCodepacCommand({
     args,
     cwd: configDir,
     onProgress: options.onProgress,
+    onHeartbeat: options.onHeartbeat,
     silent: options.silent,
     failurePrefix: 'codepac 命令执行失败',
   });
@@ -131,6 +136,7 @@ export async function installSingle(options: InstallSingleOptions): Promise<void
       targetDir: path.dirname(options.targetDir),
       platform: options.platform,
       onProgress: options.onProgress,
+      onHeartbeat: options.onHeartbeat,
       silent: options.silent,
     });
   } finally {

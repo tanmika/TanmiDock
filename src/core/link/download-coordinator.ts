@@ -25,14 +25,14 @@ function assess(request: LinkDownloadRequest, result: codepac.DownloadResult): L
   return { downloadedRequested, satisfiedRequested, unavailableRequested, hasAnyPlatformArtifacts, isPureGeneral };
 }
 
-async function cleanup(request: LinkDownloadRequest, tempDir: string, strict = false): Promise<void> {
+async function cleanup(request: LinkDownloadRequest, tempDir: string): Promise<unknown | undefined> {
     debug(`[link-download] 临时目录清理开始: requestId=${request.requestId}, stage=${request.cleanupStage ?? request.stage}, lib=${request.libName}, commit=${request.commit}, temp=${tempDir}`);
   try {
     await fs.rm(tempDir, { recursive: true, force: true });
     debug(`[link-download] 临时目录清理完成: requestId=${request.requestId}, stage=cleanup, purpose=${request.purpose}, lib=${request.libName}, commit=${request.commit}, temp=${tempDir}, output=removed`);
   } catch (error) {
     warn(`[link-download] 临时目录清理失败: requestId=${request.requestId}, stage=${request.cleanupStage ?? request.stage}, lib=${request.libName}, commit=${request.commit}, temp=${tempDir}, message=${error instanceof Error ? error.message : String(error)}, purpose=${request.purpose}, Store 缓存保持有效`);
-    if (strict) throw error;
+    return error;
   }
 }
 
@@ -77,7 +77,12 @@ export class LinkDownloadCoordinator {
         url: request.url, commit: request.commit, branch: request.branch, libName: request.libName,
         platforms: request.platforms, sparse: request.sparse, vars: request.vars,
         useGitLightweightDownload: request.gitLightweightDownload,
-        onTempDirCreated: (dir, libDir) => { tempDir = dir; request.onTempDirCreated?.(dir, libDir); },
+        onTempDirCreated: (dir, libDir) => {
+          tempDir = dir;
+          try { request.onTempDirCreated?.(dir, libDir); } catch (error) {
+            debug(`[link-download] 回调异常: requestId=${request.requestId}, stage=${request.stage}, purpose=${request.purpose}, callback=onTempDirCreated, message=${error instanceof Error ? error.message : String(error)}, action=continue`);
+          }
+        },
         onHeartbeat: (message) => {
           try { request.onHeartbeat?.(message); } catch (error) {
             debug(`[link-download] 回调异常: requestId=${request.requestId}, stage=${request.stage}, purpose=${request.purpose}, callback=onHeartbeat, message=${error instanceof Error ? error.message : String(error)}, action=continue`);
@@ -99,9 +104,14 @@ export class LinkDownloadCoordinator {
       return outcome;
     } catch (error) {
       const fatal = request.purpose === 'integrity-repair' || request.purpose === 'layout-expansion' || request.purpose === 'platform-repair';
-      if (tempDir) await cleanup(request, tempDir, fatal);
+      const cleanupError = tempDir ? await cleanup(request, tempDir) : undefined;
       debug(`[link-download] 请求失败: requestId=${request.requestId}, stage=download, purpose=${request.purpose}, lib=${request.libName}, commit=${request.commit}, fatal=${fatal}, strategy=${fatal ? 'abort' : 'skip'}, message=${error instanceof Error ? error.message : String(error)}`);
-      const outcome: LinkDownloadFailedOutcome = { status: 'failed', requestId: request.requestId, error, fatal, ownership: tempDir ? { kind: 'released', tempDir } : undefined };
+      const ownership = tempDir
+        ? cleanupError
+          ? { kind: 'retained-after-cleanup-failure' as const, tempDir, error: cleanupError }
+          : { kind: 'released' as const, tempDir }
+        : undefined;
+      const outcome: LinkDownloadFailedOutcome = { status: 'failed', requestId: request.requestId, error, fatal, ownership };
       return outcome;
     }
   }
@@ -112,7 +122,8 @@ export function assessLinkDownloadResult(request: LinkDownloadRequest, result: c
 }
 
 export async function cleanupLinkDownloadTempDir(request: LinkDownloadRequest, tempDir: string, strict = false): Promise<void> {
-  await cleanup(request, tempDir, strict);
+  const error = await cleanup(request, tempDir);
+  if (strict && error) throw error;
 }
 
 /** Store 导入或布局转换消费完成后，由调用方显式释放下载产物。 */
@@ -122,5 +133,6 @@ export async function releaseLinkDownloadTempDir(
   strict = false
 ): Promise<void> {
   if (outcome.ownership.kind === 'conversion-queue' || outcome.ownership.kind === 'released') return;
-  await cleanup(request, outcome.result.tempDir, strict);
+  const error = await cleanup(request, outcome.result.tempDir);
+  if (strict && error) throw error;
 }
