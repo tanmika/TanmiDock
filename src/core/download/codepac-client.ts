@@ -15,6 +15,9 @@ export interface InstallOptions {
   onProgress?: (message: string) => void;
   onHeartbeat?: (message: string) => void;
   silent?: boolean;
+  fullGit?: boolean;
+  unshallow?: boolean;
+  disableSparse?: boolean;
 }
 
 export interface InstallSingleOptions {
@@ -100,6 +103,9 @@ export async function install(options: InstallOptions): Promise<void> {
     '--targetdir', options.targetDir,
   ];
   if (options.platform && (!Array.isArray(options.platform) || options.platform.length > 0)) args.push('-p', ...(Array.isArray(options.platform) ? options.platform : [options.platform]));
+  if (options.fullGit) args.push('--fullgit');
+  if (options.unshallow) args.push('--unshallow');
+  if (options.disableSparse) args.push('--disable_sparse');
 
   await runCodepacCommand({
     args,

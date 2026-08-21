@@ -225,6 +225,9 @@ describe('LinkLayoutConversionCoordinator', () => {
       stages: ['initial'],
       vars: { FEATURE: '1' },
       useGitLightweightDownload: true,
+      fullGit: true,
+      unshallow: true,
+      disableSparse: true,
       requestIdentity: 'request-A',
     } as PendingPlatformLayoutConversion;
     const expandedDownload = {
@@ -264,6 +267,9 @@ describe('LinkLayoutConversionCoordinator', () => {
         purpose: 'layout-expansion',
         platforms: ['macOS', 'iOS'],
         gitLightweightDownload: true,
+        fullGit: true,
+        unshallow: true,
+        disableSparse: true,
       }),
     ]);
     expect(replaceDownloadResult).toHaveBeenCalledWith(

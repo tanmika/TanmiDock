@@ -299,7 +299,8 @@ async function queuePlatformLayoutConversionIfNeeded(
   stage: string,
   vars: Record<string, string> | undefined,
   useGitLightweightDownload: boolean,
-  presentation: LinkScopePresentation
+  presentation: LinkScopePresentation,
+  downloadOptions?: { fullGit?: boolean; unshallow?: boolean; disableSparse?: boolean }
 ): Promise<boolean> {
   if (!hasSingleGeneralStoreLayout(registry, dependency)) return false;
   if (platforms.length === 0) return false;
@@ -309,7 +310,8 @@ async function queuePlatformLayoutConversionIfNeeded(
     platforms,
     stage,
     vars,
-    useGitLightweightDownload
+    useGitLightweightDownload,
+    downloadOptions?.fullGit, downloadOptions?.unshallow, downloadOptions?.disableSparse
   );
   presentation.present({
     kind: 'dependency',

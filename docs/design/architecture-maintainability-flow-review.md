@@ -190,7 +190,7 @@ flowchart TD
 | 3 | 分离 Registry 读取、迁移与恢复 | 完成 | `phase3_registry_core`、`phase3_check_workflow`、`phase3_write_command_tests`、主代理 | `phase3_final_arch_review` | 通过 |
 | 4 | 拆分 Store 变更协调与操作处理 | 完成 | 主代理、`phase4_test_structure` | `phase4_final_quality_review`、`phase4_replacement_regression_review` | 通过 |
 | 5 | 拆分 `link`、`check`、`migrate` 应用协调 | 完成 | `phase5_link_investigation`、`phase5_check_investigation`、主代理 | `phase5_planning_cancel_final`、`phase5_store_git_final` 及交叉复核 | 通过 |
-| 6 | 拆分 CodePac 客户端与下载执行 | 执行中 | `stage6_codepac_download_review`、`stage6_git_features_review`、`stage6_architecture_scope_review`、主代理 | `stage6_batch1_review`、`stage6_batch2_review` | 第一、二批通过，第三至第六批未开始 |
+| 6 | 拆分 CodePac 客户端与下载执行 | 完成 | `stage6_codepac_download_review`、`stage6_git_features_review`、`stage6_architecture_scope_review`、主代理 | `stage6_batch1_review`、`stage6_batch2_review`、`stage6_batch4_review`、`stage6_batch5_review`、`stage6_batch6_review` | 六批通过 |
 | 7 | 整理日志基础能力、类型和测试接口 | 未开始 | 待分配 | 待执行 | 待执行 |
 | 8 | 完整回归与最终架构复核 | 未开始 | 待分配 | 待执行 | 待执行 |
 
@@ -2056,13 +2056,13 @@ sequenceDiagram
 
 ### 阶段 6
 
-- 状态：执行中。阶段五应用协调已经完成，阶段六设计和第一批已经通过核对，后续批次尚未开始。
+- 状态：完成。六批实现、专项复核和完整验收已完成。
 - 调查范围：三个独立调查任务分别核对 CodePac 与下载全链、Git 轻量下载和 action 参数、阶段五与阶段六职责边界。
   调查均为只读，没有修改生产代码和测试。
 - 架构判断：`codepac.ts` 仍属于“需要重构”；阶段五的 `LinkDownloadCoordinator` 边界可以保留。目标结构为唯一的
   依赖下载服务依次调用 Git 或 CodePac，再调用严格产物分析器；历史公开入口只委托该服务。
 - 行为完整性：递归子模块、子模块 LFS、三项 action 参数和 sparse 路径约束属于既有 CodePac 源码适配计划，当前实现
-  尚未完整兑现。失败清理、空产物、批次等待、平台实际目录和代理清空属于本次调查发现的下载链缺陷，分别在所属模块
+  已全部兑现。失败清理、空产物、批次等待、平台实际目录和代理清空属于本次调查发现的下载链缺陷，分别在所属模块
   修正，不建立附加状态。
 - 实施计划：按外部命令与环境、产物分析、CodePac 客户端、Git 轻量下载、统一下载服务、action 参数与公开入口六批推进。
   每批均有专项测试、日志要求、构建、代码规范和差异检查；第六批后运行完整测试和发布保护核对。
@@ -2146,6 +2146,20 @@ sequenceDiagram
   `npm run build`、`npm run lint` 和 `git diff --check` 均通过，独立复核确认高等级问题为 0。
 - 范围核对：`fullGit`、`unshallow`、`disableSparse` 到 action 参数的贯通留待第六批；本批未修改 Store、Registry、配置版本、软件包
   版本、README、CHANGELOG、`.gitignore` 或四份历史未跟踪资料。
+
+#### 阶段六第六批：action 参数贯通与公开入口核对
+
+- 状态：完成。`fullGit`、`unshallow`、`disableSparse` 从 action 解析、`ActionExecutionPlan`、依赖图节点和
+  `NestedContext` 传递到嵌套下载、平台补充和布局扩展请求；父级值与当前 action 显式值合并，仅影响当前 action 及后代，
+  同级 action 保持独立。
+- 下载执行：三项参数进入统一下载服务和 CodePac 客户端；任一参数启用时跳过 Git 轻量下载，CodePac 安装命令收到对应参数。
+  规划缓存键、action 访问键和平台布局转换队列均包含或保留这些参数，历史平台扩展下载不会丢失行为要求。
+- 公开入口与日志：`codepac.ts`、下载服务和链接协调器只保留薄委托；action 日志记录继承值与有效值，布局扩展日志记录三项下载行为。
+  `gitLightweightDownload` 配置、默认值、配置迁移和命令入口保持原状。
+- 测试与验证：parser、依赖图、规划服务、嵌套协调器、平台补充、布局转换、下载服务、CodePac 客户端和既有 CodePac 测试共
+  188 项通过、1 项按设计跳过；构建、ESLint 和 `git diff --check` 通过。独立复核确认此前发现的缓存键、递归上下文和布局扩展
+  参数丢失问题均已修正。
+- 范围核对：未修改 Store、Registry、配置版本、软件包版本、README、CHANGELOG、`.gitignore` 或四份历史未跟踪资料。
 
 ### 阶段 7 至阶段 8
 

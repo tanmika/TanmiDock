@@ -826,7 +826,7 @@ export class LinkLayoutConversionCoordinator {
         `lib=${request.dependency.libName}, commit=${request.dependency.commit}, ` +
         `requested=${requiredPlatforms.join(',')}, current=${request.platforms.join(',')}, ` +
         `missing=${missingPlatforms.join(',')}, sparse=${JSON.stringify(request.dependency.sparse ?? null)}, ` +
-        `vars=${JSON.stringify(request.vars)}, gitLightweightDownload=${request.useGitLightweightDownload}`
+        `vars=${JSON.stringify(request.vars)}, gitLightweightDownload=${request.useGitLightweightDownload}, fullGit=${request.fullGit ?? false}, unshallow=${request.unshallow ?? false}, disableSparse=${request.disableSparse ?? false}`
     );
     const [outcome] = await new LinkDownloadCoordinator().execute([{
       requestId: `${requestId}:layout-expansion:${request.dependency.libName}@${request.dependency.commit}`,
@@ -840,6 +840,9 @@ export class LinkLayoutConversionCoordinator {
       url: request.dependency.url,
       branch: request.dependency.branch,
       gitLightweightDownload: request.useGitLightweightDownload,
+      fullGit: request.fullGit,
+      unshallow: request.unshallow,
+      disableSparse: request.disableSparse,
     }]);
     if (outcome.status === 'failed') throw outcome.error;
     const expandedPlatforms = [...new Set(outcome.result.platformDirs)].sort();

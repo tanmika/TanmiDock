@@ -67,6 +67,7 @@ function actionRequestKey(request: ResolveDependencyActionInput): string {
     inheritedCodepacPlatforms: [...request.inheritedCodepacPlatforms],
     inheritedLinkPlatforms: [...request.inheritedLinkPlatforms],
     inheritedVars: request.inheritedVars ?? {},
+    inheritedDownloadOptions: request.inheritedDownloadOptions ?? {},
     ancestry: [...(request.ancestry ?? [])].sort(),
     skipActionNames: [...(request.skipActionNames ?? [])].sort(),
   });

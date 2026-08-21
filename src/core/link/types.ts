@@ -398,6 +398,9 @@ export interface LinkDownloadRequest {
   url: string;
   branch: string;
   gitLightweightDownload: boolean;
+  fullGit?: boolean;
+  unshallow?: boolean;
+  disableSparse?: boolean;
   estimatedSize?: number;
   retainTempDir?: (tempDir: string) => boolean;
   onTempDirCreated?: (tempDir: string, libDir: string) => void;

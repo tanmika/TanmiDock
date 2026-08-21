@@ -61,6 +61,20 @@ describe('CodepacClient', () => {
     expect(run).toHaveBeenCalledWith(expect.objectContaining({ stdio: 'ignore', onProgress: undefined }));
   });
 
+  it('把完整 Git、取消浅克隆和禁用稀疏参数传给 CodePac', async () => {
+    await install({
+      configPath: '/tmp/config.json',
+      targetDir: '/tmp/output',
+      fullGit: true,
+      unshallow: true,
+      disableSparse: true,
+    });
+    expect((run.mock.calls[0]?.[0] as { args: string[] }).args).toEqual([
+      'install', '--configdir', '/tmp', '--configfile', 'config.json', '--targetdir', '/tmp/output',
+      '--fullgit', '--unshallow', '--disable_sparse',
+    ]);
+  });
+
   it('版本读取只接受成功命令的标准输出', async () => {
     run.mockResolvedValueOnce(successfulResult('Version 2.0.58\n'));
     await expect(getVersion()).resolves.toBe('Version 2.0.58');

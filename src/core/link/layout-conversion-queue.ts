@@ -28,6 +28,9 @@ export interface PendingPlatformLayoutConversion {
   stages: string[];
   vars: Record<string, string>;
   useGitLightweightDownload: boolean;
+  fullGit?: boolean;
+  unshallow?: boolean;
+  disableSparse?: boolean;
   requestIdentity: string;
 }
 
@@ -264,7 +267,10 @@ export class PlatformLayoutConversionQueue {
     platforms: string[],
     stage: string,
     vars: Record<string, string> | undefined,
-    useGitLightweightDownload: boolean
+    useGitLightweightDownload: boolean,
+    fullGit?: boolean,
+    unshallow?: boolean,
+    disableSparse?: boolean
   ): Promise<boolean> {
     const key = JSON.stringify([dependency.libName, dependency.commit]);
     const normalizedPlatforms = [...new Set(downloadResult.platformDirs)].sort();
@@ -303,6 +309,9 @@ export class PlatformLayoutConversionQueue {
       existing.requestedPlatforms = [
         ...new Set([...existing.requestedPlatforms, ...normalizedRequestedPlatforms]),
       ].sort();
+      existing.fullGit = existing.fullGit || fullGit;
+      existing.unshallow = existing.unshallow || unshallow;
+      existing.disableSparse = existing.disableSparse || disableSparse;
       if (!existing.stages.includes(stage)) existing.stages.push(stage);
       debug(
         `[link-platform-layout] 转换请求合并: lib=${dependency.libName}, ` +
@@ -323,6 +332,7 @@ export class PlatformLayoutConversionQueue {
       stages: [stage],
       vars: structuredClone(vars ?? {}),
       useGitLightweightDownload,
+      fullGit, unshallow, disableSparse,
       requestIdentity,
     });
     this.retainedTempDirs.add(downloadResult.tempDir);

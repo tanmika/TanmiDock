@@ -143,6 +143,9 @@ export async function downloadDependency(options: DependencyDownloadOptions): Pr
           platform: platforms,
           onProgress: (message) => observe('onProgress', options.onProgress, message),
           onHeartbeat: (message) => observe('onHeartbeat', options.onHeartbeat, message),
+          fullGit: behavior.fullGit,
+          unshallow: behavior.unshallow,
+          disableSparse: behavior.disableSparse,
         });
       } catch (error) {
         attempts.push({ backend: 'codepac', stage: 'codepac', error });

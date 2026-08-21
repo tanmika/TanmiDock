@@ -326,6 +326,12 @@ export interface ParsedAction {
   hasExplicitDisableSparse: boolean;
 }
 
+export interface ActionDownloadOptions {
+  fullGit: boolean;
+  unshallow: boolean;
+  disableSparse: boolean;
+}
+
 /**
  * action 递归执行计划
  * 统一描述 action 命令解析后的配置路径、目标路径和继承平台。
@@ -341,6 +347,8 @@ export interface ActionExecutionPlan {
   inheritedPlatforms: string[];
   effectiveCodepacPlatforms: string[];
   libraries: string[];
+  inheritedDownloadOptions: ActionDownloadOptions;
+  effectiveDownloadOptions: ActionDownloadOptions;
 }
 
 /**
@@ -355,4 +363,6 @@ export interface NestedContext {
   codepacPlatforms?: string[];
   /** 配置变量 */
   vars?: Record<string, string>;
+  /** 当前 action 及其后代下载行为；同级 action 不共享此值。 */
+  downloadOptions?: ActionDownloadOptions;
 }

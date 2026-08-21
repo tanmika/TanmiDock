@@ -155,8 +155,29 @@ describe('project dependency graph', () => {
       linkedPath: path.join('3rdparty', 'generated', 'selected'),
       effectiveCodepacPlatforms: ['mac'],
       effectiveLinkPlatforms: ['macOS-asan'],
+      effectiveDownloadOptions: { fullGit: false, unshallow: false, disableSparse: false },
       dependency: { libName: 'selected' },
     });
+  });
+
+  it('把 action 下载参数传给节点，并由调用方显式传递给后代', async () => {
+    const nestedDir = path.join(thirdPartyDir, 'download-flags');
+    await writeConfig(nestedDir, {
+      version: '1.0.0',
+      repos: { common: [repo('flagged')] },
+    });
+    const result = await resolveDependencyAction({
+      projectRoot,
+      candidate: actionCandidate(
+        'codepac install flagged --configdir download-flags --fullgit --disable_sparse'
+      ),
+      inheritedCodepacPlatforms: ['mac'],
+      inheritedLinkPlatforms: ['macOS'],
+      inheritedDownloadOptions: { unshallow: true },
+    });
+
+    expect(result.plan?.effectiveDownloadOptions).toEqual({ fullGit: true, unshallow: true, disableSparse: true });
+    expect(result.nodes[0].effectiveDownloadOptions).toEqual({ fullGit: true, unshallow: true, disableSparse: true });
   });
 
   it('uses an explicit action platform for both config selection and link targets', async () => {

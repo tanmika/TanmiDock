@@ -14,6 +14,7 @@ import type {
   CodepacPlatformGroups,
   RepoConfigSource,
   ActionExecutionPlan,
+  ActionDownloadOptions,
 } from '../types/index.js';
 
 /**
@@ -63,6 +64,7 @@ export interface BuildActionExecutionPlanOptions {
   parentTargetDir: string;
   /** 父级传入的 codepac 平台 key */
   inheritedCodepacPlatforms?: string[];
+  inheritedDownloadOptions?: Partial<ActionDownloadOptions>;
 }
 
 interface PlatformFilterResult<T> {
@@ -655,6 +657,16 @@ export function buildActionExecutionPlan(
   const effectiveCodepacPlatforms = parsed.hasExplicitPlatform
     ? [...new Set(parsed.platforms)]
     : inheritedPlatforms;
+  const inheritedDownloadOptions: ActionDownloadOptions = {
+    fullGit: options.inheritedDownloadOptions?.fullGit ?? false,
+    unshallow: options.inheritedDownloadOptions?.unshallow ?? false,
+    disableSparse: options.inheritedDownloadOptions?.disableSparse ?? false,
+  };
+  const effectiveDownloadOptions: ActionDownloadOptions = {
+    fullGit: inheritedDownloadOptions.fullGit || parsed.hasExplicitFullGit,
+    unshallow: inheritedDownloadOptions.unshallow || parsed.hasExplicitUnshallow,
+    disableSparse: inheritedDownloadOptions.disableSparse || parsed.hasExplicitDisableSparse,
+  };
   const nestedConfigDir = path.resolve(options.parentTargetDir, parsed.configDir);
   const nestedTargetDir = path.resolve(options.parentTargetDir, parsed.targetDir);
 
@@ -669,6 +681,8 @@ export function buildActionExecutionPlan(
     inheritedPlatforms,
     effectiveCodepacPlatforms,
     libraries: parsed.libraries,
+    inheritedDownloadOptions,
+    effectiveDownloadOptions,
   };
 }
 

@@ -17,6 +17,7 @@ import type {
   ActionExecutionPlan,
   ParsedDependency,
   ProjectInfo,
+  ActionDownloadOptions,
 } from '../types/index.js';
 
 export type DependencySource = 'direct' | 'optional' | 'nested' | 'submodule';
@@ -50,6 +51,7 @@ export interface ProjectDependencyNode {
   effectiveCodepacPlatforms: string[];
   effectiveLinkPlatforms: string[];
   effectiveVars: Record<string, string>;
+  effectiveDownloadOptions: ActionDownloadOptions;
 }
 
 export interface ProjectDependencyGraph {
@@ -148,6 +150,7 @@ export interface ResolveDependencyActionInput {
   inheritedCodepacPlatforms: string[];
   inheritedLinkPlatforms: string[];
   inheritedVars?: Record<string, string>;
+  inheritedDownloadOptions?: Partial<ActionDownloadOptions>;
   ancestry?: ReadonlySet<string>;
   skipActionNames?: ReadonlySet<string>;
 }
@@ -341,6 +344,11 @@ function appendNode(
         ...existing.effectiveLinkPlatforms,
         ...node.effectiveLinkPlatforms,
       ]).sort(),
+      effectiveDownloadOptions: {
+        fullGit: (existing.effectiveDownloadOptions?.fullGit ?? false) || (node.effectiveDownloadOptions?.fullGit ?? false),
+        unshallow: (existing.effectiveDownloadOptions?.unshallow ?? false) || (node.effectiveDownloadOptions?.unshallow ?? false),
+        disableSparse: (existing.effectiveDownloadOptions?.disableSparse ?? false) || (node.effectiveDownloadOptions?.disableSparse ?? false),
+      },
     });
     return;
   }
@@ -355,6 +363,11 @@ function appendNode(
       ...existing.effectiveLinkPlatforms,
       ...node.effectiveLinkPlatforms,
     ]).sort(),
+    effectiveDownloadOptions: {
+      fullGit: (existing.effectiveDownloadOptions?.fullGit ?? false) || (node.effectiveDownloadOptions?.fullGit ?? false),
+      unshallow: (existing.effectiveDownloadOptions?.unshallow ?? false) || (node.effectiveDownloadOptions?.unshallow ?? false),
+      disableSparse: (existing.effectiveDownloadOptions?.disableSparse ?? false) || (node.effectiveDownloadOptions?.disableSparse ?? false),
+    },
   });
 }
 
@@ -368,6 +381,7 @@ function createNode(params: {
   codepacPlatforms: string[];
   linkPlatforms: string[];
   vars: Record<string, string>;
+  downloadOptions?: Partial<ActionDownloadOptions>;
 }): ProjectDependencyNode {
   const localPath = path.join(params.targetDir, params.dependency.libName);
   return {
@@ -384,6 +398,11 @@ function createNode(params: {
       params.vars
     ),
     effectiveVars: structuredClone(params.vars),
+    effectiveDownloadOptions: {
+      fullGit: params.downloadOptions?.fullGit ?? false,
+      unshallow: params.downloadOptions?.unshallow ?? false,
+      disableSparse: params.downloadOptions?.disableSparse ?? false,
+    },
   };
 }
 
@@ -501,6 +520,7 @@ async function resolveDependencyScopeInternal(
       codepacPlatforms,
       linkPlatforms: input.linkPlatforms,
       vars,
+      downloadOptions: {},
     })
   );
   debug(
@@ -541,6 +561,7 @@ function actionVisitKey(
     [...plan.effectiveCodepacPlatforms].sort(),
     [...effectiveLinkPlatforms].sort(),
     [...plan.libraries].sort(),
+    plan.effectiveDownloadOptions,
   ]);
 }
 
@@ -580,7 +601,8 @@ async function resolveDependencyActionInternal(
     plan = buildActionExecutionPlan(candidate.action, {
       parentConfigPath: candidate.parentConfigPath,
       parentTargetDir: candidate.parentTargetDir,
-      inheritedCodepacPlatforms: input.inheritedCodepacPlatforms,
+    inheritedCodepacPlatforms: input.inheritedCodepacPlatforms,
+      inheritedDownloadOptions: input.inheritedDownloadOptions,
     });
   } catch (error) {
     const diagnostics: DependencyDiagnostic[] = [{
@@ -693,6 +715,7 @@ async function resolveDependencyActionInternal(
       codepacPlatforms: plan.effectiveCodepacPlatforms,
       linkPlatforms: effectiveLinkPlatforms,
       vars,
+      downloadOptions: plan.effectiveDownloadOptions,
     })
   );
   const actions = plan.parsed.disableAction
@@ -769,6 +792,7 @@ async function expandActions(params: {
   codepacPlatforms: string[];
   linkPlatforms: string[];
   vars: Record<string, string>;
+  downloadOptions?: Partial<ActionDownloadOptions>;
   skipActionNames: ReadonlySet<string>;
   ancestry?: ReadonlySet<string>;
   nodes: Map<string, ProjectDependencyNode>;
@@ -783,6 +807,7 @@ async function expandActions(params: {
       inheritedCodepacPlatforms: params.codepacPlatforms,
       inheritedLinkPlatforms: params.linkPlatforms,
       inheritedVars: params.vars,
+      inheritedDownloadOptions: params.downloadOptions,
       ancestry: params.ancestry,
       skipActionNames: params.skipActionNames,
     };
@@ -807,6 +832,7 @@ async function expandActions(params: {
       codepacPlatforms: result.plan.effectiveCodepacPlatforms,
       linkPlatforms: result.effectiveLinkPlatforms,
       vars: result.vars,
+      downloadOptions: result.plan.effectiveDownloadOptions,
       ancestry: result.ancestry,
     });
   }

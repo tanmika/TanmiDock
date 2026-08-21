@@ -167,7 +167,8 @@ export interface NestedDependencyOperations {
       stage: string,
       vars: Record<string, string> | undefined,
       useGitLightweightDownload: boolean,
-      presentation: LinkScopePresentation
+      presentation: LinkScopePresentation,
+      downloadOptions?: { fullGit?: boolean; unshallow?: boolean; disableSparse?: boolean }
     ): Promise<boolean>;
     cleanupDownloadTempDir(
       tempDir: string,
@@ -235,6 +236,7 @@ async function processAction(
     inheritedCodepacPlatforms: context.codepacPlatforms ?? context.platforms,
     inheritedLinkPlatforms: context.platforms,
     inheritedVars: context.vars,
+    inheritedDownloadOptions: context.downloadOptions,
     ancestry,
     skipActionNames: options.skipActions,
   });
@@ -285,7 +287,7 @@ async function processAction(
     libs: plan.libraries, indent,
   });
   debug(
-    `${indent}CodePac action 执行计划: command=${plan.command}, parentConfig=${candidate.parentConfigPath}, parentTarget=${candidate.parentTargetDir}, parsedConfigDir=${plan.configDir}, parsedTargetDir=${plan.targetDir}, resolvedConfig=${plan.nestedConfigPath}, resolvedTarget=${plan.nestedTargetDir}, inheritedPlatforms=${formatActionPlatforms(plan.inheritedPlatforms)}, effectivePlatforms=${formatActionPlatforms(plan.effectiveCodepacPlatforms)}, explicitPlatform=${plan.parsed.hasExplicitPlatform}, fullgit=${plan.parsed.hasExplicitFullGit}, unshallow=${plan.parsed.hasExplicitUnshallow}, disable_sparse=${plan.parsed.hasExplicitDisableSparse}`
+    `${indent}CodePac action 执行计划: command=${plan.command}, parentConfig=${candidate.parentConfigPath}, parentTarget=${candidate.parentTargetDir}, parsedConfigDir=${plan.configDir}, parsedTargetDir=${plan.targetDir}, resolvedConfig=${plan.nestedConfigPath}, resolvedTarget=${plan.nestedTargetDir}, inheritedPlatforms=${formatActionPlatforms(plan.inheritedPlatforms)}, effectivePlatforms=${formatActionPlatforms(plan.effectiveCodepacPlatforms)}, inheritedDownloadOptions=${JSON.stringify(plan.inheritedDownloadOptions)}, effectiveDownloadOptions=${JSON.stringify(plan.effectiveDownloadOptions)}, explicitPlatform=${plan.parsed.hasExplicitPlatform}, fullgit=${plan.parsed.hasExplicitFullGit}, unshallow=${plan.parsed.hasExplicitUnshallow}, disable_sparse=${plan.parsed.hasExplicitDisableSparse}`
   );
 
   const dependencies = result.nodes.map((node) => node.dependency);
@@ -351,6 +353,7 @@ async function processAction(
       platforms: effectiveLinkPlatforms,
       codepacPlatforms: plan.effectiveCodepacPlatforms,
       vars: mergedVars,
+      downloadOptions: plan.effectiveDownloadOptions,
     },
     options,
     indent,
@@ -372,6 +375,7 @@ async function processAction(
       platforms: effectiveLinkPlatforms,
       codepacPlatforms: plan.effectiveCodepacPlatforms,
       vars: mergedVars,
+      downloadOptions: plan.effectiveDownloadOptions,
     };
 
     for (const nestedAction of nestedActions) {
@@ -786,6 +790,9 @@ async function linkNestedDependencies(
                 sparse: dep.sparse,
                 vars,
                 useGitLightweightDownload: options.gitLightweightDownload,
+                fullGit: context.downloadOptions?.fullGit,
+                unshallow: context.downloadOptions?.unshallow,
+                disableSparse: context.downloadOptions?.disableSparse,
               }, 'nested-general-supplement', repairRequiredPlatforms.some((platform) => availablePlatforms.includes(platform)) ? 'platform-repair' : 'normal');
 
               const assessment = options.operations.download.assessDownloadResult(
@@ -806,7 +813,8 @@ async function linkNestedDependencies(
                   'nested-general-platform-download',
                   vars,
                   options.gitLightweightDownload,
-                  options.presentation
+                  options.presentation,
+                  context.downloadOptions
                 )) {
                   generalDependencyKeys.add(options.operations.identity.dependencyIdentityKey(dep, localPath));
                 } else {
@@ -913,6 +921,9 @@ async function linkNestedDependencies(
             allowDownload: download && !dryRun,
             vars,
             useGitLightweightDownload: options.gitLightweightDownload,
+            fullGit: context.downloadOptions?.fullGit,
+            unshallow: context.downloadOptions?.unshallow,
+            disableSparse: context.downloadOptions?.disableSparse,
             repairRequiredPlatforms,
             allowLegacyIntegrityUpgrade,
             generalLayoutConversions: options.generalLayoutConversions,
@@ -1086,6 +1097,9 @@ async function linkNestedDependencies(
           allowDownload: download && !dryRun,
           vars,
           useGitLightweightDownload: options.gitLightweightDownload,
+          fullGit: context.downloadOptions?.fullGit,
+          unshallow: context.downloadOptions?.unshallow,
+          disableSparse: context.downloadOptions?.disableSparse,
           repairRequiredPlatforms,
           allowLegacyIntegrityUpgrade,
           generalLayoutConversions: options.generalLayoutConversions,
@@ -1220,6 +1234,9 @@ async function linkNestedDependencies(
             sparse: dep.sparse,
             vars,
             useGitLightweightDownload: options.gitLightweightDownload,
+            fullGit: context.downloadOptions?.fullGit,
+            unshallow: context.downloadOptions?.unshallow,
+            disableSparse: context.downloadOptions?.disableSparse,
             onTempDirCreated: (tempDir, libDir) => {
               downloadTempDir = tempDir;
               downloadMonitor.start(libDir);
@@ -1369,7 +1386,8 @@ async function linkNestedDependencies(
             'nested-download',
             vars,
             options.gitLightweightDownload,
-            options.presentation
+            options.presentation,
+            context.downloadOptions
           )) {
             const sharedPath = path.join(storeCommitPath, SHARED_PLATFORM);
             await options.projectCoordinator.apply({

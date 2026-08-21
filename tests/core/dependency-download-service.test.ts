@@ -38,6 +38,14 @@ describe('dependency download service', () => {
     expect(client.install).toHaveBeenCalledOnce();
   });
 
+  it('任一完整 Git 行为参数存在时跳过轻量 Git并传给 CodePac', async () => {
+    await downloadDependency({ ...request(), fullGit: true, unshallow: true, disableSparse: true });
+    expect(git.tryDownloadWithGit).not.toHaveBeenCalled();
+    expect(client.install).toHaveBeenCalledWith(expect.objectContaining({
+      fullGit: true, unshallow: true, disableSparse: true,
+    }));
+  });
+
   it('Git 失败后清理半成品再切换 CodePac', async () => {
     git.tryDownloadWithGit.mockRejectedValue(new Error('git failed'));
     await downloadDependency(request());

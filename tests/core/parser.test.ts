@@ -956,4 +956,18 @@ describe('buildActionExecutionPlan', () => {
     expect(plan.inheritedPlatforms).toEqual(['mac']);
     expect(plan.effectiveCodepacPlatforms).toEqual(['ios']);
   });
+
+  it('inherits download behavior only into the current action plan', () => {
+    const plan = buildActionExecutionPlan(
+      { command: 'codepac install libNested --configdir childCfg --fullgit' },
+      {
+        parentConfigPath: '/project/3rdparty/codepac-dep.json',
+        parentTargetDir: '/project/3rdparty',
+        inheritedDownloadOptions: { unshallow: true },
+      }
+    );
+
+    expect(plan.inheritedDownloadOptions).toEqual({ fullGit: false, unshallow: true, disableSparse: false });
+    expect(plan.effectiveDownloadOptions).toEqual({ fullGit: true, unshallow: true, disableSparse: false });
+  });
 });

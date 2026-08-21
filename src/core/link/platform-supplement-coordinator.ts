@@ -47,6 +47,9 @@ export interface PlatformSupplementRequest {
   allowDownload: boolean;
   vars?: Record<string, string>;
   useGitLightweightDownload?: boolean;
+  fullGit?: boolean;
+  unshallow?: boolean;
+  disableSparse?: boolean;
   repairRequiredPlatforms?: string[];
   allowLegacyIntegrityUpgrade: boolean;
   generalLayoutConversions: GeneralLayoutConversionQueue;
@@ -122,7 +125,8 @@ export interface PlatformSupplementOperations {
     stage: LinkStoreStage,
     vars: Record<string, string> | undefined,
     useGitLightweightDownload: boolean,
-    presentation: LinkScopePresentation
+    presentation: LinkScopePresentation,
+    downloadOptions?: { fullGit?: boolean; unshallow?: boolean; disableSparse?: boolean }
   ): Promise<boolean>;
   assertStoreState(
     registry: RegistryManager,
@@ -262,6 +266,9 @@ export class LinkPlatformSupplementCoordinator {
           sparse: dependency.sparse,
           vars: request.vars,
           useGitLightweightDownload: request.useGitLightweightDownload,
+          fullGit: request.fullGit,
+          unshallow: request.unshallow,
+          disableSparse: request.disableSparse,
         },
         request.stage,
         repairDownloads.length > 0 ? 'platform-repair' : 'normal'
@@ -373,7 +380,12 @@ export class LinkPlatformSupplementCoordinator {
             request.stage,
             request.vars,
             request.useGitLightweightDownload ?? true,
-            presentation
+            presentation,
+            {
+              fullGit: request.fullGit,
+              unshallow: request.unshallow,
+              disableSparse: request.disableSparse,
+            }
           )) {
             result.pendingPlatformConversion = true;
             return result;

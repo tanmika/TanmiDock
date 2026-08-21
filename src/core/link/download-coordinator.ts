@@ -54,6 +54,9 @@ export class LinkDownloadCoordinator {
       url: options.url,
       branch: options.branch,
       gitLightweightDownload: options.useGitLightweightDownload ?? true,
+      fullGit: options.fullGit,
+      unshallow: options.unshallow,
+      disableSparse: options.disableSparse,
       onTempDirCreated: options.onTempDirCreated,
       onHeartbeat: options.onHeartbeat,
       onProgress: options.onProgress,
@@ -77,6 +80,9 @@ export class LinkDownloadCoordinator {
         url: request.url, commit: request.commit, branch: request.branch, libName: request.libName,
         platforms: request.platforms, sparse: request.sparse, vars: request.vars,
         useGitLightweightDownload: request.gitLightweightDownload,
+        fullGit: request.fullGit,
+        unshallow: request.unshallow,
+        disableSparse: request.disableSparse,
         onTempDirCreated: (dir, libDir) => {
           tempDir = dir;
           try { request.onTempDirCreated?.(dir, libDir); } catch (error) {
