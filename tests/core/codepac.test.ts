@@ -1824,6 +1824,25 @@ describe('codepac', () => {
       expect(onProgress).toHaveBeenCalledWith(expect.stringContaining('Git 轻量下载失败，切换 codepac 下载'));
     });
 
+    it('should stop before codepac when git fallback cleanup fails', async () => {
+      mockMkdir.mockResolvedValue(undefined);
+      mockRm.mockRejectedValueOnce(new Error('cannot remove partial clone'));
+      mockSpawn.mockImplementation((command: string, args: string[]) => {
+        if (command === 'git' && args.includes('clone')) return createMockProcess(1, 'filter unsupported');
+        return createMockProcess(0);
+      });
+
+      await expect(codepac.downloadToTemp({
+        url: 'git@example.com:repo/lib.git',
+        commit: fullCommit,
+        branch: 'main',
+        libName: 'libtest',
+        platforms: ['macOS'],
+      })).rejects.toThrow('半成品清理失败: cannot remove partial clone');
+
+      expect(mockSpawn.mock.calls.map((call) => call[0])).not.toContain('codepac');
+    });
+
     it('should create temp directory with correct naming pattern', async () => {
       mockMkdir.mockResolvedValue(undefined);
       mockWriteFile.mockResolvedValue(undefined);

@@ -2106,6 +2106,32 @@ sequenceDiagram
 - 范围核对：未修改 CodePac 安装、更新、Git 下载算法、Link、Store、Registry、配置版本、软件包版本、README、CHANGELOG、
   `.gitignore` 或四份历史未跟踪资料。
 
+#### 阶段六第三批：CodePac 客户端
+
+- 状态：完成。独立复核发现的信号错误信息、临时配置并发命名和空白进度回调问题已经修正并补测。
+- 新增 `src/core/download/codepac-client.ts`，统一处理 CodePac 版本读取、完整配置安装、单库临时配置安装和更新；`codepac.ts`
+  继续保留原公开入口与类型导出，但只负责委托，不再保留第二套安装、更新和版本执行实现。
+- 命令执行：安装、更新和版本读取统一使用 `ProcessRunner`，保留工作目录、平台参数、静默输出、进度回调、启动失败、退出码和标准错误；
+  临时单库配置在成功和失败后均尝试清理，清理异常只记录调试信息，不覆盖主要命令错误。
+- 测试：新增 `tests/core/codepac-client.test.ts` 6 项；与既有 CodePac、环境检查和执行器专项合计 89 项通过、1 项按设计跳过。
+  `npm run lint`、`npm run build` 和 `git diff --check` 通过。
+- 范围核对：未修改 Git 轻量下载、下载产物分析规则、Link、Store、Registry、配置版本、软件包版本、README、CHANGELOG、
+  `.gitignore` 或四份历史未跟踪资料。
+
+#### 阶段六第四批：Git 轻量下载
+
+- 状态：完成。新增 `src/core/download/git-lightweight-downloader.ts`，`downloadToTemp` 委托该模块，旧 Git 下载实现已删除，
+  没有保留第二套可执行流程。
+- 下载链：统一经过 `ProcessRunner` 执行轻量 clone、过滤能力核验、sparse、提交检出与补拉、主仓库 LFS、递归 submodule、
+  子模块 LFS、产物验证和 minisize。主仓库按请求平台选择 LFS，子模块按完整 LFS 内容处理；未解析指针、缺失平台和命令失败
+  均返回明确错误，由 `downloadToTemp` 清理半成品后再决定是否切换 CodePac。
+- 安全与兼容：sparse 路径拒绝空值、绝对路径和 `..`；`.gitmodules` 中的危险路径只记录警告并跳过清理，安全路径继续处理，
+  保持既有行为并避免删除仓库外内容。收尾日志保留 Git 目录、仓库数量、子模块路径、标记写入顺序和最终提交摘要。
+- 测试与验证：新增 Git 下载器专项测试，并与既有 `codepac.test.ts`、CodePac 客户端和执行器测试合计 90 项通过、1 项按设计跳过。
+  `npm run build`、`npm run lint` 和 `git diff --check` 均通过；独立复核完成后才进入下一批。
+- 范围核对：未修改依赖下载服务、Link、Store、Registry、配置版本、软件包版本、README、CHANGELOG、`.gitignore` 或四份历史
+  未跟踪资料。
+
 ### 阶段 7 至阶段 8
 
 - 状态：未开始。阶段六完成并通过独立复核后才能进入。

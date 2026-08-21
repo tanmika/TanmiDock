@@ -1,5 +1,5 @@
-import { exec, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { exec, spawn } from 'child_process';
+import { promisify } from 'util';
 import * as logger from '../../utils/logger.js';
 import { getProxyEnvironmentSnapshot, isProxyConfigured } from './proxy-environment.js';
 
@@ -13,6 +13,7 @@ export interface ProcessRequest {
   cwd: string;
   env?: NodeJS.ProcessEnv;
   mode: 'argv' | 'shell-probe';
+  stdio?: 'pipe' | 'ignore';
   onProgress?: (message: string) => void;
   onHeartbeat?: (message: string) => void;
   onStdoutLine?: (line: string) => void;
@@ -116,7 +117,7 @@ export class ProcessRunner {
       let settled = false;
       let proc: ReturnType<typeof spawn>;
       try {
-        proc = spawn(request.command, request.args, { cwd: request.cwd, env, stdio: 'pipe' });
+        proc = spawn(request.command, request.args, { cwd: request.cwd, env, stdio: request.stdio ?? 'pipe' });
       } catch (error) {
         resolve({
           started: false,
@@ -161,7 +162,7 @@ export class ProcessRunner {
           resetHeartbeat();
           const chunk = data.toString();
           stdoutTail = tailAppend(stdoutTail, chunk);
-          invokeCallback(() => request.onProgress?.(chunk.trim()), '进度');
+          if (chunk.trim()) invokeCallback(() => request.onProgress?.(chunk.trim()), '进度');
           stdoutLineBuffer += chunk;
           emitStdoutLines(false);
         });
