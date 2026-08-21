@@ -1424,6 +1424,12 @@ describe('TC-017: link 命令测试', () => {
         String(message).includes('output=cancelled') &&
         String(message).includes('finalExitCode=0')
       )).toBe(true);
+      expect(debugSpy.mock.calls.some(([message]) =>
+        String(message).includes('[link-scope] 整体链接取消完成') &&
+        String(message).includes('remainingScopes=skipped') &&
+        String(message).includes('registryCommit=skipped') &&
+        String(message).includes('output=cancelled')
+      )).toBe(true);
     });
 
     it('额外平台取消时回滚直接抛出异常仍恢复 Registry 并返回 IOERR', async () => {

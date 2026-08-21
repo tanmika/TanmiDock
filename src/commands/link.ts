@@ -76,8 +76,6 @@ import {
 import { LinkPlanningService } from '../core/link/planning-service.js';
 import {
   type LinkStoreStage,
-  type LinkScopeCancelledResult,
-  type LinkScopeCompletedResult,
   type LinkScopeExecutionResult,
 } from '../core/link/types.js';
 import {
@@ -107,6 +105,10 @@ import {
 } from '../core/link/registry-committer.js';
 import { LinkRegistryRecoveryPresentation } from './link-registry-recovery-presentation.js';
 import { defaultLinkPresentation } from './link-presentation.js';
+import {
+  LinkScopeCoordinator,
+  type LinkScopeCancellationContext,
+} from '../core/link/scope-coordinator.js';
 
 // 阶段七再统一整理历史测试入口；阶段五仅迁移实现归属。
 export { classifyLinkStatus, resolveLinkedPlatforms } from '../core/link/project-coordinator.js';
@@ -3219,12 +3221,15 @@ async function executeLinkProjectFlow(
     );
   };
   const cancelLinkExecution = async (
-    result: LinkScopeCancelledResult
+    context: LinkScopeCancellationContext
   ): Promise<void> => {
+    const { result, scopePath, completedSubmodules, remainingSubmodules } = context;
     reportLinkStage('cancelling', `cancel-link:${result.stage}`);
     debug(
       `[link] 收到取消结果: command=link, project=${finalPath}, transaction=${tx.id}, ` +
-      `scope=${result.scopeName}, stage=${result.stage}, reason=${result.reason}, ` +
+      `cancelledScope=${scopePath}, scopeName=${result.scopeName}, stage=${result.stage}, ` +
+      `reason=${result.reason}, completedSubmodules=${completedSubmodules.length}, ` +
+      `remainingSubmodules=${remainingSubmodules.length}, ` +
       `generalConversions=${generalLayoutConversions.list().length}, ` +
       `platformConversions=${platformLayoutConversions.list().length}, ` +
       'projectRegistryState=in-memory-may-change, action=rollback-and-restore'
@@ -3270,30 +3275,40 @@ async function executeLinkProjectFlow(
     reportTrace('cancelled', `link-cancelled:${result.stage}`, finalPath);
     debug(
       `[link] 取消处理完成: command=link, project=${finalPath}, transaction=${tx.id}, ` +
-      `scope=${result.scopeName}, stage=${result.stage}, rollback=completed, ` +
+      `cancelledScope=${scopePath}, scopeName=${result.scopeName}, stage=${result.stage}, ` +
+      `completedSubmodules=${completedSubmodules.length}, ` +
+      `remainingSubmodules=${remainingSubmodules.length}, rollback=completed, ` +
       'registryMemoryRestored=true, registrySaved=false, projectCommitted=false, ' +
-      'submoduleLinkScopesStarted=false, output=cancelled'
+      'output=cancelled'
     );
   };
 
-  // === 阶段 4: 依次执行 linkScope ===
+  // === 阶段 4: 由作用域协调器依次执行主项目与子模块 ===
   try {
-    // 主项目
-    const mainResult = await linkScope({
-      scopeName: '主项目',
-      configPath: mainConfigPath,
+    const createScopeRequest = (
+      scopeName: string,
+      configPath: string,
+      finalLinkPlatforms: string[],
+      scanExtraPlatforms: boolean,
+      optionalConfigs?: OptionalConfigInfo[],
+      scope?: string,
+      dryRun = options.dryRun
+    ): LinkScopeParams => ({
+      scopeName,
+      configPath,
       platforms,
-      finalLinkPlatforms: platforms,
-      scanExtraPlatforms: true,
+      finalLinkPlatforms,
+      scanExtraPlatforms,
       registry, tx, projectCoordinator,
       projectRoot: finalPath,
       storePath,
       download: options.download,
-      dryRun: options.dryRun,
+      dryRun,
       yes: options.yes,
       concurrency,
       gitLightweightDownload,
-      optionalConfigs: selectedOptionalConfigs,
+      optionalConfigs,
+      scope,
       skipActions: options.skipAction ?? [],
       generalLayoutConversions,
       platformLayoutConversions,
@@ -3301,84 +3316,48 @@ async function executeLinkProjectFlow(
       planningService,
       reportStage: reportLinkStage,
     });
-
-    if (mainResult.status === 'cancelled') {
-      await cancelLinkExecution(mainResult);
-      return;
-    }
-
-    const finalLinkPlatforms = mainResult.finalLinkPlatforms;
-
-    // 如果 dry-run 模式，linkScope 内已显示信息
-    if (options.dryRun) {
-      // submodule 也需要 dry-run 显示
-      for (const sub of selectedSubmodules) {
+    const mainRequest = createScopeRequest(
+      '主项目', mainConfigPath, platforms, true, selectedOptionalConfigs
+    );
+    const submoduleScopes = selectedSubmodules.map((sub) => ({
+      scopeName: sub.name,
+      scopePath: sub.relativePath,
+      createRequest: (finalLinkPlatforms: string[], dryRun: boolean) =>
+        createScopeRequest(
+          sub.name,
+          sub.configPath,
+          finalLinkPlatforms,
+          false,
+          sub.selectedOptionalConfigs,
+          sub.relativePath,
+          dryRun
+        ),
+    }));
+    const scopeResult = await new LinkScopeCoordinator<LinkScopeParams>().execute({
+      requestId: `link:${projectHash}:${tx.id}:scopes`,
+      projectRoot: finalPath,
+      transactionId: tx.id,
+      dryRun: options.dryRun,
+      mainRequest,
+      submodules: submoduleScopes,
+      executeScope: linkScope,
+      cancel: cancelLinkExecution,
+      presentSubmodule: (submodule, dryRun) => {
         blank();
         separator();
-        info(`子模块: ${sub.name}`);
-        await linkScope({
-          scopeName: sub.name,
-          configPath: sub.configPath,
-          platforms,
-          finalLinkPlatforms,
-          scanExtraPlatforms: false,
-          registry, tx, projectCoordinator,
-          projectRoot: finalPath,
-          storePath,
-          download: options.download,
-          dryRun: true,
-          yes: options.yes,
-          concurrency,
-          gitLightweightDownload,
-          optionalConfigs: sub.selectedOptionalConfigs,
-          scope: sub.relativePath,
-          skipActions: options.skipAction ?? [],
-          generalLayoutConversions,
-          platformLayoutConversions,
-          dependencyRequests,
-          planningService,
-          reportStage: reportLinkStage,
-        });
-      }
+        info(`${dryRun ? '子模块' : '链接子模块'}: ${submodule.scopeName}`);
+      },
+    });
+
+    if (scopeResult.status === 'cancelled') return;
+    if (scopeResult.status === 'dry-run-completed') {
       reportTrace('dry-run-completed', 'render-dry-run-result', finalPath);
       return;
     }
 
-    // Submodule scopes
-    const subResults: LinkScopeCompletedResult[] = [];
-    for (const sub of selectedSubmodules) {
-      blank();
-      separator();
-      info(`链接子模块: ${sub.name}`);
-      const subResult = await linkScope({
-        scopeName: sub.name,
-        configPath: sub.configPath,
-        platforms,
-        finalLinkPlatforms,
-        scanExtraPlatforms: false,
-        registry, tx, projectCoordinator,
-        projectRoot: finalPath,
-        storePath,
-        download: options.download,
-        dryRun: options.dryRun,
-        yes: options.yes,
-        concurrency,
-        gitLightweightDownload,
-        optionalConfigs: sub.selectedOptionalConfigs,
-        scope: sub.relativePath,
-        skipActions: options.skipAction ?? [],
-        generalLayoutConversions,
-        platformLayoutConversions,
-        dependencyRequests,
-        planningService,
-        reportStage: reportLinkStage,
-      });
-      if (subResult.status === 'cancelled') {
-        await cancelLinkExecution(subResult);
-        return;
-      }
-      subResults.push(subResult);
-    }
+    const mainResult = scopeResult.mainResult;
+    const subResults = scopeResult.subResults;
+    const finalLinkPlatforms = mainResult.finalLinkPlatforms;
 
     // === 阶段 5: 合并结果、注册项目 ===
     projectRegistryStage = 'committing-project-registry';
