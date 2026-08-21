@@ -64,7 +64,7 @@ import type {
   ImplicitStoreReference,
 } from '../types/index.js';
 import { withGlobalLock } from '../utils/global-lock.js';
-import { selectPlatforms, parsePlatformArgs, selectOption, selectOptionalConfigs, PROMPT_CANCELLED } from '../utils/prompt.js';
+import { parsePlatformArgs, PROMPT_CANCELLED } from '../utils/prompt.js';
 import type { SelectOptionalConfigsOptions } from '../utils/prompt.js';
 import pLimit from 'p-limit';
 import { CommandFailure, EXIT_CODES, toCommandFailure } from '../utils/exit-codes.js';
@@ -106,6 +106,7 @@ import {
   LinkRegistryCommitter,
 } from '../core/link/registry-committer.js';
 import { LinkRegistryRecoveryPresentation } from './link-registry-recovery-presentation.js';
+import { defaultLinkPresentation } from './link-presentation.js';
 
 // 阶段七再统一整理历史测试入口；阶段五仅迁移实现归属。
 export { classifyLinkStatus, resolveLinkedPlatforms } from '../core/link/project-coordinator.js';
@@ -1180,14 +1181,13 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
       info(`本地检测到额外平台: ${extraPlatforms.join(', ')}`);
       blank();
 
-      const { checkboxWithCancel, PROMPT_CANCELLED } = await import('../utils/prompt.js');
-      const allAvailable = [...platforms, ...extraPlatforms];
-
-      const selectedPlatforms = await checkboxWithCancel({
-        message: '选择要链接的平台 (未选择的将被删除):',
-        choices: allAvailable.map(p => ({
-          name: p, value: p, checked: platforms.includes(p),
-        })),
+      const selectedPlatforms = await defaultLinkPresentation.selectExtraPlatforms({
+        requestId: `link:${projectRoot}:extra-platforms:${scopeName}`,
+        projectRoot,
+        scopeName,
+        stage: 'extra-platform-selection',
+        requestedPlatforms: platforms,
+        extraPlatforms,
       });
 
       if (selectedPlatforms === PROMPT_CANCELLED) {
@@ -1265,10 +1265,14 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
       }
       blank();
 
-      const { confirmAction, PROMPT_CANCELLED } = await import('../utils/prompt.js');
-      const confirmed = await confirmAction(
-        `是否下载以上 ${needDownloadItems.length} 个库?`, true
-      );
+      const confirmed = await defaultLinkPresentation.confirmDownloads({
+        requestId: `link:${projectRoot}:download-confirmation:${scopeName}`,
+        projectRoot,
+        scopeName,
+        stage: 'download-confirmation',
+        items: needDownloadItems,
+        defaultValue: true,
+      });
 
       if (confirmed === PROMPT_CANCELLED || !confirmed) {
         warn('跳过所有下载');
@@ -2919,7 +2923,12 @@ async function executeLinkProjectFlow(
   if (options.platform && options.platform.length > 0) {
     platforms = parsePlatformArgs(options.platform);
   } else if (!options.yes && process.stdout.isTTY) {
-    const selectedPlatforms = await selectPlatforms(rememberedPlatforms);
+    const selectedPlatforms = await defaultLinkPresentation.selectPlatforms({
+      requestId: `link:${normalizedPath}:platforms`,
+      projectRoot: normalizedPath,
+      stage: 'select-platforms',
+      remembered: rememberedPlatforms,
+    });
     if (selectedPlatforms === PROMPT_CANCELLED) {
       reportTrace('cancelled', 'platform-selection-cancelled', normalizedPath);
       info('已取消');
@@ -3000,7 +3009,13 @@ async function executeLinkProjectFlow(
         isTTY: true,
         specifiedConfigs: rememberedConfigs,
       };
-      const selected = await selectOptionalConfigs(configDiscovery.optionalConfigs, selectOptions);
+      const selected = await defaultLinkPresentation.selectOptionalConfigs({
+        requestId: `link:${normalizedPath}:optional-configs`,
+        projectRoot: normalizedPath,
+        stage: 'select-optional-configs',
+        configs: configDiscovery.optionalConfigs,
+        options: selectOptions,
+      });
       if (selected === PROMPT_CANCELLED) {
         reportTrace('cancelled', 'optional-config-selection-cancelled', normalizedPath);
         info('已取消');
@@ -3053,10 +3068,14 @@ async function executeLinkProjectFlow(
           );
         } else if (process.stdout.isTTY) {
           info(`${sub.name} 发现可选配置:`);
-          const selected = await selectOptionalConfigs(
-            sub.optionalConfigs,
-            { isTTY: true, specifiedConfigs: rememberedConfigs }
-          );
+          const selected = await defaultLinkPresentation.selectOptionalConfigs({
+            requestId: `link:${normalizedPath}:submodule:${sub.relativePath}:optional-configs`,
+            projectRoot: normalizedPath,
+            scopeName: sub.relativePath,
+            stage: 'select-submodule-optional-configs',
+            configs: sub.optionalConfigs,
+            options: { isTTY: true, specifiedConfigs: rememberedConfigs },
+          });
           if (selected !== PROMPT_CANCELLED) {
             sub.selectedOptionalConfigs = selected;
           }
@@ -3509,14 +3528,19 @@ async function executeLinkProjectFlow(
           if (!options.yes && process.stdout.isTTY) {
             const halfCleanup = buildHalfCleanupSelectionSummary(cleanupCandidates);
 
-            const action = await selectOption<'skip' | 'half' | 'all'>('选择清理方式:', [
+            const action = await defaultLinkPresentation.selectCapacityCleanup({
+              requestId: `link:${normalizedPath}:capacity-cleanup`,
+              projectRoot: normalizedPath,
+              stage: 'capacity-cleanup-selection',
+              choices: [
               { name: '跳过本次', value: 'skip' },
               {
                 name: `清理最久未引用的 (释放约 ${formatSize(halfCleanup.registeredBytes)})`,
                 value: 'half',
               },
               { name: `全部清理 (释放约 ${formatSize(allCleanup.registeredBytes)})`, value: 'all' },
-            ]);
+              ],
+            });
 
             // ESC 取消视为跳过
             if (action !== PROMPT_CANCELLED && action !== 'skip') {
