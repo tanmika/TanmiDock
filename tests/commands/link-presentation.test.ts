@@ -13,7 +13,10 @@ vi.mock('../../src/utils/prompt.js', () => ({
   PROMPT_CANCELLED: Symbol.for('prompt-cancelled'),
 }));
 
-import { createLinkPresentation } from '../../src/commands/link-presentation.js';
+import {
+  createLinkPresentation,
+  LINK_INTERACTION_CANCELLED,
+} from '../../src/commands/link-presentation.js';
 
 describe('link presentation adapter', () => {
   it('透传平台选择与取消结果，并记录结构化观察事件', async () => {
@@ -31,7 +34,7 @@ describe('link presentation adapter', () => {
       remembered: ['macOS'],
     });
 
-    expect(result).toBe(cancelled);
+    expect(result).toBe(LINK_INTERACTION_CANCELLED);
     expect(promptMocks.selectPlatforms).toHaveBeenCalledWith(['macOS']);
     expect(events).toEqual(['request:select-platforms', 'result:select-platforms']);
   });
@@ -55,7 +58,7 @@ describe('link presentation adapter', () => {
     })).rejects.toThrow('prompt-failed');
   });
 
-  it('额外平台和容量清理只展示传入选项', async () => {
+  it('额外平台按输入展示，容量清理按结构化容量形成固定选项', async () => {
     promptMocks.checkboxWithCancel.mockResolvedValue(['macOS']);
     promptMocks.selectOption.mockResolvedValue('half');
     const presentation = createLinkPresentation();
@@ -72,10 +75,13 @@ describe('link presentation adapter', () => {
     await expect(presentation.selectCapacityCleanup({
       requestId: 'req-capacity',
       stage: 'capacity-cleanup-selection',
-      choices: [{ name: '跳过本次', value: 'skip' }, { name: '部分清理', value: 'half' }],
+      halfBytes: 1024,
+      allBytes: 2048,
     })).resolves.toBe('half');
     expect(promptMocks.selectOption).toHaveBeenCalledWith('选择清理方式:', [
-      { name: '跳过本次', value: 'skip' }, { name: '部分清理', value: 'half' },
+      { name: '跳过本次', value: 'skip' },
+      { name: '清理最久未引用的 (释放约 1.0 KB)', value: 'half' },
+      { name: '全部清理 (释放约 2.0 KB)', value: 'all' },
     ]);
   });
 });

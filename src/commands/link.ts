@@ -51,8 +51,6 @@ import type { SubmoduleConfig } from '../utils/git.js';
 import { DependencyStatus } from '../types/index.js';
 import {
   SpaceService,
-  buildHalfCleanupSelectionSummary,
-  buildUnreferencedSelectionSummary,
   estimateDownloadSpace,
 } from '../core/space/service.js';
 import type {
@@ -64,7 +62,7 @@ import type {
   ImplicitStoreReference,
 } from '../types/index.js';
 import { withGlobalLock } from '../utils/global-lock.js';
-import { parsePlatformArgs, PROMPT_CANCELLED } from '../utils/prompt.js';
+import { parsePlatformArgs } from '../utils/prompt.js';
 import type { SelectOptionalConfigsOptions } from '../utils/prompt.js';
 import pLimit from 'p-limit';
 import { CommandFailure, EXIT_CODES, toCommandFailure } from '../utils/exit-codes.js';
@@ -104,17 +102,40 @@ import {
   LinkRegistryCommitter,
 } from '../core/link/registry-committer.js';
 import { LinkRegistryRecoveryPresentation } from './link-registry-recovery-presentation.js';
-import { defaultLinkPresentation } from './link-presentation.js';
+import {
+  defaultLinkPresentation,
+  LINK_INTERACTION_CANCELLED,
+} from './link-presentation.js';
 import {
   LinkScopeCoordinator,
   type LinkScopeCancellationContext,
 } from '../core/link/scope-coordinator.js';
+import {
+  LinkPostCommitCoordinator,
+  LinkPostCommitError,
+} from '../core/link/post-commit-coordinator.js';
+import { defaultLinkPostCommitPresentation } from './link-post-commit-presentation.js';
 
 // 阶段七再统一整理历史测试入口；阶段五仅迁移实现归属。
 export { classifyLinkStatus, resolveLinkedPlatforms } from '../core/link/project-coordinator.js';
 export { PlatformLayoutConversionQueue } from '../core/link/layout-conversion-queue.js';
 
 const logLinkRegistryResultSafely = createSafeResultLogger('registry');
+
+function toLinkPostCommitCommandStage(error: LinkPostCommitError): string {
+  if (error.stage === 'finalize-layout-conversions') {
+    const operationPrefix = 'finalize-store-layout:';
+    return error.operation.startsWith(operationPrefix)
+      ? `finalizing-${error.operation.slice(operationPrefix.length)}`
+      : 'finalizing-layout-conversion';
+  }
+  if (error.stage === 'cleanup-layout-downloads') return 'cleaning-layout-downloads';
+  if (error.stage === 'prepare-capacity-cleanup' || error.stage === 'execute-capacity-cleanup') {
+    return 'capacity-cleanup';
+  }
+  if (error.stage === 'check-updates') return 'checking-updates';
+  return 'building-link-report';
+}
 
 /**
  * 创建 link 命令
@@ -1192,7 +1213,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
         extraPlatforms,
       });
 
-      if (selectedPlatforms === PROMPT_CANCELLED) {
+      if (selectedPlatforms === LINK_INTERACTION_CANCELLED) {
         info('已取消');
         return {
           status: 'cancelled',
@@ -1276,7 +1297,7 @@ async function linkScope(params: LinkScopeParams): Promise<LinkScopeExecutionRes
         defaultValue: true,
       });
 
-      if (confirmed === PROMPT_CANCELLED || !confirmed) {
+      if (confirmed === LINK_INTERACTION_CANCELLED || !confirmed) {
         warn('跳过所有下载');
         skipAllDownloads = true;
       } else {
@@ -2931,7 +2952,7 @@ async function executeLinkProjectFlow(
       stage: 'select-platforms',
       remembered: rememberedPlatforms,
     });
-    if (selectedPlatforms === PROMPT_CANCELLED) {
+    if (selectedPlatforms === LINK_INTERACTION_CANCELLED) {
       reportTrace('cancelled', 'platform-selection-cancelled', normalizedPath);
       info('已取消');
       return;
@@ -3018,7 +3039,7 @@ async function executeLinkProjectFlow(
         configs: configDiscovery.optionalConfigs,
         options: selectOptions,
       });
-      if (selected === PROMPT_CANCELLED) {
+      if (selected === LINK_INTERACTION_CANCELLED) {
         reportTrace('cancelled', 'optional-config-selection-cancelled', normalizedPath);
         info('已取消');
         return;
@@ -3078,7 +3099,7 @@ async function executeLinkProjectFlow(
             configs: sub.optionalConfigs,
             options: { isTTY: true, specifiedConfigs: rememberedConfigs },
           });
-          if (selected !== PROMPT_CANCELLED) {
+          if (selected !== LINK_INTERACTION_CANCELLED) {
             sub.selectedOptionalConfigs = selected;
           }
         }
@@ -3205,8 +3226,6 @@ async function executeLinkProjectFlow(
   let projectRegistryState = 'unchanged';
   let storeRecoveryState = 'not-run';
   let registryRecoveryPresentation: LinkRegistryRecoveryPresentation | undefined;
-  let postCommitOperation = 'none';
-  let postCommitStoreState = 'project-and-store-committed';
   const layoutCoordinator = new LinkLayoutConversionCoordinator();
   const generalLayoutConversions = layoutCoordinator.generalQueue;
   const platformLayoutConversions = layoutCoordinator.platformQueue;
@@ -3423,153 +3442,37 @@ async function executeLinkProjectFlow(
         `link-command-commit-deferred:${commitResult.requestId}`
       );
     }
-    for (const conversion of commitResult.conversions) {
-      projectRegistryStage = `finalizing-${conversion.direction}`;
-      postCommitOperation = `finalize-store-layout:${conversion.direction}`;
-      postCommitStoreState = 'layout-finalize-in-progress';
-      debug(
-        `[link-layout] 转换提交清理开始: projectTransaction=${tx.id}, ` +
-        `conversionTransaction=${conversion.transactionId}, direction=${conversion.direction}, ` +
-        `lib=${conversion.libName}, commit=${conversion.commit}, state=finalizing`
-      );
-      await conversion.finalize();
-      postCommitStoreState = 'project-and-store-committed';
-      debug(
-        `[link-layout] 转换提交清理完成: projectTransaction=${tx.id}, ` +
-        `conversionTransaction=${conversion.transactionId}, direction=${conversion.direction}, ` +
-        `lib=${conversion.libName}, commit=${conversion.commit}, output=completed`
-      );
-    }
-    projectRegistryStage = 'cleaning-layout-downloads';
-    postCommitOperation = 'cleanup-layout-downloads';
-    await generalLayoutConversions.cleanup();
-    await platformLayoutConversions.cleanup();
-
-    // === 阶段 6: 统计报告 ===
-    projectRegistryStage = 'building-link-report';
-    postCommitOperation = 'build-link-report';
-    const allSavedBytes = mainResult.savedBytes + subResults.reduce((sum, r) => sum + r.savedBytes, 0);
-
-    blank();
-    separator();
-
-    if (selectedSubmodules.length > 0) {
-      // 分组显示
-      const mainLinked = mainResult.stats.linked + mainResult.stats.relink + mainResult.stats.replace +
-        mainResult.stats.absorb + mainResult.stats.linkNew + mainResult.downloadedLibs.length;
-      const mainNested = mainResult.nestedLinkedDeps.length;
-      info(`主项目: ${mainLinked + mainNested} 个库` +
-        (mainNested > 0 ? ` (顶层 ${mainLinked}, 嵌套 ${mainNested})` : ''));
-
-      let totalLinked = mainLinked + mainNested;
-      for (let i = 0; i < subResults.length; i++) {
-        const subR = subResults[i];
-        const subLinked = subR.stats.linked + subR.stats.relink + subR.stats.replace +
-          subR.stats.absorb + subR.stats.linkNew + subR.downloadedLibs.length;
-        const subNested = subR.nestedLinkedDeps.length;
-        info(`${selectedSubmodules[i].name}: ${subLinked + subNested} 个库` +
-          (subNested > 0 ? ` (顶层 ${subLinked}, 嵌套 ${subNested})` : ''));
-        totalLinked += subLinked + subNested;
-      }
-      info(`完成: 共链接 ${totalLinked} 个库`);
-    } else {
-      const mainLinked = mainResult.stats.linked + mainResult.stats.relink + mainResult.stats.replace +
-        mainResult.stats.absorb + mainResult.stats.linkNew + mainResult.downloadedLibs.length;
-      const mainNested = mainResult.nestedLinkedDeps.length;
-      const totalLinked = mainLinked + mainNested;
-      if (mainNested > 0) {
-        info(`完成: 链接 ${totalLinked} 个库 (顶层 ${mainLinked}, 嵌套 ${mainNested})`);
-      } else {
-        info(`完成: 链接 ${totalLinked} 个库`);
-      }
-    }
-
-    if (allSavedBytes > 0) {
-      info(`本次节省: ${formatSize(allSavedBytes)}`);
-    }
-
-    const spaceService = new SpaceService(registry, storePath);
-    const spaceSnapshot = await spaceService.buildSnapshot('summary');
-    info(`Store 总计: ${formatSize(spaceSnapshot.totals.physical.bytes)}`);
-    const cleanupCandidates = spaceService.getCleanupCandidates(spaceSnapshot);
-    const allCleanup = buildUnreferencedSelectionSummary(cleanupCandidates);
-    if (allCleanup.platformCount > 0) {
-      hint(`无引用: ${allCleanup.platformCount} 个 (约 ${formatSize(allCleanup.registeredBytes)}) - 可用 td clean 清理`);
-
-      // capacity 策略：检查是否超过阈值
-      const cleanStrategy = await config.get('cleanStrategy');
-      if (cleanStrategy === 'capacity') {
-        const threshold = (await config.get('unreferencedThreshold')) ?? 10 * 1024 * 1024 * 1024;
-        if (allCleanup.registeredBytes > threshold) {
-          blank();
-          warn(`无引用库容量 (约 ${formatSize(allCleanup.registeredBytes)}) 已超过阈值 (${formatSize(threshold)})`);
-
-          if (!options.yes && process.stdout.isTTY) {
-            const halfCleanup = buildHalfCleanupSelectionSummary(cleanupCandidates);
-
-            const action = await defaultLinkPresentation.selectCapacityCleanup({
-              requestId: `link:${normalizedPath}:capacity-cleanup`,
-              projectRoot: normalizedPath,
-              stage: 'capacity-cleanup-selection',
-              choices: [
-              { name: '跳过本次', value: 'skip' },
-              {
-                name: `清理最久未引用的 (释放约 ${formatSize(halfCleanup.registeredBytes)})`,
-                value: 'half',
-              },
-              { name: `全部清理 (释放约 ${formatSize(allCleanup.registeredBytes)})`, value: 'all' },
-              ],
-            });
-
-            // ESC 取消视为跳过
-            if (action !== PROMPT_CANCELLED && action !== 'skip') {
-              const cleanup = action === 'half' ? halfCleanup : allCleanup;
-              projectRegistryStage = 'capacity-cleanup';
-              postCommitOperation = 'build-capacity-cleanup-plan';
-              const plan = await spaceService.buildCleanupPlan({
-                reason: 'capacity',
-                selections: cleanup.selections,
-                requireUnreferenced: true,
-              });
-              for (const planWarning of plan.warnings) warn(`[space] ${planWarning}`);
-              blank();
-              info(`正在执行清理计划 ${plan.id}...`);
-              const cleanupExecutor = spaceService.createCleanupExecutor();
-              postCommitOperation = 'persist-capacity-cleanup-plan';
-              postCommitStoreState = 'capacity-cleanup-plan-persisting';
-              const preparedCleanup = await cleanupExecutor.prepare(plan);
-              postCommitOperation = 'execute-capacity-cleanup';
-              postCommitStoreState = 'capacity-cleanup-executing';
-              const cleanupResult = await cleanupExecutor.executePrepared(preparedCleanup);
-              postCommitStoreState = cleanupResult.status === 'completed'
-                ? 'capacity-cleanup-completed'
-                : 'capacity-cleanup-finished-incomplete';
-              if (cleanupResult.status !== 'completed') {
-                throw new CommandFailure({
-                  exitCode: EXIT_CODES.IOERR,
-                  message:
-                    `容量清理未完整完成: ${cleanupResult.failed
-                      .map((item) => item.message)
-                      .join('; ')}`,
-                });
-              }
-              success(
-                `清理完成: 删除 ${cleanupResult.succeeded.length} 项，释放 ${formatSize(cleanupResult.released.bytes)}`
-              );
-            }
-          } else {
-            // 非交互模式：仅警告
-            hint('使用 td clean 手动清理');
-          }
-        }
-      }
-    }
-
-    // 检查更新
-    const { checkForUpdates } = await import('../utils/update-check.js');
-    projectRegistryStage = 'checking-updates';
-    postCommitOperation = 'check-for-updates';
-    await checkForUpdates();
+    // === 阶段 6: 已提交后的布局结束处理、报告、容量清理和更新检查 ===
+    await new LinkPostCommitCoordinator().execute({
+      requestId: `link:${projectHash}:${tx.id}:post-commit`,
+      projectRoot: finalPath,
+      projectHash,
+      transactionId: tx.id,
+      mainScope: { scopeName: '主项目', scopePath: 'main', result: mainResult },
+      submodules: subResults.map((result, index) => ({
+        scopeName: selectedSubmodules[index].name,
+        scopePath: selectedSubmodules[index].relativePath,
+        result,
+      })),
+      conversions: commitResult.conversions,
+      layoutCoordinator,
+      storePath,
+      spaceService: new SpaceService(registry, storePath),
+      interaction: defaultLinkPresentation,
+      presentation: defaultLinkPostCommitPresentation,
+      settings: {
+        getCleanStrategy: () => config.get('cleanStrategy'),
+        getUnreferencedThreshold: () => config.get('unreferencedThreshold'),
+        isInteractive: () => process.stdout.isTTY === true,
+        assumeYes: () => options.yes === true,
+      },
+      updateChecker: {
+        check: async () => {
+          const { checkForUpdates } = await import('../utils/update-check.js');
+          await checkForUpdates();
+        },
+      },
+    });
     reportTrace('completed', 'link-project-completed', finalPath);
   } catch (err) {
     if (cancellationRecoveryHandled) throw toCommandFailure(err);
@@ -3602,29 +3505,36 @@ async function executeLinkProjectFlow(
       await platformLayoutConversions.cleanup();
       throw failure;
     }
-    if (transactionCommitted) {
-      if (projectRegistryStage.startsWith('finalizing-')) {
-        postCommitStoreState = 'layout-finalize-recovery-required';
-      } else if (
-        projectRegistryStage === 'capacity-cleanup' &&
-        postCommitStoreState === 'capacity-cleanup-executing'
-      ) {
-        postCommitStoreState = 'capacity-cleanup-interrupted-recovery-required';
+    if (err instanceof LinkPostCommitError) {
+      const failure = toCommandFailure(err.originalError);
+      const commandStage = toLinkPostCommitCommandStage(err);
+      projectRegistryStage = commandStage;
+      debug(
+        `[link] 链接事务提交后的处理失败: command=link, project=${finalPath}, ` +
+          `transaction=${tx.id}, stage=${commandStage}, ` +
+          `failedOperation=${err.operation}, projectTransaction=committed, ` +
+          `projectRegistryState=${projectRegistryState}, ` +
+          `storeState=layout:${err.layoutState},capacity:${err.capacityState}, ` +
+          `finalExitCode=${failure.exitCode}, message=${failure.message}`
+      );
+      hint('依赖链接和项目登记已经完成，本次不会回滚');
+      if (err.layoutState === 'recovery-required') {
+        hint('Store 布局清理日志已保留，后续命令会继续完成清理');
+      } else if (err.capacityState === 'recovery-required') {
+        hint('容量清理日志已保留，后续写命令会继续完成清理');
       }
+      throw failure;
+    }
+    if (transactionCommitted) {
       debug(
         `[link] 链接事务提交后的处理失败: command=link, project=${finalPath}, ` +
           `transaction=${tx.id}, stage=${projectRegistryStage}, ` +
-          `failedOperation=${postCommitOperation}, projectTransaction=committed, ` +
-          `projectRegistryState=${projectRegistryState}, storeState=${postCommitStoreState}, ` +
+          `failedOperation=${currentOperation}, projectTransaction=committed, ` +
+          `projectRegistryState=${projectRegistryState}, storeState=unknown, ` +
           `finalExitCode=${err instanceof CommandFailure ? err.exitCode : EXIT_CODES.GENERAL_ERROR}, ` +
           `message=${(err as Error).message}`
       );
       hint('依赖链接和项目登记已经完成，本次不会回滚');
-      if (projectRegistryStage.startsWith('finalizing-')) {
-        hint('Store 布局清理日志已保留，后续命令会继续完成清理');
-      } else if (postCommitStoreState === 'capacity-cleanup-interrupted-recovery-required') {
-        hint('容量清理日志已保留，后续写命令会继续完成清理');
-      }
       await generalLayoutConversions.cleanup();
       await platformLayoutConversions.cleanup();
       throw toCommandFailure(err);

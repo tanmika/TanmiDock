@@ -28,17 +28,25 @@ export interface LinkDownloadConfirmationRequest extends LinkInteractionContext 
 }
 
 export interface LinkCapacityCleanupSelectionRequest extends LinkInteractionContext {
-  choices: Array<{ name: string; value: string; description?: string }>;
+  halfBytes: number;
+  allBytes: number;
 }
 
-export type LinkInteractionResult<T> = T | typeof import('../../utils/prompt.js').PROMPT_CANCELLED;
+export type LinkCapacityCleanupSelection = 'skip' | 'half' | 'all';
+
+/** 核心交互取消标记；命令适配器负责把具体询问器的取消结果转换为此标记。 */
+export const LINK_INTERACTION_CANCELLED = Symbol.for('tanmi-dock.link-interaction-cancelled');
+
+export type LinkInteractionResult<T> = T | typeof LINK_INTERACTION_CANCELLED;
 
 export interface LinkInteraction {
   selectPlatforms(request: LinkPlatformSelectionRequest): Promise<LinkInteractionResult<string[]>>;
   selectOptionalConfigs(request: LinkOptionalConfigSelectionRequest): Promise<LinkInteractionResult<OptionalConfigInfo[]>>;
   selectExtraPlatforms(request: LinkExtraPlatformSelectionRequest): Promise<LinkInteractionResult<string[]>>;
   confirmDownloads(request: LinkDownloadConfirmationRequest): Promise<LinkInteractionResult<boolean>>;
-  selectCapacityCleanup(request: LinkCapacityCleanupSelectionRequest): Promise<LinkInteractionResult<string>>;
+  selectCapacityCleanup(
+    request: LinkCapacityCleanupSelectionRequest
+  ): Promise<LinkInteractionResult<LinkCapacityCleanupSelection>>;
 }
 
 export interface LinkPresentationEvent extends LinkInteractionContext {

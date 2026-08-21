@@ -7,12 +7,16 @@ import {
   selectPlatforms,
 } from '../utils/prompt.js';
 import { debug } from '../utils/logger.js';
+import { formatSize } from '../utils/disk.js';
+import { LINK_INTERACTION_CANCELLED } from '../core/link/interaction.js';
 import type {
   LinkCapacityCleanupSelectionRequest,
+  LinkCapacityCleanupSelection,
   LinkDownloadConfirmationRequest,
   LinkExtraPlatformSelectionRequest,
   LinkInteraction,
   LinkInteractionContext,
+  LinkInteractionResult,
   LinkOptionalConfigSelectionRequest,
   LinkPlatformSelectionRequest,
   LinkPresentationEvent,
@@ -53,8 +57,8 @@ export function createLinkPresentation(options: LinkPresentationOptions = {}): L
   const run = async <T>(
     request: LinkInteractionContext,
     input: unknown,
-    action: () => Promise<T>
-  ): Promise<T> => {
+    action: () => Promise<T | typeof PROMPT_CANCELLED>
+  ): Promise<LinkInteractionResult<T>> => {
     const context = contextOf(request);
     safeObserve(observe, { ...context, kind: 'request', input });
     debug(
@@ -62,11 +66,14 @@ export function createLinkPresentation(options: LinkPresentationOptions = {}): L
         `scope=${context.scopeName ?? 'root'}, stage=${context.stage}`
     );
     try {
-      const output = await action();
+      const promptOutput = await action();
+      const output = promptOutput === PROMPT_CANCELLED
+        ? LINK_INTERACTION_CANCELLED
+        : promptOutput;
       safeObserve(observe, { ...context, kind: 'result', output });
       debug(
         `[link-interaction] 用户返回: requestId=${context.requestId}, stage=${context.stage}, ` +
-          `result=${output === PROMPT_CANCELLED ? 'cancelled' : JSON.stringify(output)}`
+          `result=${output === LINK_INTERACTION_CANCELLED ? 'cancelled' : JSON.stringify(output)}`
       );
       return output;
     } catch (error) {
@@ -109,8 +116,16 @@ export function createLinkPresentation(options: LinkPresentationOptions = {}): L
       );
     },
     selectCapacityCleanup(request: LinkCapacityCleanupSelectionRequest) {
-      return run(request, { optionCount: request.choices.length, choices: request.choices }, () =>
-        selectOption('选择清理方式:', request.choices)
+      const choices: Array<{ name: string; value: LinkCapacityCleanupSelection }> = [
+        { name: '跳过本次', value: 'skip' },
+        {
+          name: `清理最久未引用的 (释放约 ${formatSize(request.halfBytes)})`,
+          value: 'half',
+        },
+        { name: `全部清理 (释放约 ${formatSize(request.allBytes)})`, value: 'all' },
+      ];
+      return run(request, { optionCount: choices.length, choices }, () =>
+        selectOption('选择清理方式:', choices)
       );
     },
   };
@@ -118,4 +133,4 @@ export function createLinkPresentation(options: LinkPresentationOptions = {}): L
 
 export const defaultLinkPresentation = createLinkPresentation();
 
-export { PROMPT_CANCELLED };
+export { LINK_INTERACTION_CANCELLED };

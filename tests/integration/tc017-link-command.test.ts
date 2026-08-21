@@ -43,7 +43,9 @@ import {
 import { isSymlink, readLink } from '../../src/core/linker.js';
 import { CommandFailure, EXIT_CODES } from '../../src/utils/exit-codes.js';
 import { createLinkCommand } from '../../src/commands/link.js';
+import { LinkPostCommitCommandPresentation } from '../../src/commands/link-post-commit-presentation.js';
 import * as prompt from '../../src/utils/prompt.js';
+import type { LinkPostCommitPresentationEvent } from '../../src/core/link/post-commit-coordinator.js';
 import {
   acquireGlobalLock,
   isGlobalLocked,
@@ -473,7 +475,7 @@ describe('TC-017: link 命令测试', () => {
             ([message]) =>
               String(message).includes('failedOperation=persist-capacity-cleanup-plan') &&
               String(message).includes('projectTransaction=committed') &&
-              String(message).includes('storeState=capacity-cleanup-plan-persisting')
+              String(message).includes('storeState=layout:completed,capacity:plan-persisting')
           )
         ).toBe(true);
       } finally {
@@ -490,6 +492,7 @@ describe('TC-017: link 命令测试', () => {
         new Error('simulated capacity cleanup interruption')
       );
       const rollbackSpy = vi.spyOn(Transaction.prototype, 'rollback');
+      const debugSpy = vi.spyOn(logger, 'debug');
 
       try {
         await expect(
@@ -506,6 +509,14 @@ describe('TC-017: link 命令测试', () => {
         expect(
           await fs.readdir(path.join(env.homeDir, 'space-cleanups'))
         ).toHaveLength(1);
+        expect(
+          debugSpy.mock.calls.some(
+            ([message]) =>
+              String(message).includes('stage=execute-capacity-cleanup') &&
+              String(message).includes('projectTransaction=committed') &&
+              String(message).includes('capacityState=recovery-required')
+          )
+        ).toBe(true);
       } finally {
         restoreTTY();
       }
@@ -533,6 +544,7 @@ describe('TC-017: link 命令测试', () => {
         })
       );
       const rollbackSpy = vi.spyOn(Transaction.prototype, 'rollback');
+      const debugSpy = vi.spyOn(logger, 'debug');
 
       try {
         const failure = await runCommand(
@@ -545,6 +557,61 @@ describe('TC-017: link 命令测试', () => {
         expect(failure).toMatchObject({ exitCode: EXIT_CODES.IOERR });
         expect(rollbackSpy).not.toHaveBeenCalled();
         expect((await loadRegistry(env)).projects[hashPath(env.projectDir)]).toBeDefined();
+        expect(
+          debugSpy.mock.calls.some(
+            ([message]) =>
+              String(message).includes('stage=execute-capacity-cleanup') &&
+              String(message).includes('projectTransaction=committed') &&
+              String(message).includes('capacityState=partial')
+          )
+        ).toBe(true);
+      } finally {
+        restoreTTY();
+      }
+    });
+
+    it('容量清理完成后的展示失败不提示恢复清理日志', async () => {
+      env = await createTestEnv();
+      await prepareCapacityCleanupScenario(env);
+      const restoreTTY = forceInteractiveStdout();
+      vi.spyOn(prompt, 'selectOption').mockResolvedValue('all');
+      const originalPresent = LinkPostCommitCommandPresentation.prototype.present;
+      vi.spyOn(LinkPostCommitCommandPresentation.prototype, 'present').mockImplementation(
+        async function (event: LinkPostCommitPresentationEvent) {
+          if (event.type === 'cleanup-completed') {
+            throw new Error('simulated cleanup completed presentation failure');
+          }
+          return originalPresent.call(this, event);
+        }
+      );
+      const rollbackSpy = vi.spyOn(Transaction.prototype, 'rollback');
+      const hintSpy = vi.spyOn(logger, 'hint');
+      const debugSpy = vi.spyOn(logger, 'debug');
+
+      try {
+        await expect(
+          runCommand(
+            'link',
+            { platform: ['macOS'], yes: false, download: false },
+            env,
+            env.projectDir
+          )
+        ).rejects.toBeInstanceOf(CommandFailure);
+
+        expect(rollbackSpy).not.toHaveBeenCalled();
+        expect((await loadRegistry(env)).projects[hashPath(env.projectDir)]).toBeDefined();
+        expect(
+          debugSpy.mock.calls.some(
+            ([message]) =>
+              String(message).includes('failedOperation=present-cleanup-completed') &&
+              String(message).includes('storeState=layout:completed,capacity:completed')
+          )
+        ).toBe(true);
+        expect(
+          hintSpy.mock.calls.some(([message]) =>
+            String(message).includes('容量清理日志已保留')
+          )
+        ).toBe(false);
       } finally {
         restoreTTY();
       }
