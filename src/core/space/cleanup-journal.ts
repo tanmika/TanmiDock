@@ -1,7 +1,9 @@
-import fs from 'fs/promises';
 import path from 'path';
 import { GENERAL_PLATFORM, getConfigDir, SHARED_PLATFORM } from '../platform.js';
-import { writeTextFileAtomic } from '../../utils/atomic-file.js';
+import {
+  JournalFileError,
+  journalFileRepository,
+} from '../journal-file-repository.js';
 import * as logger from '../../utils/logger.js';
 import { createSafeResultLogger } from '../../utils/result-logger.js';
 import type { CleanupGroupPlan, CleanupPlan, SpaceAmount } from './types.js';
@@ -364,7 +366,7 @@ export class CleanupJournal {
     };
     if (!validateJournal(data)) throw new Error(`清理日志计划不合法: ${plan.id}`);
     const journal = new CleanupJournal(data, getJournalPath(plan.id, journalDir));
-    await journal.save();
+    await journal.persist(data);
     return journal;
   }
 
@@ -377,7 +379,7 @@ export class CleanupJournal {
   static async inspectPending(
     journalDir: string = getDefaultJournalDir()
   ): Promise<CleanupJournalInspection> {
-    const directory = journalDir;
+    const directory = path.resolve(journalDir);
     logResultSafely(
       () =>
         logger.debug(
@@ -385,9 +387,9 @@ export class CleanupJournal {
         ),
       `cleanup-journal-inspection-start:${directory}`
     );
-    let files: string[];
+    let entries: Awaited<ReturnType<typeof journalFileRepository.list>>;
     try {
-      files = await fs.readdir(directory);
+      entries = await journalFileRepository.list(directory);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') {
@@ -415,18 +417,18 @@ export class CleanupJournal {
     const journals: CleanupJournal[] = [];
     const corruptedFiles: string[] = [];
     const corruptedDetails: CleanupJournalCorruption[] = [];
-    for (const file of files) {
-      if (!file.endsWith('.json')) continue;
-      const filePath = path.join(directory, file);
+    for (const entry of entries) {
+      const filePath = entry.filePath;
       try {
-        const content = await fs.readFile(filePath, 'utf-8');
         let data: CleanupJournalData;
         try {
-          data = JSON.parse(content) as CleanupJournalData;
+          data = await journalFileRepository.readJson<CleanupJournalData>(entry);
         } catch (err) {
+          const stage = err instanceof JournalFileError ? err.stage : 'read';
           const detail = {
             file: filePath,
-            category: 'json-parse' as const,
+            category: (stage === 'parse' ? 'json-parse' : 'state-condition') as
+              CleanupJournalCorruptionCategory,
             message: (err as Error).message,
           };
           corruptedFiles.push(filePath);
@@ -434,8 +436,11 @@ export class CleanupJournal {
           logResultSafely(
             () =>
               logger.error(
-                `[space-cleanup-journal] 历史日志损坏: file=${filePath}, category=${detail.category}, ` +
-                  `message=${detail.message}, action=keep-file`
+                `[space-cleanup-journal] 历史日志读取失败: file=${filePath}, ` +
+                  `stage=${stage}, category=${detail.category}, ` +
+                  `code=${err instanceof JournalFileError ? err.code ?? (stage === 'location' ? 'invalid-location' : stage === 'parse' ? 'invalid-json' : 'unknown') : (err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+                  `message=${detail.message}, state=corrupted, ` +
+                  'action=keep-file-and-stop-cleanup-recovery'
               ),
             `cleanup-journal-corruption:${detail.category}:${filePath}`
           );
@@ -488,9 +493,11 @@ export class CleanupJournal {
     logResultSafely(
       () =>
         logger.debug(
-          `[space-cleanup-journal] 清理日志检查完成: journalDir=${directory}, files=${files.length}, ` +
+          `[space-cleanup-journal] 清理日志检查完成: journalDir=${directory}, files=${entries.length}, ` +
             `pending=${journals.length}, corrupted=${corruptedFiles.length}, ` +
-            `ids=${journals.map((journal) => journal.getData().planId).join(',') || 'none'}`
+            `ids=${journals.map((journal) => journal.getData().planId).join(',') || 'none'}, ` +
+            `directory=${entries.length === 0 ? 'missing-or-empty' : 'available'}, ` +
+            'recovery=resume-valid-and-keep-corrupted'
         ),
       `cleanup-journal-inspection-complete:${directory}`
     );
@@ -498,17 +505,36 @@ export class CleanupJournal {
   }
 
   getData(): CleanupJournalData {
-    return this.data;
+    return structuredClone(this.data);
   }
 
   async updateGroup(index: number, state: CleanupJournalGroupState, error?: string): Promise<void> {
     const group = this.data.groups[index];
-    if (!group) throw new Error(`清理日志不存在组 ${index}`);
+    if (!group) {
+      logResultSafely(
+        () =>
+          logger.error(
+            `[space-cleanup-journal] 清理日志状态输入无效: plan=${this.data.planId}, ` +
+              `index=${index}, to=${state}, code=group-not-found, state=rejected, ` +
+              'action=keep-file-and-memory'
+          ),
+        `cleanup-journal-state-invalid:${this.data.planId}:${index}`
+      );
+      throw new Error(`清理日志不存在组 ${index}`);
+    }
     if (state !== group.state && !GROUP_TRANSITIONS[group.state].has(state)) {
+      logResultSafely(
+        () =>
+          logger.error(
+            `[space-cleanup-journal] 清理日志状态输入无效: plan=${this.data.planId}, ` +
+              `index=${index}, from=${group.state}, to=${state}, code=invalid-transition, ` +
+              'state=rejected, action=keep-file-and-memory'
+          ),
+        `cleanup-journal-state-invalid:${this.data.planId}:${index}`
+      );
       throw new Error(`清理日志组状态跳转不合法: ${group.state} -> ${state}`);
     }
     const previousState = group.state;
-    const previousError = group.error;
     logResultSafely(
       () =>
         logger.debug(
@@ -517,21 +543,20 @@ export class CleanupJournal {
         ),
       `cleanup-journal-state-write-start:${this.data.planId}:${index}`
     );
-    group.state = state;
-    if (error) group.error = error;
-    else delete group.error;
+    const next = structuredClone(this.data);
+    next.groups[index].state = state;
+    if (error) next.groups[index].error = error;
+    else delete next.groups[index].error;
     try {
-      await this.save();
+      await this.persist(next);
     } catch (saveError) {
-      group.state = previousState;
-      if (previousError === undefined) delete group.error;
-      else group.error = previousError;
       logResultSafely(
         () =>
           logger.error(
             `[space-cleanup-journal] 清理日志状态写入失败: plan=${this.data.planId}, ` +
               `index=${index}, from=${previousState}, to=${state}, ` +
-              `memoryRestored=${previousState}, error=${(saveError as Error).message}`
+              `memoryState=${this.data.groups[index].state}, error=${(saveError as Error).message}, ` +
+              'action=keep-old-file-and-memory'
           ),
         `cleanup-journal-state-write-failure:${this.data.planId}:${index}`
       );
@@ -555,7 +580,21 @@ export class CleanupJournal {
         ),
       `cleanup-journal-remove-start:${this.data.planId}`
     );
-    await fs.rm(this.filePath, { force: true });
+    try {
+      await journalFileRepository.remove(this.filePath);
+    } catch (err) {
+      logResultSafely(
+        () =>
+          logger.error(
+            `[space-cleanup-journal] 清理日志删除失败: plan=${this.data.planId}, ` +
+              `path=${this.filePath}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+              `message=${(err as Error).message}, state=pending, ` +
+              'action=keep-file-and-retry-cleanup-recovery'
+          ),
+        `cleanup-journal-remove-failure:${this.data.planId}`
+      );
+      throw err;
+    }
     logResultSafely(
       () =>
         logger.debug(
@@ -565,10 +604,11 @@ export class CleanupJournal {
     );
   }
 
-  private async save(): Promise<void> {
-    if (!validateJournal(this.data, { filePath: this.filePath })) {
-      throw new Error(`清理日志状态不合法: ${this.data.planId}`);
+  private async persist(next: CleanupJournalData): Promise<void> {
+    if (!validateJournal(next, { filePath: this.filePath })) {
+      throw new Error(`清理日志状态不合法: ${next.planId}`);
     }
-    await writeTextFileAtomic(this.filePath, JSON.stringify(this.data, null, 2));
+    await journalFileRepository.writeJson(this.filePath, next);
+    this.data = next;
   }
 }

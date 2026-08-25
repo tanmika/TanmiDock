@@ -198,19 +198,24 @@ vi.mock('../../src/utils/global-lock.js', () => ({
   withGlobalLock: vi.fn(async (operation: () => Promise<unknown>) => operation()),
 }));
 
-vi.mock('../../src/utils/logger.js', () => ({
-  info: mocks.info,
-  warn: mocks.warn,
-  success: mocks.success,
-  error: mocks.error,
-  hint: mocks.hint,
-  blank: vi.fn(),
-  title: vi.fn(),
-  separator: vi.fn(),
-  colorize: vi.fn((value: string) => value),
-  debug: mocks.debug,
-  withStdoutLogsSuppressed: vi.fn(async (operation: () => Promise<unknown>) => operation()),
-}));
+vi.mock('../../src/utils/logger.js', async () => {
+  const actual = await vi.importActual<typeof import('../../src/utils/logger.js')>(
+    '../../src/utils/logger.js'
+  );
+  return {
+    info: mocks.info,
+    warn: mocks.warn,
+    success: mocks.success,
+    error: mocks.error,
+    hint: mocks.hint,
+    blank: vi.fn(),
+    title: vi.fn(),
+    separator: vi.fn(),
+    colorize: vi.fn((value: string) => value),
+    debug: mocks.debug,
+    withStdoutLogsSuppressed: actual.withStdoutLogsSuppressed,
+  };
+});
 
 vi.mock('../../src/utils/prompt.js', () => ({
   selectWithCancel: mocks.selectWithCancel,
@@ -225,7 +230,11 @@ import { calibrationPlanSignature } from '../../src/core/space/calibration-plann
 import { CalibrationExecutionError } from '../../src/core/space/calibration-executor.js';
 import { CleanupExecutionError } from '../../src/core/space/cleanup-executor.js';
 import { RegistryWritePreparationError } from '../../src/core/registry-lifecycle.js';
-import { renderRepairCoordinationResult } from '../../src/commands/check-presentation.js';
+import {
+  renderRepairCoordinationResult,
+  requestInteractiveRepairSelection,
+} from '../../src/commands/check-presentation.js';
+import type { CheckResult } from '../../src/core/check/types.js';
 import {
   coordinateCheckCollection,
   coordinateConfirmedRepair,
@@ -234,14 +243,10 @@ import {
 } from '../../src/core/check/coordinator.js';
 import { PROMPT_CANCELLED } from '../../src/utils/prompt.js';
 import {
-  collectCheckResultForTest,
-  interactiveCheckForTest,
-  runCheckForTest,
+  createCheckCommand,
   fixCorruptedStores,
   checkStoreIntegrity,
 } from '../../src/commands/check.js';
-
-type CheckResult = Parameters<typeof interactiveCheckForTest>[0];
 
 function amount(bytes: number) {
   return {
@@ -366,6 +371,17 @@ const checkOptions = {
   integrity: false,
 };
 
+async function runCheckCommand(options: typeof checkOptions): Promise<void> {
+  const args = [
+    ...(options.fix ? ['--fix'] : []),
+    ...(options.dryRun ? ['--dry-run'] : []),
+    ...(options.json ? ['--json'] : []),
+    ...(options.force ? ['--force'] : []),
+    ...(options.integrity ? ['--integrity'] : []),
+  ];
+  await createCheckCommand().parseAsync(args, { from: 'user' });
+}
+
 describe('check workflow', () => {
   afterEach(() => {
     process.exitCode = undefined;
@@ -474,7 +490,7 @@ describe('check workflow', () => {
   it('reports stage and commit progress during collection', async () => {
     const progress: Array<{ stage: string; state: string }> = [];
 
-    await collectCheckResultForTest({ onProgress: (event) => progress.push(event) });
+    await collectCheckResult({ onProgress: (event) => progress.push(event) });
 
     expect(progress).toContainEqual({ stage: 'environment', state: 'started' });
     expect(progress).toContainEqual({ stage: 'integrity', state: 'completed' });
@@ -493,7 +509,7 @@ describe('check workflow', () => {
       throw new Error('collection display failed');
     });
 
-    const result = await collectCheckResultForTest({ onProgress });
+    const result = await collectCheckResult({ onProgress });
 
     expect(onProgress).toHaveBeenCalled();
     expect(result.space.error).toBeUndefined();
@@ -526,7 +542,7 @@ describe('check workflow', () => {
       }
     });
 
-    const result = await collectCheckResultForTest({ integrity: true });
+    const result = await collectCheckResult({ integrity: true });
 
     expect(result.space.error).toBeUndefined();
     expect(result.space.snapshotId).toBe('snapshot-a');
@@ -713,7 +729,7 @@ describe('check workflow', () => {
     Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
 
     try {
-      await runCheckForTest(checkOptions);
+      await runCheckCommand(checkOptions);
 
       expect(mocks.clearLine).toHaveBeenCalledWith(process.stdout, 0);
       expect(mocks.cursorTo).toHaveBeenCalledWith(process.stdout, 0);
@@ -741,7 +757,7 @@ describe('check workflow', () => {
     mocks.buildSnapshot.mockResolvedValue(snapshot);
     mocks.buildCalibrationPlan.mockReturnValue(plan);
 
-    await runCheckForTest({ ...checkOptions, dryRun: true });
+    await runCheckCommand({ ...checkOptions, dryRun: true });
 
     expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('[!] 空间审计'));
     expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('1 个未登记平台待处理'));
@@ -782,7 +798,7 @@ describe('check workflow', () => {
     });
 
     const notices: string[] = [];
-    const result = await collectCheckResultForTest({
+    const result = await collectCheckResult({
       integrity: true,
       onNotice: (notice) => {
         notices.push(notice.message);
@@ -803,9 +819,17 @@ describe('check workflow', () => {
   });
 
   it('keeps JSON stdout free of progress messages', async () => {
+    const actualLogger = await vi.importActual<typeof import('../../src/utils/logger.js')>(
+      '../../src/utils/logger.js'
+    );
+    const previousDebug = process.env.DEBUG;
+    const previousDebugImplementation = mocks.debug.getMockImplementation();
     const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    process.env.DEBUG = '1';
+    mocks.debug.mockImplementation(actualLogger.debug);
     try {
-      await runCheckForTest({ ...checkOptions, json: true });
+      await runCheckCommand({ ...checkOptions, json: true });
+      expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('[check] 命令输入'));
       expect(consoleLog).toHaveBeenCalledOnce();
       const output = JSON.parse(String(consoleLog.mock.calls[0][0])) as Record<string, unknown>;
       expect(Object.keys(output)).toEqual(['environment', 'integrity', 'space', 'summary']);
@@ -835,6 +859,16 @@ describe('check workflow', () => {
       ]);
       expect(mocks.info).not.toHaveBeenCalled();
     } finally {
+      if (previousDebug === undefined) {
+        delete process.env.DEBUG;
+      } else {
+        process.env.DEBUG = previousDebug;
+      }
+      if (previousDebugImplementation) {
+        mocks.debug.mockImplementation(previousDebugImplementation);
+      } else {
+        mocks.debug.mockReset();
+      }
       consoleLog.mockRestore();
     }
   });
@@ -842,7 +876,7 @@ describe('check workflow', () => {
   it('returns JSON without entering repair when --json and --fix are combined', async () => {
     const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     try {
-      await runCheckForTest({ ...checkOptions, json: true, fix: true });
+      await runCheckCommand({ ...checkOptions, json: true, fix: true });
 
       expect(consoleLog).toHaveBeenCalledOnce();
       expect(mocks.prepareRegistryForWrite).toHaveBeenCalledOnce();
@@ -857,7 +891,7 @@ describe('check workflow', () => {
   it('keeps --dry-run read-only when combined with --fix and --json', async () => {
     const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     try {
-      await runCheckForTest({
+      await runCheckCommand({
         ...checkOptions,
         dryRun: true,
         fix: true,
@@ -875,7 +909,7 @@ describe('check workflow', () => {
   });
 
   it('completes write preparation inside the lock before a normal read-only scan', async () => {
-    await runCheckForTest(checkOptions);
+    await runCheckCommand(checkOptions);
 
     expect(mocks.prepareRegistryForWrite).toHaveBeenCalledWith({
       command: 'check-scan-preparation',
@@ -883,6 +917,202 @@ describe('check workflow', () => {
     });
     expect(mocks.registry.load).toHaveBeenCalledWith();
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('写入型前置恢复完成'));
+  });
+
+  it('completes a repair through the real interactive command and preserves uncached dependencies', async () => {
+    const issue = {
+      kind: 'changed' as const,
+      id: { libName: 'libA', commit: 'commit-a' },
+      platform: 'macOS',
+      message: '容量变化',
+      registeredBytes: 100,
+      measuredBytes: 200,
+    };
+    const sourceSnapshot = createSnapshot([issue]);
+    const finalSnapshot = createSnapshot();
+    finalSnapshot.id = 'snapshot-final';
+    const sourcePlan = createPlan();
+    sourcePlan.unregistered.targets = [];
+    sourcePlan.unregistered.totalCount = 0;
+    sourcePlan.unregistered.totalBytes = 0;
+    sourcePlan.unregistered.deletableCount = 0;
+    sourcePlan.unregistered.deletableBytes = 0;
+    const finalPlan = createPlan();
+    finalPlan.id = 'plan-final';
+    finalPlan.snapshotId = finalSnapshot.id;
+    finalPlan.actions = [];
+    finalPlan.unregistered.targets = [];
+    finalPlan.unregistered.totalCount = 0;
+    finalPlan.unregistered.totalBytes = 0;
+    finalPlan.unregistered.deletableCount = 0;
+    finalPlan.unregistered.deletableBytes = 0;
+    finalPlan.summary.changedCount = 0;
+    finalPlan.summary.changedDifferenceBytes = 0;
+    mocks.registry.listProjects.mockReturnValue([
+      {
+        path: '/project',
+        platforms: ['macOS'],
+        dependencies: [
+          {
+            libName: 'libMissing',
+            commit: 'commit-missing',
+            platform: 'macOS',
+            linkedPath: '3rdparty/libMissing',
+          },
+        ],
+      },
+    ]);
+    mocks.registry.listStores.mockReturnValue([
+      {
+        libName: 'libA',
+        commit: 'commit-a',
+        platform: 'macOS',
+        branch: 'main',
+        url: 'git@example.com:libA.git',
+        size: 100,
+        fileCount: 1,
+        nodeCount: 1,
+        contentHash: 'hash-a',
+        integrityVersion: 2,
+        usedBy: [],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        lastAccess: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
+    vi.mocked(fs.lstat).mockResolvedValue({
+      isSymbolicLink: () => true,
+    } as Awaited<ReturnType<typeof fs.lstat>>);
+    vi.mocked(fs.readlink).mockResolvedValue('/store/libMissing/commit-missing/macOS');
+    mocks.buildSnapshot
+      .mockResolvedValueOnce(sourceSnapshot)
+      .mockResolvedValueOnce(sourceSnapshot)
+      .mockResolvedValueOnce(finalSnapshot);
+    mocks.buildCalibrationPlan
+      .mockReturnValueOnce(sourcePlan)
+      .mockReturnValueOnce(sourcePlan)
+      .mockReturnValueOnce(finalPlan);
+    mocks.executeCalibration.mockResolvedValue({
+      planId: sourcePlan.id,
+      metadataActionCount: sourcePlan.actions.length,
+      finalSnapshot,
+    });
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all');
+
+    await runCheckCommand({ ...checkOptions, integrity: true });
+
+    expect(mocks.selectWithCancel).toHaveBeenCalledOnce();
+    expect(mocks.executeCalibration).toHaveBeenCalledOnce();
+    expect(mocks.fullVerify).toHaveBeenCalledTimes(2);
+    expect(mocks.success).toHaveBeenCalledWith(expect.stringContaining('空间校准完成'));
+    expect(mocks.hint).toHaveBeenCalledWith(expect.stringContaining('本地未缓存依赖已保留'));
+    expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('integrity=true'));
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('leaves the real interactive command without repair when the user cancels', async () => {
+    const snapshot = createSnapshot([
+      {
+        kind: 'changed',
+        id: { libName: 'libA', commit: 'commit-a' },
+        platform: 'macOS',
+        message: '容量变化',
+        registeredBytes: 100,
+        measuredBytes: 200,
+      },
+    ]);
+    const plan = createPlan();
+    plan.unregistered.targets = [];
+    plan.unregistered.totalCount = 0;
+    plan.unregistered.totalBytes = 0;
+    plan.unregistered.deletableCount = 0;
+    plan.unregistered.deletableBytes = 0;
+    mocks.buildSnapshot.mockResolvedValue(snapshot);
+    mocks.buildCalibrationPlan.mockReturnValue(plan);
+    mocks.selectWithCancel.mockResolvedValueOnce(PROMPT_CANCELLED);
+
+    await runCheckCommand(checkOptions);
+
+    expect(mocks.info).toHaveBeenCalledWith('已取消');
+    expect(mocks.prepareRegistryForWrite).toHaveBeenCalledOnce();
+    expect(mocks.executeCalibration).not.toHaveBeenCalled();
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('renders a failed repair and sets the exit code through the real interactive command', async () => {
+    const snapshot = createSnapshot([
+      {
+        kind: 'changed',
+        id: { libName: 'libA', commit: 'commit-a' },
+        platform: 'macOS',
+        message: '容量变化',
+        registeredBytes: 100,
+        measuredBytes: 200,
+      },
+    ]);
+    const plan = createPlan();
+    plan.unregistered.targets = [];
+    plan.unregistered.totalCount = 0;
+    plan.unregistered.totalBytes = 0;
+    plan.unregistered.deletableCount = 0;
+    plan.unregistered.deletableBytes = 0;
+    const preparation = {
+      registry: mocks.registry,
+      recoveredProjectTransactions: 0,
+      recoveredStoreChanges: 0,
+      migration: {
+        changed: false,
+        referencesAdded: 0,
+        referenceFieldsCleared: 0,
+        sharedStoresAdded: 0,
+      },
+    };
+    mocks.buildSnapshot.mockResolvedValue(snapshot);
+    mocks.buildCalibrationPlan.mockReturnValue(plan);
+    mocks.prepareRegistryForWrite
+      .mockResolvedValueOnce(preparation)
+      .mockRejectedValueOnce(
+        new RegistryWritePreparationError('repair preparation failed', {
+          stage: 'reload-registry',
+          recoveredProjectTransactions: 0,
+          recoveredStoreChanges: 0,
+          migrationState: 'not-started',
+        })
+      );
+    mocks.selectWithCancel.mockResolvedValueOnce('fix-all');
+
+    await runCheckCommand(checkOptions);
+
+    expect(mocks.error).toHaveBeenCalledWith(
+      expect.stringContaining('修复写入准备失败: repair preparation failed')
+    );
+    expect(mocks.executeCalibration).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('sets a failing process exit code when the real interactive repair result is partial', async () => {
+    const snapshot = createSnapshot([
+      {
+        kind: 'changed',
+        id: { libName: 'libA', commit: 'commit-a' },
+        platform: 'macOS',
+        message: '容量变化',
+        registeredBytes: 100,
+        measuredBytes: 200,
+      },
+    ]);
+    const plan = createPlan();
+    mocks.buildSnapshot.mockResolvedValue(snapshot);
+    mocks.buildCalibrationPlan.mockReturnValue(plan);
+    mocks.selectWithCancel
+      .mockResolvedValueOnce('fix-all')
+      .mockResolvedValueOnce('keep');
+
+    await runCheckCommand(checkOptions);
+
+    expect(process.exitCode).toBe(1);
+    expect(mocks.debug).toHaveBeenCalledWith(
+      expect.stringContaining('修复协调部分完成: stage=completed')
+    );
   });
 
   it('reports pending and corrupted Store import journals as space issues', async () => {
@@ -903,7 +1133,7 @@ describe('check workflow', () => {
       corruptedFiles: ['/config/store-imports/broken.json'],
     });
 
-    const result = await collectCheckResultForTest();
+    const result = await collectCheckResult();
 
     expect(result.space.issues).toContainEqual(
       expect.objectContaining({
@@ -932,7 +1162,7 @@ describe('check workflow', () => {
       corruptedFiles: ['/config/cleanup-plans/broken.json'],
     });
 
-    const result = await collectCheckResultForTest();
+    const result = await collectCheckResult();
 
     expect(result.space.issues).toContainEqual({
       kind: 'recovery-log',
@@ -977,7 +1207,7 @@ describe('check workflow', () => {
       corruptedFiles: [`/config/${directory}/broken.json`],
     });
 
-    const result = await collectCheckResultForTest();
+    const result = await collectCheckResult();
 
     expect(result.space.issues).toContainEqual(
       expect.objectContaining({
@@ -1011,7 +1241,7 @@ describe('check workflow', () => {
       corruptedFiles: [],
     });
 
-    const result = await collectCheckResultForTest();
+    const result = await collectCheckResult();
 
     expect(result.space.issues).toContainEqual(
       expect.objectContaining({
@@ -1034,7 +1264,7 @@ describe('check workflow', () => {
       corruptedFiles: ['/config/store-imports/broken.json'],
     });
 
-    await runCheckForTest(checkOptions);
+    await runCheckCommand(checkOptions);
 
     expect(mocks.recoverProjectTransactions).toHaveBeenCalledOnce();
     expect(mocks.registry.reload).toHaveBeenCalledOnce();
@@ -1052,7 +1282,7 @@ describe('check workflow', () => {
       },
     ]);
 
-    await runCheckForTest({ ...checkOptions, dryRun: true });
+    await runCheckCommand({ ...checkOptions, dryRun: true });
 
     expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('1 个空间差异'));
     expect(mocks.debug).toHaveBeenCalledWith(
@@ -1075,7 +1305,7 @@ describe('check workflow', () => {
       },
     ]);
 
-    const result = await collectCheckResultForTest();
+    const result = await collectCheckResult();
 
     expect(result.space.issues).toContainEqual({
       kind: 'recovery-log',
@@ -1089,7 +1319,7 @@ describe('check workflow', () => {
       new Error('迁移日志损坏: /config/space-migrations/broken.json')
     );
 
-    const result = await collectCheckResultForTest();
+    const result = await collectCheckResult();
 
     expect(result.space.issues).toContainEqual({
       kind: 'recovery-log',
@@ -1104,7 +1334,7 @@ describe('check workflow', () => {
       new Error('事务日志损坏或不可安全恢复: /config/transactions/broken.json')
     );
 
-    const result = await collectCheckResultForTest();
+    const result = await collectCheckResult();
 
     expect(result.space.issues).toContainEqual(
       expect.objectContaining({
@@ -1462,12 +1692,12 @@ describe('check workflow', () => {
     } as Awaited<ReturnType<typeof fs.lstat>>);
     vi.mocked(fs.readlink).mockResolvedValue('/store/libMissing/commit-missing/macOS');
 
-    const result = await collectCheckResultForTest();
+    const result = await collectCheckResult();
     expect(result.summary.integrityIssues).toBe(0);
     expect(result.summary.uncachedDependencies).toBe(1);
     expect(result.integrity.danglingLinks).toHaveLength(0);
 
-    await runCheckForTest(checkOptions);
+    await runCheckCommand(checkOptions);
     expect(mocks.selectWithCancel).not.toHaveBeenCalled();
     expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('本地未缓存依赖'));
   });
@@ -1505,12 +1735,16 @@ describe('check workflow', () => {
       },
     ]);
     mocks.storeExists.mockResolvedValue(false);
-    mocks.selectWithCancel.mockResolvedValue('fix-all');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: false,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(fs.unlink).not.toHaveBeenCalled();
-    expect(mocks.success).toHaveBeenCalledWith(expect.stringContaining('状态已变化'));
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({ level: 'success', message: expect.stringContaining('状态已变化') })
+    );
   });
 
   it('detects historical General registrations without requiring isGeneral', async () => {
@@ -1539,7 +1773,7 @@ describe('check workflow', () => {
       async (_storePath, _libName, _commit, platform) => platform === 'general'
     );
 
-    const result = await collectCheckResultForTest();
+    const result = await collectCheckResult();
 
     expect(result.integrity.missingLibraries).toHaveLength(0);
     expect(mocks.storeExists).toHaveBeenCalledWith(
@@ -1589,7 +1823,7 @@ describe('check workflow', () => {
       isDirectory: () => true,
     } as Awaited<ReturnType<typeof fs.lstat>>);
 
-    const result = await collectCheckResultForTest();
+    const result = await collectCheckResult();
 
     expect(result.integrity.staleReferences).toEqual([]);
     expect(mocks.isMaterializedStoreDirectory).toHaveBeenCalledWith(
@@ -1649,9 +1883,11 @@ describe('check workflow', () => {
       }
     });
     vi.mocked(fs.unlink).mockResolvedValue(undefined);
-    mocks.selectWithCancel.mockResolvedValue('fix-all');
-
-    await interactiveCheckForTest(result, checkOptions);
+    await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: false,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(project.dependencies).toEqual([
       expect.objectContaining({ platform: 'iOS', linkedPath: '3rdparty/libA/iOS' }),
@@ -1671,7 +1907,13 @@ describe('check workflow', () => {
     mocks.selectWithCancel.mockResolvedValueOnce('select').mockResolvedValueOnce('keep');
     mocks.checkboxWithCancel.mockResolvedValue(['spaceCalibration']);
 
-    await interactiveCheckForTest(result, checkOptions);
+    const selection = await requestInteractiveRepairSelection(result);
+    expect(selection).not.toBeNull();
+    await coordinateConfirmedRepair(selection!.integrity, result.space, {
+      calibrateSpace: selection!.calibrateSpace,
+      deleteUnregistered: selection!.deleteUnregistered,
+      verifyStoreIntegrity: false,
+    });
 
     const unregisteredPrompt = mocks.selectWithCancel.mock.calls[1][0];
     expect(unregisteredPrompt.choices.map((choice: { value: string }) => choice.value)).toEqual([
@@ -1695,7 +1937,13 @@ describe('check workflow', () => {
     });
     mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
 
-    await interactiveCheckForTest(result, checkOptions);
+    const selection = await requestInteractiveRepairSelection(result);
+    expect(selection).not.toBeNull();
+    await coordinateConfirmedRepair(selection!.integrity, result.space, {
+      calibrateSpace: selection!.calibrateSpace,
+      deleteUnregistered: selection!.deleteUnregistered,
+      verifyStoreIntegrity: false,
+    });
 
     const unregisteredPrompt = mocks.selectWithCancel.mock.calls[1][0];
     expect(unregisteredPrompt.choices.map((choice: { value: string }) => choice.value)).toEqual([
@@ -1723,7 +1971,13 @@ describe('check workflow', () => {
       .mockResolvedValueOnce('fix-all')
       .mockResolvedValueOnce('delete-unreferenced');
 
-    await interactiveCheckForTest(result, checkOptions);
+    const selection = await requestInteractiveRepairSelection(result);
+    expect(selection).not.toBeNull();
+    await coordinateConfirmedRepair(selection!.integrity, result.space, {
+      calibrateSpace: selection!.calibrateSpace,
+      deleteUnregistered: selection!.deleteUnregistered,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.executeCalibration).toHaveBeenCalledWith(
       plan,
@@ -1779,19 +2033,22 @@ describe('check workflow', () => {
       currentPlan.id = 'plan-after-confirmation';
       extendPlan(currentPlan);
       mocks.buildCalibrationPlan.mockReturnValue(currentPlan);
-      mocks.selectWithCancel
-        .mockResolvedValueOnce('fix-all')
-        .mockResolvedValueOnce('delete-unreferenced');
-
-      await interactiveCheckForTest(result, checkOptions);
+      const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+        calibrateSpace: true,
+        deleteUnregistered: true,
+        verifyStoreIntegrity: false,
+      });
 
       expect(mocks.executeCalibration).not.toHaveBeenCalled();
       expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
       expect(mocks.registry.save).not.toHaveBeenCalled();
-      expect(mocks.error).toHaveBeenCalledWith(
-        expect.stringContaining('确认后空间状态出现新增或变化项')
+      expect(outcome.presentation).toContainEqual(
+        expect.objectContaining({
+          level: 'error',
+          message: expect.stringContaining('确认后空间状态出现新增或变化项'),
+        })
       );
-      expect(process.exitCode).toBe(1);
+      expect(outcome).toMatchObject({ status: 'failed', stage: 'space-revalidation' });
     }
   );
 
@@ -1813,14 +2070,19 @@ describe('check workflow', () => {
     currentPlan.unregistered.deletableCount += 1;
     currentPlan.unregistered.deletableBytes += 75;
     mocks.buildCalibrationPlan.mockReturnValue(currentPlan);
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.executeCalibration).not.toHaveBeenCalled();
     expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
-    expect(mocks.error).toHaveBeenCalledWith(
-      expect.stringContaining('确认后空间状态出现新增或变化项')
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        message: expect.stringContaining('确认后空间状态出现新增或变化项'),
+      })
     );
   });
 
@@ -1841,9 +2103,11 @@ describe('check workflow', () => {
       metadataActionCount: currentPlan.actions.length,
       finalSnapshot: createSnapshot(),
     });
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-    await interactiveCheckForTest(result, checkOptions);
+    await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.executeCalibration).toHaveBeenCalledWith(
       currentPlan,
@@ -1864,15 +2128,22 @@ describe('check workflow', () => {
         message: '真实链接未完整登记',
       },
     ];
-    mocks.selectWithCancel.mockResolvedValue('fix-all');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.buildSnapshot).not.toHaveBeenCalled();
     expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
     expect(mocks.registry.save).not.toHaveBeenCalled();
-    expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('缺少用户确认的空间校准计划'));
-    expect(process.exitCode).toBe(1);
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        message: expect.stringContaining('缺少用户确认的空间校准计划'),
+      })
+    );
+    expect(outcome).toMatchObject({ status: 'failed', stage: 'space-revalidation' });
   });
 
   it('stops without Registry changes when a reference target lacks its link identity', async () => {
@@ -1887,25 +2158,31 @@ describe('check workflow', () => {
       },
     ];
     mocks.buildCalibrationPlan.mockReturnValue(result.space.calibrationPlan!);
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
     expect(mocks.registry.save).not.toHaveBeenCalled();
     expect(mocks.executeCalibration).not.toHaveBeenCalled();
-    expect(mocks.error).toHaveBeenCalledWith(
-      expect.stringContaining('引用差异缺少可安全修复的目标信息')
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        message: expect.stringContaining('引用差异缺少可安全修复的目标信息'),
+      })
     );
-    expect(process.exitCode).toBe(1);
+    expect(outcome).toMatchObject({ status: 'failed', stage: 'space-revalidation' });
   });
 
   it('cancels fix-all without calibration when unregistered action is cancelled', async () => {
     const result = createCheckResult();
     mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce(PROMPT_CANCELLED);
 
-    await interactiveCheckForTest(result, checkOptions);
+    const selection = await requestInteractiveRepairSelection(result);
 
+    expect(selection).toBeNull();
     expect(mocks.executeCalibration).not.toHaveBeenCalled();
     expect(mocks.info).toHaveBeenCalledWith('已取消');
     expect(mocks.debug).toHaveBeenCalledWith(
@@ -1946,9 +2223,11 @@ describe('check workflow', () => {
       ],
       details: ['project=project-a, lib=libTSCoreBase, commit=commit-a, platform=wasm'],
     });
-    mocks.selectWithCancel.mockResolvedValue('fix-all');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.repairProjectReferences).toHaveBeenCalledWith([
       {
@@ -1959,7 +2238,9 @@ describe('check workflow', () => {
       },
     ]);
     expect(mocks.registry.save).toHaveBeenCalledOnce();
-    expect(mocks.info).toHaveBeenCalledWith(expect.stringContaining('补充 1 项平台依赖'));
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({ level: 'info', message: expect.stringContaining('补充 1 项平台依赖') })
+    );
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('platform=wasm'));
     expect(mocks.buildCalibrationPlan.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.repairProjectReferences.mock.invocationCallOrder[0]
@@ -2004,9 +2285,11 @@ describe('check workflow', () => {
       measuredBytes: 201,
     };
     mocks.buildCalibrationPlan.mockReturnValue(changedPlan);
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(fs.unlink).not.toHaveBeenCalled();
     expect(mocks.registry.updateProject).not.toHaveBeenCalled();
@@ -2014,8 +2297,11 @@ describe('check workflow', () => {
     expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
     expect(mocks.executeCalibration).not.toHaveBeenCalled();
     expect(mocks.registry.save).not.toHaveBeenCalled();
-    expect(mocks.error).toHaveBeenCalledWith(
-      expect.stringContaining('确认后空间状态出现新增或变化项')
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        message: expect.stringContaining('确认后空间状态出现新增或变化项'),
+      })
     );
   });
 
@@ -2056,9 +2342,11 @@ describe('check workflow', () => {
     vi.mocked(fs.readlink).mockResolvedValue('/broken-target');
     vi.mocked(fs.access).mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
     vi.mocked(fs.unlink).mockResolvedValue(undefined);
-    mocks.selectWithCancel.mockResolvedValue('fix-all');
-
-    await interactiveCheckForTest(result, checkOptions);
+    await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: false,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(fs.unlink).toHaveBeenCalledOnce();
     expect(fs.unlink).toHaveBeenCalledWith('/project/3rdparty/libA');
@@ -2090,14 +2378,16 @@ describe('check workflow', () => {
       },
       finalSnapshot: createSnapshot(),
     });
-    mocks.selectWithCancel
-      .mockResolvedValueOnce('fix-all')
-      .mockResolvedValueOnce('delete-unreferenced');
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: true,
+      verifyStoreIntegrity: false,
+    });
 
-    await interactiveCheckForTest(result, checkOptions);
-
-    expect(process.exitCode).toBe(1);
-    expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('部分完成'));
+    expect(outcome).toMatchObject({ status: 'partial', stage: 'space-execution' });
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({ level: 'warn', message: expect.stringContaining('部分完成') })
+    );
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('修复协调部分完成'));
     expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
     expect(fs.unlink).not.toHaveBeenCalled();
@@ -2131,9 +2421,11 @@ describe('check workflow', () => {
       metadataActionCount: result.space.calibrationPlan!.actions.length,
       finalSnapshot: afterSnapshot,
     });
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
     expect(mocks.debug).toHaveBeenCalledWith(
@@ -2142,7 +2434,7 @@ describe('check workflow', () => {
     expect(mocks.debug).toHaveBeenCalledWith(
       expect.stringContaining('skipped=reference-repair,integrity-execution,final-space-audit')
     );
-    expect(process.exitCode).toBe(1);
+    expect(outcome).toMatchObject({ status: 'partial', stage: 'reference-execution' });
   });
 
   it('preserves metadata and cleanup journal state when calibration throws after deletion starts', async () => {
@@ -2173,11 +2465,11 @@ describe('check workflow', () => {
         journalRetained: true,
       })
     );
-    mocks.selectWithCancel
-      .mockResolvedValueOnce('fix-all')
-      .mockResolvedValueOnce('delete-unreferenced');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: true,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('metadataActions=1'));
@@ -2185,7 +2477,7 @@ describe('check workflow', () => {
     expect(mocks.debug).toHaveBeenCalledWith(
       expect.stringContaining('skipped=reference-execution,integrity-execution,final-space-audit')
     );
-    expect(process.exitCode).toBe(1);
+    expect(outcome).toMatchObject({ status: 'partial', stage: 'space-execution' });
   });
 
   it('classifies final space audit failure and preserves the last successful snapshot', async () => {
@@ -2199,19 +2491,24 @@ describe('check workflow', () => {
       metadataActionCount: plan.actions.length,
       finalSnapshot: snapshot,
     });
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('stage=final-space-audit'));
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('lastSnapshot=snapshot-a'));
     expect(mocks.debug).toHaveBeenCalledWith(
       expect.stringContaining('finalSpaceAuditCompleted=false')
     );
-    expect(mocks.error).toHaveBeenCalledWith(
-      '修复部分完成，最终空间审计失败: final audit failed'
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        message: '修复部分完成，最终空间审计失败: final audit failed',
+      })
     );
-    expect(process.exitCode).toBe(1);
+    expect(outcome).toMatchObject({ status: 'partial', stage: 'final-space-audit' });
   });
 
   it('reports only persisted data repairs when the final Registry save fails', async () => {
@@ -2228,9 +2525,11 @@ describe('check workflow', () => {
       { path: '/missing/project-a', platforms: ['macOS'], dependencies: [] },
     ]);
     mocks.registry.save.mockRejectedValueOnce(new Error('registry save failed'));
-    mocks.selectWithCancel.mockResolvedValue('fix-all');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: false,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.debug).toHaveBeenCalledWith(
       expect.stringContaining('数据修复 Registry 保存失败: stage=final-integrity-save')
@@ -2242,7 +2541,7 @@ describe('check workflow', () => {
       expect.stringContaining('registrySaved=false')
     );
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('stage=integrity-execution'));
-    expect(process.exitCode).toBe(1);
+    expect(outcome).toMatchObject({ status: 'partial', stage: 'integrity-execution' });
   });
 
   it('marks delete selection partial when the final audit finds a new deletable platform', async () => {
@@ -2271,33 +2570,41 @@ describe('check workflow', () => {
       metadataActionCount: initialPlan.actions.length,
       finalSnapshot: snapshot,
     });
-    mocks.selectWithCancel
-      .mockResolvedValueOnce('fix-all')
-      .mockResolvedValueOnce('delete-unreferenced');
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: true,
+      verifyStoreIntegrity: false,
+    });
 
-    await interactiveCheckForTest(result, checkOptions);
-
-    expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('仍可删除'));
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({ level: 'warn', message: expect.stringContaining('仍可删除') })
+    );
     expect(mocks.debug).toHaveBeenCalledWith(
       expect.stringContaining('remainingDeletableUnregistered=2')
     );
-    expect(process.exitCode).toBe(1);
+    expect(outcome).toMatchObject({ status: 'partial', stage: 'completed' });
   });
 
   it('does not print a data-state message for a space-only repair', async () => {
     const result = createCheckResult();
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
-    await interactiveCheckForTest(result, checkOptions);
-
-    expect(mocks.success).not.toHaveBeenCalledWith(expect.stringContaining('数据问题状态已变化'));
+    expect(outcome.presentation).not.toContainEqual(
+      expect.objectContaining({ message: expect.stringContaining('数据问题状态已变化') })
+    );
   });
 
   it('recovers cleanup journals once before any repair target revalidation', async () => {
     const result = createCheckResult();
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-    await interactiveCheckForTest(result, checkOptions);
+    await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.recoverPending).toHaveBeenCalledOnce();
     expect(mocks.recoverPending.mock.invocationCallOrder[0]).toBeLessThan(
@@ -2443,9 +2750,11 @@ describe('check workflow', () => {
     vi.mocked(fs.readlink).mockResolvedValue('/broken-target');
     vi.mocked(fs.access).mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
     vi.mocked(fs.unlink).mockResolvedValue(undefined);
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-    await interactiveCheckForTest(result, checkOptions);
+    await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.executeCalibration).toHaveBeenCalledOnce();
     expect(fs.unlink).toHaveBeenCalledWith('/project/3rdparty/libA');
@@ -2472,9 +2781,11 @@ describe('check workflow', () => {
       metadataActionCount: result.space.calibrationPlan!.actions.length,
       finalSnapshot: createSnapshot([referenceIssue]),
     });
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-    await interactiveCheckForTest(result, checkOptions);
+    await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.executeCalibration).toHaveBeenCalledOnce();
     expect(mocks.repairProjectReferences).toHaveBeenCalledWith([
@@ -2523,9 +2834,11 @@ describe('check workflow', () => {
       details: ['reference repaired'],
     });
     mocks.registry.save.mockRejectedValueOnce(new Error('reference save failed'));
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.debug).toHaveBeenCalledWith(
       expect.stringContaining('引用 Registry 保存调用')
@@ -2539,7 +2852,7 @@ describe('check workflow', () => {
     expect(mocks.debug).toHaveBeenCalledWith(
       expect.stringContaining('finalSpaceAuditCompleted=false')
     );
-    expect(process.exitCode).toBe(1);
+    expect(outcome).toMatchObject({ status: 'partial', stage: 'reference-execution' });
   });
 
   it.each([
@@ -2575,13 +2888,18 @@ describe('check workflow', () => {
     const currentPlan = structuredClone(result.space.calibrationPlan!);
     change(currentPlan);
     mocks.buildCalibrationPlan.mockReturnValue(currentPlan);
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-    await interactiveCheckForTest(result, checkOptions);
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
     expect(mocks.executeCalibration).not.toHaveBeenCalled();
-    expect(mocks.error).toHaveBeenCalledWith(
-      expect.stringContaining('确认后空间状态出现新增或变化项')
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        message: expect.stringContaining('确认后空间状态出现新增或变化项'),
+      })
     );
   });
 
@@ -2611,14 +2929,19 @@ describe('check workflow', () => {
           : [{ ...confirmed, evidencePath: '/project/renamed/libA/wasm' }];
       mocks.buildSnapshot.mockResolvedValue(createSnapshot(current));
       mocks.buildCalibrationPlan.mockReturnValue(result.space.calibrationPlan!);
-      mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
-
-      await interactiveCheckForTest(result, checkOptions);
+      const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+        calibrateSpace: true,
+        deleteUnregistered: false,
+        verifyStoreIntegrity: false,
+      });
 
       expect(mocks.executeCalibration).not.toHaveBeenCalled();
       expect(mocks.repairProjectReferences).not.toHaveBeenCalled();
-      expect(mocks.error).toHaveBeenCalledWith(
-        expect.stringContaining('确认后引用目标出现新增或身份变化')
+      expect(outcome.presentation).toContainEqual(
+        expect.objectContaining({
+          level: 'error',
+          message: expect.stringContaining('确认后引用目标出现新增或身份变化'),
+        })
       );
     }
   );
@@ -2666,12 +2989,17 @@ describe('check workflow', () => {
     result.summary.integrityIssues = 1;
     result.summary.spaceIssues = 0;
     mocks.registry.load.mockRejectedValueOnce(new Error('Registry data unavailable'));
-    mocks.selectWithCancel.mockResolvedValue('fix-all');
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: false,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
-    await interactiveCheckForTest(result, checkOptions);
-
-    expect(mocks.error).toHaveBeenCalledWith(
-      expect.stringContaining('数据复核失败: Registry data unavailable')
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        message: expect.stringContaining('数据复核失败: Registry data unavailable'),
+      })
     );
     expect(mocks.debug).toHaveBeenCalledWith(
       expect.stringContaining('stage=integrity-revalidation')
@@ -2681,12 +3009,17 @@ describe('check workflow', () => {
   it('classifies space revalidation failures after successful data revalidation', async () => {
     const result = createCheckResult();
     mocks.buildSnapshot.mockRejectedValueOnce(new Error('space audit unavailable'));
-    mocks.selectWithCancel.mockResolvedValueOnce('fix-all').mockResolvedValueOnce('keep');
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: true,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
-    await interactiveCheckForTest(result, checkOptions);
-
-    expect(mocks.error).toHaveBeenCalledWith(
-      expect.stringContaining('空间复核失败: space audit unavailable')
+    expect(outcome.presentation).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        message: expect.stringContaining('空间复核失败: space audit unavailable'),
+      })
     );
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('stage=space-revalidation'));
   });
@@ -2740,11 +3073,13 @@ describe('check workflow', () => {
     vi.mocked(fs.readlink).mockResolvedValue('/broken-target');
     vi.mocked(fs.access).mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
     vi.mocked(fs.unlink).mockRejectedValue(new Error('unlink denied'));
-    mocks.selectWithCancel.mockResolvedValue('fix-all');
+    const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
+      calibrateSpace: false,
+      deleteUnregistered: false,
+      verifyStoreIntegrity: false,
+    });
 
-    await interactiveCheckForTest(result, checkOptions);
-
-    expect(process.exitCode).toBe(1);
+    expect(outcome).toMatchObject({ status: 'partial', stage: 'completed' });
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('修复计划执行部分完成'));
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('修复协调部分完成'));
   });
@@ -2841,8 +3176,9 @@ describe('check workflow', () => {
     const result = createCheckResult();
     mocks.selectWithCancel.mockResolvedValueOnce('detail').mockResolvedValueOnce('exit');
 
-    await interactiveCheckForTest(result, checkOptions);
+    const selection = await requestInteractiveRepairSelection(result);
 
+    expect(selection).toBeNull();
     expect(mocks.info).toHaveBeenCalledWith(expect.stringContaining('登记容量变化'));
     expect(mocks.info).toHaveBeenCalledWith(expect.stringContaining('未登记平台'));
     expect(mocks.info.mock.calls.flat().join('\n')).not.toContain('sensitive-version');

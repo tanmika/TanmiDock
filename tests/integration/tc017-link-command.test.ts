@@ -2521,8 +2521,8 @@ describe('TC-017: link 命令测试', () => {
       expect(statusJson.dependencies).toMatchObject({ broken: 0, unlinked: 0 });
       expect(statusJson.dependencies.linked).toBe(statusJson.dependencies.total);
 
-      const { collectCheckResultForTest } = await import('../../src/commands/check.js');
-      const checkResult = await collectCheckResultForTest({ integrity: true, readOnly: true });
+      const { coordinateCheckCollection } = await import('../../src/core/check/coordinator.js');
+      const checkResult = await coordinateCheckCollection({ integrity: true, readOnly: true });
       expect(checkResult.summary.integrityIssues).toBe(0);
       expect(checkResult.summary.uncachedDependencies).toBe(0);
       expect(checkResult.summary.spaceIssues).toBe(0);
@@ -5122,8 +5122,8 @@ describe('TC-017: link 命令测试', () => {
       });
 
       resetRegistry();
-      const { collectCheckResultForTest } = await import('../../src/commands/check.js');
-      const checkResult = await collectCheckResultForTest({ integrity: true, readOnly: true });
+      const { coordinateCheckCollection } = await import('../../src/core/check/coordinator.js');
+      const checkResult = await coordinateCheckCollection({ integrity: true, readOnly: true });
       expect(checkResult.integrity.orphanLibraries).toEqual([]);
       expect(checkResult.summary.spaceIssues).toBe(0);
       resetRegistry();
@@ -5182,8 +5182,8 @@ describe('TC-017: link 命令测试', () => {
       });
 
       resetRegistry();
-      const { collectCheckResultForTest } = await import('../../src/commands/check.js');
-      const checkResult = await collectCheckResultForTest({ integrity: true, readOnly: true });
+      const { coordinateCheckCollection } = await import('../../src/core/check/coordinator.js');
+      const checkResult = await coordinateCheckCollection({ integrity: true, readOnly: true });
       expect(checkResult.integrity.orphanLibraries).toEqual([]);
       expect(checkResult.summary.spaceIssues).toBe(0);
       resetRegistry();

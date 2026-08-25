@@ -1,12 +1,12 @@
 import { describe, it } from 'vitest';
 import { OrdinaryStoreImportOperation } from '../../src/core/store-import-operation.js';
+import { storeImportContentsEqual } from '../../src/core/store-mutation-support.js';
 import {
   fs,
   path,
   expect,
   vi,
   StoreImportService,
-  storeImportContentsEqual,
   StoreImportJournal,
   createContext,
   writePlatform,

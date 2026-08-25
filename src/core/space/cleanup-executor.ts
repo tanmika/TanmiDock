@@ -625,6 +625,7 @@ export class CleanupExecutor {
     try {
       for (const group of journalData.groups) {
         await journal.updateGroup(group.index, 'failed', failure.message);
+        group.state = 'failed';
       }
       await journal.complete();
     } catch (journalError) {
@@ -1023,6 +1024,8 @@ export class CleanupExecutor {
     let recovered = 0;
     const completedPlanIds: string[] = [];
     for (const journal of journals) {
+      // Journal 返回隔离快照；恢复流程在每次持久状态推进后同步更新本轮快照，
+      // 后续判断因此反映本次调用已经成功保存的阶段。
       const data = journal.getData();
       if (path.resolve(data.storePath) !== path.resolve(this.storePath)) {
         logResultSafely(
@@ -1196,6 +1199,7 @@ export class CleanupExecutor {
             'failed',
             '项目提交未完成或仍有引用，保留注册记录'
           );
+          group.state = 'failed';
         } catch (err) {
           const message = (err as Error).message;
           const registryState = succeeded.length > 0 || recovered > 0 ? 'committed' : 'unchanged';
@@ -1242,6 +1246,7 @@ export class CleanupExecutor {
           if (group.state === 'prepared') {
             stage = 'recovery-journal';
             await journal.updateGroup(group.index, 'deleting');
+            group.state = 'deleting';
             logResultSafely(
               () =>
                 debug(
@@ -1290,6 +1295,7 @@ export class CleanupExecutor {
             }
             stage = 'recovery-journal';
             await journal.updateGroup(group.index, 'filesRemoved');
+            group.state = 'filesRemoved';
             logResultSafely(
               () =>
                 debug(
@@ -1333,6 +1339,7 @@ export class CleanupExecutor {
           recovered++;
           stage = 'recovery-journal';
           await journal.updateGroup(group.index, 'registrySaved');
+          group.state = 'registrySaved';
           await removeEmptyCommitDirectory(this.storePath, group.id.libName, group.id.commit);
           await removeEmptyLibraryDirectory(this.storePath, group.id.libName);
           logResultSafely(

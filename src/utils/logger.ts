@@ -5,6 +5,7 @@
  * - 状态标记：[ok] [warn] [err] [info]
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { LogLevel } from '../types/index.js';
 
 // 日志级别优先级
@@ -18,10 +19,10 @@ const LOG_LEVELS: Record<LogLevel, number> = {
 
 // 当前日志级别（可通过 setLogLevel 修改）
 let currentLogLevel: LogLevel = 'info';
-let stdoutSuppressionDepth = 0;
+const stdoutSuppressionContext = new AsyncLocalStorage<number>();
 
 function canWriteStdout(): boolean {
-  return stdoutSuppressionDepth === 0;
+  return (stdoutSuppressionContext.getStore() ?? 0) === 0;
 }
 
 /**
@@ -29,12 +30,8 @@ function canWriteStdout(): boolean {
  * 错误日志仍写入标准错误，直接生成的 JSON 不受影响。
  */
 export async function withStdoutLogsSuppressed<T>(operation: () => Promise<T>): Promise<T> {
-  stdoutSuppressionDepth++;
-  try {
-    return await operation();
-  } finally {
-    stdoutSuppressionDepth--;
-  }
+  const suppressionDepth = stdoutSuppressionContext.getStore() ?? 0;
+  return await stdoutSuppressionContext.run(suppressionDepth + 1, operation);
 }
 
 /**

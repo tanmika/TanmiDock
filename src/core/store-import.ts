@@ -44,8 +44,6 @@ import {
   STORE_REPOSITORY_METADATA_ENTRY,
 } from './store-mutation-support.js';
 
-export { storeImportContentsEqual } from './store-mutation-support.js';
-
 export interface StoreImportOptions extends AbsorbProgressOptions {
   libDir: string;
   libName: string;

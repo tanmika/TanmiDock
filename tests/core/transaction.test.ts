@@ -1,6 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import path from 'path';
 
+const journalRepositoryMock = vi.hoisted(() => ({
+  list: vi.fn(),
+  readJson: vi.fn(),
+  writeJson: vi.fn(),
+  remove: vi.fn(),
+  moveIfIdentityMatches: vi.fn(),
+}));
+
 // Mock fs/promises
 vi.mock('fs/promises', () => ({
   default: {
@@ -17,6 +25,11 @@ vi.mock('fs/promises', () => ({
     realpath: vi.fn(),
   },
 }));
+
+vi.mock('../../src/core/journal-file-repository.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/core/journal-file-repository.js')>();
+  return { ...actual, journalFileRepository: journalRepositoryMock };
+});
 
 // Mock platform
 vi.mock('../../src/core/platform.js', () => ({
@@ -55,6 +68,39 @@ describe('Transaction', () => {
     fsMock.copyFile.mockReset();
     fsMock.realpath.mockReset();
     fsMock.realpath.mockImplementation(async (target: string) => target);
+    journalRepositoryMock.list.mockReset();
+    journalRepositoryMock.readJson.mockReset();
+    journalRepositoryMock.writeJson.mockReset();
+    journalRepositoryMock.remove.mockReset();
+    journalRepositoryMock.moveIfIdentityMatches.mockReset();
+    journalRepositoryMock.list.mockImplementation(async (directory: string) => {
+      try {
+        const names = await fsMock.readdir(directory);
+        return names.filter((name: string) => name.endsWith('.json')).map((name: string) => ({
+          name,
+          directory,
+          filePath: `${directory}/${name}`,
+        }));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw err;
+      }
+    });
+    journalRepositoryMock.readJson.mockImplementation(async (entry: { filePath: string }) => {
+      const content = await fsMock.readFile(entry.filePath, 'utf8');
+      return JSON.parse(content);
+    });
+    journalRepositoryMock.writeJson.mockImplementation(async (filePath: string, value: unknown) => {
+      await fsMock.writeFile(filePath, JSON.stringify(value), 'utf8');
+    });
+    journalRepositoryMock.remove.mockImplementation(async (filePath: string) => {
+      await fsMock.unlink(filePath);
+    });
+    journalRepositoryMock.moveIfIdentityMatches.mockImplementation(
+      async (sourcePath: string, destinationPath: string) => {
+        await fsMock.rename(sourcePath, destinationPath);
+      }
+    );
   });
 
   afterEach(() => {
@@ -84,6 +130,31 @@ describe('Transaction', () => {
       backup: `/test/project/${prefix}-link-backup`,
       temp: `/test/project/${prefix}-materializing`,
     };
+  }
+
+  async function journalFileError(
+    stage: 'location' | 'read' | 'parse',
+    filePath: string,
+    cause: unknown,
+    details: {
+      contentBytes?: number;
+      fileIdentity?: { device: number; inode: number; size: number; modifiedTimeMs: number };
+    } = {}
+  ): Promise<Error> {
+    const { JournalFileError } = await import('../../src/core/journal-file-repository.js');
+    return new JournalFileError(stage, filePath, cause, details);
+  }
+
+  async function legacyEmptyJournalError(filePath: string): Promise<Error> {
+    return journalFileError('parse', filePath, new SyntaxError('sensitive empty parse detail'), {
+      contentBytes: 0,
+      fileIdentity: {
+        device: 1,
+        inode: 1,
+        size: 0,
+        modifiedTimeMs: new Date('2026-04-22T05:44:05.000Z').getTime(),
+      },
+    });
   }
 
   describe('constructor and begin', () => {
@@ -265,25 +336,22 @@ describe('Transaction', () => {
       expect(fsMock.writeFile).toHaveBeenCalledTimes(3); // begin + recordOp + save
     });
 
-    it('should write a temporary log before atomically replacing the final log', async () => {
+    it('should delegate an immutable transaction snapshot to the journal repository', async () => {
       fsMock.mkdir.mockResolvedValue(undefined);
       fsMock.writeFile.mockResolvedValue(undefined);
-      fsMock.rename.mockResolvedValue(undefined);
 
       const { Transaction } = await import('../../src/core/transaction.js');
       const tx = new Transaction('/test/project', '/store');
       await tx.begin();
 
       const finalPath = `/mock/.tanmi-dock/transactions/${tx.id}.json`;
-      const tempPath = fsMock.writeFile.mock.calls[0][0] as string;
-      expect(tempPath).toMatch(
-        new RegExp(`^${finalPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.\\d+\\.[a-f0-9]{8}\\.tmp$`)
+      expect(journalRepositoryMock.writeJson).toHaveBeenCalledWith(
+        finalPath,
+        expect.objectContaining({ id: tx.id, status: 'pending' })
       );
-      expect(tempPath).not.toBe(finalPath);
-      expect(fsMock.rename).toHaveBeenCalledWith(tempPath, finalPath);
     });
 
-    it('should serialize concurrent saves and keep the newest transaction snapshot', async () => {
+    it('should serialize concurrent saves and persist the complete later snapshot', async () => {
       fsMock.mkdir.mockResolvedValue(undefined);
       fsMock.writeFile.mockResolvedValue(undefined);
       fsMock.rename.mockResolvedValue(undefined);
@@ -296,22 +364,22 @@ describe('Transaction', () => {
       const firstWriteBlocked = new Promise<void>((resolve) => {
         releaseFirstWrite = resolve;
       });
-      fsMock.writeFile.mockClear();
-      fsMock.rename.mockClear();
-      fsMock.writeFile.mockImplementationOnce(() => firstWriteBlocked).mockResolvedValue(undefined);
+      journalRepositoryMock.writeJson.mockClear();
+      journalRepositoryMock.writeJson
+        .mockImplementationOnce(() => firstWriteBlocked)
+        .mockResolvedValue(undefined);
 
       const firstRecord = tx.recordOperation(cacheOperation(tx, 'first.json'));
-      await vi.waitFor(() => expect(fsMock.writeFile).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(journalRepositoryMock.writeJson).toHaveBeenCalledTimes(1));
 
       const secondRecord = tx.recordOperation(cacheOperation(tx, 'second.json'));
       await Promise.resolve();
-      expect(fsMock.writeFile).toHaveBeenCalledTimes(1);
+      expect(journalRepositoryMock.writeJson).toHaveBeenCalledTimes(1);
 
       releaseFirstWrite();
       await Promise.all([firstRecord, secondRecord]);
 
-      expect(fsMock.writeFile).toHaveBeenCalledTimes(2);
-      const latestSnapshot = JSON.parse(fsMock.writeFile.mock.calls[1][1]);
+      const latestSnapshot = journalRepositoryMock.writeJson.mock.calls[1][1];
       expect(latestSnapshot.operations).toHaveLength(2);
       expect(latestSnapshot.operations.map((op: { target: string }) => op.target)).toEqual([
         '/test/project/.cache/first.json',
@@ -329,17 +397,18 @@ describe('Transaction', () => {
       const tx = new Transaction('/test/project', '/store');
       await tx.begin();
 
-      fsMock.writeFile.mockClear();
-      fsMock.rename.mockClear();
-      fsMock.rename.mockRejectedValueOnce(new Error('first persistence failed'));
+      journalRepositoryMock.writeJson.mockClear();
+      journalRepositoryMock.writeJson
+        .mockRejectedValueOnce(new Error('first persistence failed'))
+        .mockResolvedValue(undefined);
 
       await expect(tx.recordOperation(cacheOperation(tx, 'first.json'))).rejects.toThrow(
         'first persistence failed'
       );
       await expect(tx.recordOperation(cacheOperation(tx, 'second.json'))).resolves.toBe(1);
 
-      expect(fsMock.writeFile).toHaveBeenCalledTimes(2);
-      const recoveredSnapshot = JSON.parse(fsMock.writeFile.mock.calls[1][1]);
+      expect(journalRepositoryMock.writeJson).toHaveBeenCalledTimes(2);
+      const recoveredSnapshot = journalRepositoryMock.writeJson.mock.calls[1][1];
       expect(recoveredSnapshot.operations.map((op: { target: string }) => op.target)).toEqual([
         '/test/project/.cache/first.json',
         '/test/project/.cache/second.json',
@@ -359,12 +428,16 @@ describe('Transaction', () => {
       const firstWriteBlocked = new Promise<void>((resolve) => {
         releaseFirstWrite = resolve;
       });
-      fsMock.writeFile.mockClear();
-      fsMock.writeFile.mockImplementationOnce(() => firstWriteBlocked).mockResolvedValue(undefined);
+      journalRepositoryMock.writeJson.mockClear();
+      journalRepositoryMock.writeJson
+        .mockImplementationOnce(() => firstWriteBlocked)
+        .mockResolvedValue(undefined);
 
       const firstRecord = tx.recordOperation(cacheOperation(tx, 'first.json'));
-      await vi.waitFor(() => expect(fsMock.writeFile).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(journalRepositoryMock.writeJson).toHaveBeenCalledTimes(1));
       const secondRecord = tx.recordOperation(cacheOperation(tx, 'second.json'));
+      await Promise.resolve();
+      expect(journalRepositoryMock.writeJson).toHaveBeenCalledTimes(1);
 
       releaseFirstWrite();
       await expect(Promise.all([firstRecord, secondRecord])).resolves.toEqual([0, 1]);
@@ -383,6 +456,51 @@ describe('Transaction', () => {
       await tx.commit();
 
       expect(fsMock.unlink).toHaveBeenCalled();
+    });
+
+    it('keeps committed state recoverable when transaction log deletion fails', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      fsMock.unlink.mockRejectedValue(new Error('delete denied'));
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project', '/store');
+      await tx.begin();
+
+      await expect(tx.commit()).resolves.toBeUndefined();
+      expect(tx.getStatus()).toBe('committed');
+      const committedSnapshot = JSON.parse(fsMock.writeFile.mock.calls.at(-1)?.[1] as string);
+      expect(committedSnapshot.status).toBe('committed');
+    });
+
+    it('rejects save and rollback after commit finalization starts without recreating the log', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      let releaseDelete!: () => void;
+      const deleteBlocked = new Promise<void>((resolve) => {
+        releaseDelete = resolve;
+      });
+      fsMock.unlink.mockImplementationOnce(() => deleteBlocked);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project', '/store');
+      await tx.begin();
+      fsMock.writeFile.mockClear();
+
+      const commit = tx.commit();
+      await vi.waitFor(() => expect(fsMock.unlink).toHaveBeenCalledOnce());
+
+      await expect(tx.save()).rejects.toThrow('正在提交');
+      await expect(tx.rollback()).rejects.toThrow('已提交，拒绝回滚项目内容');
+      expect(fsMock.writeFile).toHaveBeenCalledOnce();
+
+      releaseDelete();
+      await commit;
+      await expect(tx.save()).rejects.toThrow('正在提交');
+      expect(tx.getStatus()).toBe('committed');
+      expect(fsMock.writeFile).toHaveBeenCalledOnce();
     });
 
     it('should remove materialization backup and temp paths on commit', async () => {
@@ -452,11 +570,12 @@ describe('Transaction', () => {
       fsMock.writeFile.mockClear();
       fsMock.rename.mockClear();
       fsMock.rm.mockClear();
+      journalRepositoryMock.writeJson.mockClear();
       await tx.commit();
 
       const committedLog = JSON.parse(fsMock.writeFile.mock.calls[0][1]);
       expect(committedLog.status).toBe('committed');
-      expect(fsMock.rename.mock.invocationCallOrder[0]).toBeLessThan(
+      expect(journalRepositoryMock.writeJson.mock.invocationCallOrder[0]).toBeLessThan(
         fsMock.rm.mock.invocationCallOrder[0]
       );
     });
@@ -471,7 +590,9 @@ describe('Transaction', () => {
       const { Transaction } = await import('../../src/core/transaction.js');
       const tx = new Transaction('/test/project', '/store');
       await tx.begin();
-      fsMock.rename.mockRejectedValueOnce(new Error('cannot persist committed status'));
+      journalRepositoryMock.writeJson.mockRejectedValueOnce(
+        new Error('cannot persist committed status')
+      );
 
       await expect(tx.commit()).rejects.toThrow('cannot persist committed status');
       expect(tx.getStatus()).toBe('pending');
@@ -622,8 +743,14 @@ describe('Transaction', () => {
     });
 
     it('should preserve corrupted logs and stop instead of silently ignoring them', async () => {
+      const filePath = '/mock/.tanmi-dock/transactions/corrupted.json';
       fsMock.readdir.mockResolvedValue(['corrupted.json']);
-      fsMock.readFile.mockResolvedValue('{invalid-json');
+      journalRepositoryMock.readJson.mockRejectedValue(
+        await journalFileError('parse', filePath, new SyntaxError('sensitive parse detail'), {
+          contentBytes: 13,
+          fileIdentity: { device: 1, inode: 2, size: 13, modifiedTimeMs: 1 },
+        })
+      );
 
       const { Transaction } = await import('../../src/core/transaction.js');
       await expect(Transaction.findPending()).rejects.toThrow('事务日志损坏或不可安全恢复');
@@ -634,15 +761,18 @@ describe('Transaction', () => {
     });
 
     it('should keep an empty legacy log unchanged during read-only inspection', async () => {
+      const filePath = '/mock/.tanmi-dock/transactions/legacy-empty.json';
       fsMock.readdir.mockResolvedValue(['legacy-empty.json']);
-      fsMock.readFile.mockResolvedValue('');
+      journalRepositoryMock.readJson.mockRejectedValue(await legacyEmptyJournalError(filePath));
 
       const { Transaction } = await import('../../src/core/transaction.js');
       await expect(Transaction.findPending()).rejects.toThrow(
         '事务日志损坏或不可安全恢复'
       );
 
-      expect(fsMock.lstat).not.toHaveBeenCalled();
+      expect(journalRepositoryMock.readJson).toHaveBeenCalledWith(
+        expect.objectContaining({ filePath })
+      );
       expect(fsMock.mkdir).not.toHaveBeenCalled();
       expect(fsMock.rename).not.toHaveBeenCalled();
     });
@@ -650,11 +780,7 @@ describe('Transaction', () => {
     it('should quarantine a zero-byte legacy log before write recovery continues', async () => {
       const sourcePath = '/mock/.tanmi-dock/transactions/legacy-empty.json';
       fsMock.readdir.mockResolvedValueOnce(['legacy-empty.json']).mockResolvedValue([]);
-      fsMock.readFile.mockResolvedValue('');
-      fsMock.lstat.mockResolvedValue({
-        size: 0,
-        mtime: new Date('2026-04-22T03:04:05.000Z'),
-      });
+      journalRepositoryMock.readJson.mockRejectedValue(await legacyEmptyJournalError(sourcePath));
       fsMock.mkdir.mockResolvedValue(undefined);
       fsMock.rename.mockResolvedValue(undefined);
 
@@ -674,13 +800,21 @@ describe('Transaction', () => {
     });
 
     it('should keep every log in place when a non-empty corrupted log is also present', async () => {
-      fsMock.readdir.mockResolvedValue(['legacy-empty.json', 'truncated.json']);
-      fsMock.readFile.mockImplementation(async (logPath: string) =>
-        logPath.endsWith('legacy-empty.json') ? '' : '{"version":1'
+      const emptyPath = '/mock/.tanmi-dock/transactions/legacy-empty.json';
+      const truncatedPath = '/mock/.tanmi-dock/transactions/truncated.json';
+      const emptyError = await legacyEmptyJournalError(emptyPath);
+      const truncatedError = await journalFileError(
+        'parse',
+        truncatedPath,
+        new SyntaxError('sensitive parse detail'),
+        {
+          contentBytes: 12,
+          fileIdentity: { device: 1, inode: 2, size: 12, modifiedTimeMs: 2 },
+        }
       );
-      fsMock.lstat.mockResolvedValue({
-        size: 0,
-        mtime: new Date('2026-04-22T03:04:05.000Z'),
+      fsMock.readdir.mockResolvedValue(['legacy-empty.json', 'truncated.json']);
+      journalRepositoryMock.readJson.mockImplementation(async (entry: { filePath: string }) => {
+        throw entry.filePath === emptyPath ? emptyError : truncatedError;
       });
 
       const { Transaction } = await import('../../src/core/transaction.js');
@@ -693,21 +827,18 @@ describe('Transaction', () => {
     });
 
     it('should keep an empty log in place when an unsupported legacy log is also present', async () => {
+      const emptyPath = '/mock/.tanmi-dock/transactions/legacy-empty.json';
+      const emptyError = await legacyEmptyJournalError(emptyPath);
       fsMock.readdir.mockResolvedValue(['legacy-empty.json', 'legacy-structure.json']);
-      fsMock.readFile.mockImplementation(async (logPath: string) =>
-        logPath.endsWith('legacy-empty.json')
-          ? ''
-          : JSON.stringify({
-              id: 'legacy-structure',
-              startTime: '2024-01-01T00:00:00Z',
-              projectPath: '/test/project',
-              operations: [],
-              status: 'pending',
-            })
-      );
-      fsMock.lstat.mockResolvedValue({
-        size: 0,
-        mtime: new Date('2026-04-22T03:04:05.000Z'),
+      journalRepositoryMock.readJson.mockImplementation(async (entry: { filePath: string }) => {
+        if (entry.filePath === emptyPath) throw emptyError;
+        return {
+          id: 'legacy-structure',
+          startTime: '2024-01-01T00:00:00Z',
+          projectPath: '/test/project',
+          operations: [],
+          status: 'pending',
+        };
       });
 
       const { Transaction } = await import('../../src/core/transaction.js');
@@ -719,10 +850,14 @@ describe('Transaction', () => {
     });
 
     it('should stop when an empty log cannot be inspected safely', async () => {
+      const filePath = '/mock/.tanmi-dock/transactions/legacy-empty.json';
       fsMock.readdir.mockResolvedValue(['legacy-empty.json']);
-      fsMock.readFile.mockResolvedValue('');
-      fsMock.lstat.mockRejectedValue(
-        Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      journalRepositoryMock.readJson.mockRejectedValue(
+        await journalFileError(
+          'read',
+          filePath,
+          Object.assign(new Error('permission denied'), { code: 'EACCES' })
+        )
       );
 
       const { Transaction } = await import('../../src/core/transaction.js');
@@ -732,12 +867,9 @@ describe('Transaction', () => {
     });
 
     it('should stop when a zero-byte log cannot be moved into quarantine', async () => {
+      const filePath = '/mock/.tanmi-dock/transactions/legacy-empty.json';
       fsMock.readdir.mockResolvedValue(['legacy-empty.json']);
-      fsMock.readFile.mockResolvedValue('');
-      fsMock.lstat.mockResolvedValue({
-        size: 0,
-        mtime: new Date('2026-04-22T03:04:05.000Z'),
-      });
+      journalRepositoryMock.readJson.mockRejectedValue(await legacyEmptyJournalError(filePath));
       fsMock.mkdir.mockResolvedValue(undefined);
       fsMock.rename.mockRejectedValue(
         Object.assign(new Error('permission denied'), { code: 'EACCES' })
@@ -753,12 +885,9 @@ describe('Transaction', () => {
     });
 
     it('should keep source logs in place when the quarantine root cannot be created', async () => {
+      const filePath = '/mock/.tanmi-dock/transactions/legacy-empty.json';
       fsMock.readdir.mockResolvedValue(['legacy-empty.json']);
-      fsMock.readFile.mockResolvedValue('');
-      fsMock.lstat.mockResolvedValue({
-        size: 0,
-        mtime: new Date('2026-04-22T03:04:05.000Z'),
-      });
+      journalRepositoryMock.readJson.mockRejectedValue(await legacyEmptyJournalError(filePath));
       fsMock.mkdir.mockRejectedValue(
         Object.assign(new Error('permission denied'), { code: 'EACCES' })
       );
@@ -771,12 +900,9 @@ describe('Transaction', () => {
     });
 
     it('should stop on a quarantine batch collision without overwriting files', async () => {
+      const filePath = '/mock/.tanmi-dock/transactions/legacy-empty.json';
       fsMock.readdir.mockResolvedValue(['legacy-empty.json']);
-      fsMock.readFile.mockResolvedValue('');
-      fsMock.lstat.mockResolvedValue({
-        size: 0,
-        mtime: new Date('2026-04-22T03:04:05.000Z'),
-      });
+      journalRepositoryMock.readJson.mockRejectedValue(await legacyEmptyJournalError(filePath));
       fsMock.mkdir
         .mockResolvedValueOnce(undefined)
         .mockRejectedValueOnce(Object.assign(new Error('already exists'), { code: 'EEXIST' }));
@@ -795,10 +921,8 @@ describe('Transaction', () => {
         .mockResolvedValueOnce(['first-empty.json', 'second-empty.json'])
         .mockResolvedValueOnce(['second-empty.json'])
         .mockResolvedValue([]);
-      fsMock.readFile.mockResolvedValue('');
-      fsMock.lstat.mockResolvedValue({
-        size: 0,
-        mtime: new Date('2026-04-22T03:04:05.000Z'),
+      journalRepositoryMock.readJson.mockImplementation(async (entry: { filePath: string }) => {
+        throw await legacyEmptyJournalError(entry.filePath);
       });
       fsMock.mkdir.mockResolvedValue(undefined);
       fsMock.rename
@@ -822,14 +946,22 @@ describe('Transaction', () => {
     });
 
     it('should keep a non-empty truncated log and stop write recovery', async () => {
+      const filePath = '/mock/.tanmi-dock/transactions/truncated.json';
       fsMock.readdir.mockResolvedValue(['truncated.json']);
-      fsMock.readFile.mockResolvedValue('{"version":1');
+      journalRepositoryMock.readJson.mockRejectedValue(
+        await journalFileError('parse', filePath, new SyntaxError('sensitive parse detail'), {
+          contentBytes: 12,
+          fileIdentity: { device: 1, inode: 3, size: 12, modifiedTimeMs: 3 },
+        })
+      );
 
       const { Transaction } = await import('../../src/core/transaction.js');
       await expect(Transaction.recoverPendingTransactions()).rejects.toThrow(
         '事务日志损坏或不可安全恢复'
       );
-      expect(fsMock.lstat).not.toHaveBeenCalled();
+      expect(journalRepositoryMock.readJson).toHaveBeenCalledWith(
+        expect.objectContaining({ filePath })
+      );
       expect(fsMock.mkdir).not.toHaveBeenCalled();
       expect(fsMock.rename).not.toHaveBeenCalled();
     });
@@ -988,6 +1120,51 @@ describe('Transaction', () => {
   });
 
   describe('rollback', () => {
+    it('reports transaction log deletion failure after persisting rolledback state', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      fsMock.unlink.mockRejectedValue(new Error('delete denied'));
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project', '/store');
+      await tx.begin();
+
+      await expect(tx.rollback()).resolves.toEqual([
+        expect.stringContaining('删除已回滚事务日志失败'),
+      ]);
+      expect(tx.getStatus()).toBe('rolledback');
+      const rolledBackSnapshot = JSON.parse(fsMock.writeFile.mock.calls.at(-1)?.[1] as string);
+      expect(rolledBackSnapshot.status).toBe('rolledback');
+    });
+
+    it('keeps rollback mutually exclusive with commit and rejects later mutations', async () => {
+      fsMock.mkdir.mockResolvedValue(undefined);
+      fsMock.writeFile.mockResolvedValue(undefined);
+      fsMock.rename.mockResolvedValue(undefined);
+      fsMock.unlink.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      const tx = new Transaction('/test/project', '/store');
+      await tx.begin();
+      let releaseWrite!: () => void;
+      const writeBlocked = new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      fsMock.writeFile.mockImplementationOnce(() => writeBlocked).mockResolvedValue(undefined);
+
+      const rollback = tx.rollback();
+      await vi.waitFor(() => expect(fsMock.writeFile).toHaveBeenCalledTimes(2));
+      await expect(tx.commit()).rejects.toThrow('正在回滚');
+      await expect(tx.markCompleted(0)).rejects.toThrow('正在回滚');
+
+      releaseWrite();
+      await expect(rollback).resolves.toEqual([]);
+      await expect(tx.rollback()).resolves.toEqual([]);
+      await expect(tx.commit()).rejects.toThrow('正在回滚');
+      expect(tx.getStatus()).toBe('rolledback');
+    });
+
     it('should keep pending status when rollback completion cannot be persisted', async () => {
       const id = 'rollback-status-save-failure';
       const pendingLog = {

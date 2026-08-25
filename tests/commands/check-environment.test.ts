@@ -99,8 +99,8 @@ describe('check environment', () => {
     const fsMock = (await import('fs/promises')).default as { access: ReturnType<typeof vi.fn> };
     fsMock.access.mockResolvedValue(undefined);
 
-    const { collectCheckResultForTest } = await import('../../src/commands/check.js');
-    const result = await collectCheckResultForTest();
+    const { collectCheckResult } = await import('../../src/core/check/collector.js');
+    const result = await collectCheckResult();
     const configModule = (await import('../../src/core/config.js')) as {
       load: ReturnType<typeof vi.fn>;
     };
@@ -128,8 +128,8 @@ describe('check environment', () => {
     const fsMock = (await import('fs/promises')).default as { access: ReturnType<typeof vi.fn> };
     fsMock.access.mockResolvedValue(undefined);
 
-    const { collectCheckResultForTest } = await import('../../src/commands/check.js');
-    const result = await collectCheckResultForTest();
+    const { collectCheckResult } = await import('../../src/core/check/collector.js');
+    const result = await collectCheckResult();
 
     expect(result.environment.codepac.ok).toBe(false);
     expect(result.environment.codepac.message).toContain('Git 版本不足');

@@ -39,6 +39,43 @@ async function initializeConfig(storePath: string): Promise<void> {
   );
 }
 
+async function advanceMigrationJournal(
+  journal: MigrationJournal,
+  targetPhase: ReturnType<MigrationJournal['getData']>['phase']
+): Promise<void> {
+  const phaseOrder = [
+    'prepared',
+    'copying',
+    'copied',
+    'promoting',
+    'promoted',
+    'configSwitched',
+    'linksUpdating',
+    'linksUpdated',
+    'sourcePreserved',
+    'sourceRemoved',
+  ] as const;
+  const targetIndex = phaseOrder.indexOf(targetPhase);
+  while (journal.getData().phase !== targetPhase) {
+    const data = journal.getData();
+    if (data.phase === 'promoting') {
+      const destinationStat = await fs.stat(data.destinationPath);
+      await journal.markPromoted(destinationStat.dev, destinationStat.ino);
+      continue;
+    }
+    if (data.phase === 'linksUpdated' && targetPhase === 'sourceRemoved') {
+      await journal.update('sourceRemoved');
+      continue;
+    }
+    const currentIndex = phaseOrder.indexOf(data.phase);
+    const nextPhase = phaseOrder[currentIndex + 1];
+    if (currentIndex < 0 || currentIndex >= targetIndex || nextPhase === undefined) {
+      throw new Error(`cannot advance migration journal from ${data.phase} to ${targetPhase}`);
+    }
+    await journal.update(nextPhase);
+  }
+}
+
 describe('Store 迁移恢复', () => {
   it('returns zero when there is no pending migration', async () => {
     await expect(recoverPendingMigrations(createRegistry())).resolves.toBe(0);
@@ -86,7 +123,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(source);
     const journal = await MigrationJournal.create(source, destination, true);
     await fs.cp(source, journal.getData().stagingPath, { recursive: true });
-    await journal.update('copied');
+    await advanceMigrationJournal(journal, 'copied');
     const debugLog = vi.spyOn(logger, 'debug').mockImplementation((message) => {
       if (message.includes('迁移执行失败')) throw new Error('failure logger failed');
     });
@@ -181,7 +218,7 @@ describe('Store 迁移恢复', () => {
       await initializeConfig(source);
 
       const journal = await MigrationJournal.create(source, destination, true);
-      if (phase === 'copying') await journal.update('copying');
+      if (phase === 'copying') await advanceMigrationJournal(journal, 'copying');
       const stagingPath = journal.getData().stagingPath;
       await fs.mkdir(stagingPath, { recursive: true });
       await fs.writeFile(path.join(stagingPath, 'partial.bin'), 'partial');
@@ -207,7 +244,7 @@ describe('Store 迁移恢复', () => {
       const journal = await MigrationJournal.create(source, destination, true);
       const stagingPath = journal.getData().stagingPath;
       await fs.cp(source, stagingPath, { recursive: true });
-      await journal.update(phase);
+      await advanceMigrationJournal(journal, phase);
 
       await expect(recoverPendingMigrations(createRegistry())).resolves.toBe(1);
 
@@ -229,8 +266,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(source);
 
     const journal = await MigrationJournal.create(source, destination, true);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
+    await advanceMigrationJournal(journal, 'promoted');
 
     await expect(recoverPendingMigrations(createRegistry())).resolves.toBe(1);
 
@@ -248,8 +284,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(source);
 
     const journal = await MigrationJournal.create(source, destination, true);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
+    await advanceMigrationJournal(journal, 'promoted');
     const setStorePath = vi
       .spyOn(config, 'setStorePath')
       .mockRejectedValueOnce(new Error('config write failed'));
@@ -283,9 +318,7 @@ describe('Store 迁移恢复', () => {
       await initializeConfig(destination);
 
       const journal = await MigrationJournal.create(source, destination, true);
-      const destinationStat = await fs.stat(destination);
-      await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-      await journal.update(phase);
+      await advanceMigrationJournal(journal, phase);
       const registry = createRegistry([
         {
           path: projectPath,
@@ -321,9 +354,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(destination);
 
     const journal = await MigrationJournal.create(source, destination, true);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-    await journal.update('configSwitched');
+    await advanceMigrationJournal(journal, 'configSwitched');
     const registry = createRegistry([
       {
         path: invalidProjectRoot,
@@ -359,9 +390,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(destination);
 
     const journal = await MigrationJournal.create(source, destination, true);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-    await journal.update('linksUpdated');
+    await advanceMigrationJournal(journal, 'linksUpdated');
 
     await expect(recoverPendingMigrations(createRegistry())).resolves.toBe(1);
 
@@ -382,9 +411,7 @@ describe('Store 迁移恢复', () => {
 
       const keepOld = phase === 'sourcePreserved';
       const journal = await MigrationJournal.create(source, destination, keepOld);
-      const destinationStat = await fs.stat(destination);
-      await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-      await journal.update(phase);
+      await advanceMigrationJournal(journal, phase);
       if (!keepOld) await fs.rm(source, { recursive: true, force: true });
 
       await expect(recoverPendingMigrations(createRegistry())).resolves.toBe(1);
@@ -433,9 +460,7 @@ describe('Store 迁移恢复', () => {
     await config.setStorePath(destination);
 
     const journal = await MigrationJournal.create(source, destination, true);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-    await journal.update('configSwitched');
+    await advanceMigrationJournal(journal, 'configSwitched');
     const registry = createRegistry([
       {
         path: projectPath,
@@ -469,8 +494,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(source);
 
     const journal = await MigrationJournal.create(source, destination, false);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
+    await advanceMigrationJournal(journal, 'promoted');
     await fs.rm(destination, { recursive: true, force: true });
 
     await expect(recoverPendingMigrations(createRegistry())).rejects.toThrow(
@@ -490,9 +514,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(destination);
 
     const journal = await MigrationJournal.create(source, destination, false);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-    await journal.update('linksUpdated');
+    await advanceMigrationJournal(journal, 'linksUpdated');
     await fs.rm(source, { recursive: true, force: true });
     await fs.mkdir(source, { recursive: true });
     await fs.writeFile(path.join(source, 'data.bin'), 'source');
@@ -514,9 +536,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(source);
 
     const journal = await MigrationJournal.create(source, destination, false);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-    await journal.update('linksUpdated');
+    await advanceMigrationJournal(journal, 'linksUpdated');
     await fs.rm(source, { recursive: true, force: true });
 
     await expect(recoverPendingMigrations(createRegistry())).rejects.toThrow(
@@ -536,9 +556,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(destination);
 
     const journal = await MigrationJournal.create(source, destination, true);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-    await journal.update('sourcePreserved');
+    await advanceMigrationJournal(journal, 'sourcePreserved');
     await fs.rm(source, { recursive: true, force: true });
 
     await expect(recoverPendingMigrations(createRegistry())).rejects.toThrow(
@@ -557,9 +575,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(destination);
 
     const journal = await MigrationJournal.create(source, destination, false);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-    await journal.update('sourceRemoved');
+    await advanceMigrationJournal(journal, 'sourceRemoved');
     await fs.rm(source, { recursive: true, force: true });
     await fs.rm(destination, { recursive: true, force: true });
     await fs.mkdir(destination, { recursive: true });
@@ -615,7 +631,7 @@ describe('Store 迁移恢复', () => {
     const journal = await MigrationJournal.create(source, destination, true);
     const stagingPath = journal.getData().stagingPath;
     await fs.cp(source, stagingPath, { recursive: true });
-    await journal.update('copied');
+    await advanceMigrationJournal(journal, 'copied');
 
     await expect(recoverPendingMigrations(createRegistry())).rejects.toThrow(
       '迁移目标包含非本次复制内容'
@@ -639,8 +655,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(destination);
 
     const journal = await MigrationJournal.create(source, destination, true);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
+    await advanceMigrationJournal(journal, 'promoted');
 
     await expect(recoverPendingMigrations(createRegistry())).resolves.toBe(1);
 
@@ -658,8 +673,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(source);
 
     const journal = await MigrationJournal.create(source, destination, true);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
+    await advanceMigrationJournal(journal, 'promoted');
     const originalUpdate = MigrationJournal.prototype.update;
     const updateSpy = vi
       .spyOn(MigrationJournal.prototype, 'update')
@@ -707,9 +721,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(destination);
 
     const journal = await MigrationJournal.create(source, destination, true);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-    await journal.update('configSwitched');
+    await advanceMigrationJournal(journal, 'configSwitched');
     const registry = createRegistry([
       {
         path: firstProject,
@@ -780,9 +792,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(destination);
 
     const journal = await MigrationJournal.create(source, destination, false);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-    await journal.update('linksUpdated');
+    await advanceMigrationJournal(journal, 'linksUpdated');
     await fs.rm(source, { recursive: true, force: true });
 
     await expect(recoverPendingMigrations(createRegistry())).resolves.toBe(1);
@@ -801,9 +811,7 @@ describe('Store 迁移恢复', () => {
     await initializeConfig(destination);
 
     const journal = await MigrationJournal.create(source, destination, false);
-    const destinationStat = await fs.stat(destination);
-    await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-    await journal.update('linksUpdated');
+    await advanceMigrationJournal(journal, 'linksUpdated');
     const originalUpdate = MigrationJournal.prototype.update;
     const updateSpy = vi
       .spyOn(MigrationJournal.prototype, 'update')

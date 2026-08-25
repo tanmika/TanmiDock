@@ -1,6 +1,81 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type RegistryManager from '../../src/core/registry.js';
+import type { LibraryInfo, StoreEntry } from '../../src/types/index.js';
 
-// Mock 所有 link.ts 的依赖
+type CoreLinkRegistryPort = Pick<
+  RegistryManager,
+  | 'getLibraryStoreKeys'
+  | 'getStoreKey'
+  | 'getStore'
+  | 'getLibraryKey'
+  | 'getLibrary'
+  | 'syncLibraryFromStores'
+  | 'updateLibrary'
+  | 'updateStore'
+  | 'removeStore'
+>;
+
+function createStoreEntry(overrides: Partial<StoreEntry> = {}): StoreEntry {
+  return {
+    libName: 'mylib',
+    commit: 'abc123',
+    platform: 'macOS',
+    branch: 'main',
+    url: 'git@example.com:mylib.git',
+    size: 1024,
+    usedBy: [],
+    createdAt: '2026-01-01T00:00:00.000Z',
+    lastAccess: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function createLibraryInfo(overrides: Partial<LibraryInfo> = {}): LibraryInfo {
+  return {
+    libName: 'libopencv',
+    commit: 'abc123',
+    branch: 'main',
+    url: 'git@example.com:libopencv.git',
+    platforms: ['general'],
+    size: 512,
+    isGeneral: true,
+    referencedBy: [],
+    createdAt: '2026-01-01T00:00:00.000Z',
+    lastAccess: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function createCoreLinkRegistryPort(
+  overrides: Partial<CoreLinkRegistryPort> = {}
+): CoreLinkRegistryPort {
+  const port = {
+    getLibraryStoreKeys: vi.fn((_libName: string, _commit: string): string[] => []),
+    getStoreKey: vi.fn(
+      (libName: string, commit: string, platform: string): string =>
+        `${libName}:${commit}:${platform}`
+    ),
+    getStore: vi.fn((_key: string): StoreEntry | undefined => undefined),
+    getLibraryKey: vi.fn(
+      (libName: string, commit: string): string => `${libName}:${commit}`
+    ),
+    getLibrary: vi.fn((_key: string): LibraryInfo | undefined => undefined),
+    syncLibraryFromStores: vi.fn((): LibraryInfo => {
+      throw new Error('unexpected library synchronization');
+    }),
+    updateLibrary: vi.fn(),
+    updateStore: vi.fn(),
+    removeStore: vi.fn(),
+    ...overrides,
+  } satisfies CoreLinkRegistryPort;
+  return port;
+}
+
+function asRegistryManager(port: CoreLinkRegistryPort): RegistryManager {
+  return port as RegistryManager;
+}
+
+// 模拟链接核心辅助函数的外部依赖。
 vi.mock('fs/promises', () => ({
   default: {
     access: vi.fn(),
@@ -141,6 +216,10 @@ vi.mock('p-limit', () => ({
 describe('link helpers', () => {
   beforeEach(async () => {
     vi.resetModules();
+    const registry = await import('../../src/core/registry.js');
+    vi.mocked(registry.getRegistry).mockReset().mockImplementation(() => {
+      throw new Error('核心链接辅助函数不应读取全局 Registry');
+    });
     const fs = await import('fs/promises');
     const fsMock = fs.default as {
       readdir: ReturnType<typeof vi.fn>;
@@ -156,7 +235,9 @@ describe('link helpers', () => {
       fullVerify: ReturnType<typeof vi.fn>;
       fullVerifyAt: ReturnType<typeof vi.fn>;
       hasVisibleContent: ReturnType<typeof vi.fn>;
+      getStorePath: ReturnType<typeof vi.fn>;
     };
+    storeMock.getStorePath.mockReset().mockResolvedValue('/global-store-must-not-be-used');
     storeMock.existsAt.mockImplementation(
       (_storePath: string, libName: string, commit: string, platform: string) =>
         storeMock.exists(libName, commit, platform)
@@ -181,7 +262,7 @@ describe('link helpers', () => {
         debug: ReturnType<typeof vi.fn>;
         warn: ReturnType<typeof vi.fn>;
       };
-      const { cleanupDownloadTempDir } = await import('../../src/commands/link.js');
+      const { cleanupDownloadTempDir } = await import('../../src/core/link/scope-executor.js');
 
       await expect(
         cleanupDownloadTempDir('/tmp/download-one', {
@@ -205,7 +286,7 @@ describe('link helpers', () => {
       const fs = await import('fs/promises');
       const fsMock = fs.default as { rm: ReturnType<typeof vi.fn> };
       fsMock.rm.mockRejectedValue(new Error('cancellation cleanup denied'));
-      const { cleanupDownloadTempDir } = await import('../../src/commands/link.js');
+      const { cleanupDownloadTempDir } = await import('../../src/core/link/scope-executor.js');
 
       await expect(
         cleanupDownloadTempDir('/tmp/download-cancel', {
@@ -225,7 +306,7 @@ describe('link helpers', () => {
       fsMock.rm
         .mockRejectedValueOnce(new Error('old download still busy'))
         .mockResolvedValue(undefined);
-      const { PlatformLayoutConversionQueue } = await import('../../src/commands/link.js');
+      const { PlatformLayoutConversionQueue } = await import('../../src/core/link/layout-conversion-queue.js');
       const queue = new PlatformLayoutConversionQueue();
       const dependency = {
         libName: 'libA',
@@ -289,7 +370,7 @@ describe('link helpers', () => {
   describe('runParallelDownloadBatch', () => {
     it('stops the progress manager when task creation throws', async () => {
       const stop = vi.fn();
-      const { runParallelDownloadBatch } = await import('../../src/commands/link.js');
+      const { runParallelDownloadBatch } = await import('../../src/core/link/scope-executor.js');
 
       await expect(
         runParallelDownloadBatch(() => {
@@ -302,7 +383,7 @@ describe('link helpers', () => {
 
     it('stops the progress manager when a task rejects', async () => {
       const stop = vi.fn();
-      const { runParallelDownloadBatch } = await import('../../src/commands/link.js');
+      const { runParallelDownloadBatch } = await import('../../src/core/link/scope-executor.js');
 
       await expect(
         runParallelDownloadBatch(
@@ -343,7 +424,7 @@ describe('link helpers', () => {
         pathsEqual: ReturnType<typeof vi.fn>;
       };
       platform.pathsEqual.mockImplementation((left: string, right: string) => left === right);
-      const { resolveLinkedPlatforms } = await import('../../src/commands/link.js');
+      const { resolveLinkedPlatforms } = await import('../../src/core/link/project-coordinator.js');
 
       await expect(
         resolveLinkedPlatforms({
@@ -365,7 +446,7 @@ describe('link helpers', () => {
       fsMock.readdir.mockResolvedValue([
         { name: 'wasm', isSymbolicLink: () => false },
       ]);
-      const { resolveLinkedPlatforms } = await import('../../src/commands/link.js');
+      const { resolveLinkedPlatforms } = await import('../../src/core/link/project-coordinator.js');
 
       await expect(
         resolveLinkedPlatforms({
@@ -389,7 +470,7 @@ describe('link helpers', () => {
         error: ReturnType<typeof vi.fn>;
         debug: ReturnType<typeof vi.fn>;
       };
-      const { resolveLinkedPlatforms } = await import('../../src/commands/link.js');
+      const { resolveLinkedPlatforms } = await import('../../src/core/link/project-coordinator.js');
 
       await expect(
         resolveLinkedPlatforms({
@@ -417,7 +498,7 @@ describe('link helpers', () => {
       fsMock.readdir.mockResolvedValue([
         { name: 'codepac-dep.json', isSymbolicLink: () => false },
       ]);
-      const { resolveLinkedPlatforms } = await import('../../src/commands/link.js');
+      const { resolveLinkedPlatforms } = await import('../../src/core/link/project-coordinator.js');
 
       await expect(
         resolveLinkedPlatforms({
@@ -446,7 +527,7 @@ describe('link helpers', () => {
         { name: 'macOS', isSymbolicLink: () => true },
       ]);
       fsMock.readlink.mockResolvedValue('/store/libA/commit-a/macOS');
-      const { resolveLinkedPlatforms } = await import('../../src/commands/link.js');
+      const { resolveLinkedPlatforms } = await import('../../src/core/link/project-coordinator.js');
 
       await expect(
         resolveLinkedPlatforms({
@@ -461,29 +542,22 @@ describe('link helpers', () => {
 
   describe('verifyExistingPlatforms', () => {
     it('should protect the whole commit before repairing a requested platform', async () => {
-      const stores = {
-        'mylib:abc123:macOS': {
-          libName: 'mylib', commit: 'abc123', platform: 'macOS', integrityVersion: 2,
-        },
-        'mylib:abc123:iOS': {
-          libName: 'mylib', commit: 'abc123', platform: 'iOS', integrityVersion: 99,
-        },
+      const stores: Record<string, StoreEntry> = {
+        'mylib:abc123:macOS': createStoreEntry({ platform: 'macOS', integrityVersion: 2 }),
+        'mylib:abc123:iOS': createStoreEntry({ platform: 'iOS', integrityVersion: 99 }),
       };
-      const registryMock = {
+      const registryMock = createCoreLinkRegistryPort({
         getLibraryStoreKeys: vi.fn().mockReturnValue(Object.keys(stores)),
-        getStore: vi.fn((key: keyof typeof stores) => stores[key]),
-      };
-      const { getRegistry } = await import('../../src/core/registry.js') as {
-        getRegistry: ReturnType<typeof vi.fn>;
-      };
-      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+        getStore: vi.fn((key: string) => stores[key]),
+      });
       const loggerMock = await import('../../src/utils/logger.js') as {
         error: ReturnType<typeof vi.fn>;
       };
 
-      const { assertNoUnknownIntegrityVersionsBeforeRepair } = await import('../../src/commands/link.js');
+      const { assertNoUnknownIntegrityVersionsBeforeRepair } = await import('../../src/core/link/scope-executor.js');
 
       expect(() => assertNoUnknownIntegrityVersionsBeforeRepair(
+        asRegistryManager(registryMock),
         { libName: 'mylib', commit: 'abc123' },
         'test-before-repair'
       )).toThrow('iOS:v99');
@@ -493,39 +567,109 @@ describe('link helpers', () => {
     });
 
     it('should stop automatic handling for an unknown integrity version', async () => {
-      const registryMock = {
+      const registryMock = createCoreLinkRegistryPort({
         getLibraryStoreKeys: vi.fn().mockReturnValue(['mylib:abc123:macOS']),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({
-          size: 1024,
+        getStore: vi.fn().mockReturnValue(createStoreEntry({
           fileCount: 1,
           nodeCount: 1,
           contentHash: 'future-hash',
           integrityVersion: 99,
-        }),
-      };
-      const { getRegistry } = await import('../../src/core/registry.js') as {
-        getRegistry: ReturnType<typeof vi.fn>;
-      };
-      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+        })),
+      });
 
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       await expect(
-        verifyExistingPlatforms('mylib', 'abc123', ['macOS'], 'top-level-existing')
+        verifyExistingPlatforms(
+          asRegistryManager(registryMock),
+          '/store',
+          'mylib',
+          'abc123',
+          ['macOS'],
+          'top-level-existing'
+        )
       ).rejects.toThrow('未知完整性版本 99');
     });
 
+    it('keeps explicit Store roots independent from the global Store path', async () => {
+      const storeEntry = createStoreEntry({
+        platform: 'iOS',
+        fileCount: 2,
+        nodeCount: 3,
+        contentHash: 'ios-hash',
+        integrityVersion: 2,
+      });
+      const registryMock = createCoreLinkRegistryPort({
+        getStore: vi.fn().mockReturnValue(storeEntry),
+      });
+      const storeMock = await import('../../src/core/store.js') as {
+        getStorePath: ReturnType<typeof vi.fn>;
+        existsAt: ReturnType<typeof vi.fn>;
+        fullVerifyAt: ReturnType<typeof vi.fn>;
+      };
+      storeMock.existsAt.mockImplementation(async (storeRoot: string) => storeRoot === '/store');
+      storeMock.fullVerifyAt.mockImplementation(async (storeRoot: string) =>
+        storeRoot === '/store'
+          ? {
+              valid: true,
+              actual: { size: 1024, fileCount: 2, nodeCount: 3, contentHash: 'ios-hash' },
+            }
+          : { valid: false, reason: 'wrong Store root' }
+      );
+
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
+      const explicitResult = await verifyExistingPlatforms(
+        asRegistryManager(registryMock),
+        '/store',
+        'mylib',
+        'abc123',
+        ['iOS'],
+        'top-level-existing'
+      );
+      const otherRootResult = await verifyExistingPlatforms(
+        asRegistryManager(registryMock),
+        '/global-store-must-not-be-used',
+        'mylib',
+        'abc123',
+        ['iOS'],
+        'top-level-existing'
+      );
+
+      expect(explicitResult.valid).toEqual(['iOS']);
+      expect(explicitResult.corrupted).toEqual([]);
+      expect(otherRootResult.valid).toEqual([]);
+      expect(otherRootResult.corrupted).toEqual(['iOS']);
+      expect(storeMock.fullVerifyAt).toHaveBeenCalledWith(
+        '/store',
+        'mylib',
+        'abc123',
+        'iOS',
+        expect.objectContaining({ contentHash: 'ios-hash', integrityVersion: 2 })
+      );
+      expect(storeMock.fullVerifyAt).toHaveBeenCalledWith(
+        '/global-store-must-not-be-used',
+        'mylib',
+        'abc123',
+        'iOS',
+        expect.objectContaining({ contentHash: 'ios-hash', integrityVersion: 2 })
+      );
+      expect(await storeMock.existsAt('/store', 'mylib', 'abc123', 'iOS')).toBe(true);
+      expect(
+        await storeMock.existsAt(
+          '/global-store-must-not-be-used',
+          'mylib',
+          'abc123',
+          'iOS'
+        )
+      ).toBe(false);
+      expect(storeMock.getStorePath).not.toHaveBeenCalled();
+    });
+
     it('should defer a physically usable v1 StoreEntry with no fileCount', async () => {
-      const registryMock = {
-        getLibraryStoreKeys: vi.fn().mockReturnValue([]),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({ size: 1024 }), // 无 fileCount
-        updateStore: vi.fn(),
-      };
-      const { getRegistry } = await import('../../src/core/registry.js') as {
-        getRegistry: ReturnType<typeof vi.fn>;
-      };
-      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      const updateStore = vi.fn<RegistryManager['updateStore']>();
+      const registryMock = createCoreLinkRegistryPort({
+        getStore: vi.fn().mockReturnValue(createStoreEntry()), // 无 fileCount
+        updateStore,
+      });
 
       const storeMock = await import('../../src/core/store.js') as {
         captureIntegrity: ReturnType<typeof vi.fn>;
@@ -533,9 +677,14 @@ describe('link helpers', () => {
       };
       storeMock.exists.mockResolvedValue(true);
 
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       const result = await verifyExistingPlatforms(
-        'mylib', 'abc123', ['macOS', 'iOS'], 'top-level-existing'
+        asRegistryManager(registryMock),
+        '/store',
+        'mylib',
+        'abc123',
+        ['macOS', 'iOS'],
+        'top-level-existing'
       );
 
       expect(result.valid).toEqual([]);
@@ -543,28 +692,27 @@ describe('link helpers', () => {
       expect(result.repairRequired).toEqual([]);
       expect(result.legacy).toEqual(['macOS', 'iOS']);
       expect(storeMock.captureIntegrity).not.toHaveBeenCalled();
-      expect(registryMock.updateStore).not.toHaveBeenCalled();
+      expect(updateStore).not.toHaveBeenCalled();
     });
 
     it('should defer a physically usable v1 StoreEntry with no contentHash', async () => {
-      const registryMock = {
-        getLibraryStoreKeys: vi.fn().mockReturnValue([]),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({ size: 1024, fileCount: 10 }),
-      };
-      const { getRegistry } = await import('../../src/core/registry.js') as {
-        getRegistry: ReturnType<typeof vi.fn>;
-      };
-      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      const registryMock = createCoreLinkRegistryPort({
+        getStore: vi.fn().mockReturnValue(createStoreEntry({ fileCount: 10 })),
+      });
 
       const storeMock = await import('../../src/core/store.js') as {
         exists: ReturnType<typeof vi.fn>;
       };
       storeMock.exists.mockResolvedValue(true);
 
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       const result = await verifyExistingPlatforms(
-        'mylib', 'abc123', ['macOS'], 'top-level-existing'
+        asRegistryManager(registryMock),
+        '/store',
+        'mylib',
+        'abc123',
+        ['macOS'],
+        'top-level-existing'
       );
 
       expect(result.valid).toEqual([]);
@@ -574,16 +722,11 @@ describe('link helpers', () => {
     });
 
     it('should require repair while retaining legacy status when a v1 directory is empty', async () => {
-      const registryMock = {
-        getLibraryStoreKeys: vi.fn().mockReturnValue([]),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({ size: 1024 }),
-        updateStore: vi.fn(),
-      };
-      const { getRegistry } = await import('../../src/core/registry.js') as {
-        getRegistry: ReturnType<typeof vi.fn>;
-      };
-      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      const updateStore = vi.fn<RegistryManager['updateStore']>();
+      const registryMock = createCoreLinkRegistryPort({
+        getStore: vi.fn().mockReturnValue(createStoreEntry()),
+        updateStore,
+      });
 
       const storeMock = await import('../../src/core/store.js') as {
         captureIntegrity: ReturnType<typeof vi.fn>;
@@ -591,9 +734,14 @@ describe('link helpers', () => {
       };
       storeMock.exists.mockResolvedValue(false);
 
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       const result = await verifyExistingPlatforms(
-        'mylib', 'abc123', ['macOS'], 'top-level-existing'
+        asRegistryManager(registryMock),
+        '/store',
+        'mylib',
+        'abc123',
+        ['macOS'],
+        'top-level-existing'
       );
 
       expect(result.valid).toEqual([]);
@@ -601,21 +749,15 @@ describe('link helpers', () => {
       expect(result.repairRequired).toEqual(['macOS']);
       expect(result.legacy).toEqual(['macOS']);
       expect(storeMock.captureIntegrity).not.toHaveBeenCalled();
-      expect(registryMock.updateStore).not.toHaveBeenCalled();
+      expect(updateStore).not.toHaveBeenCalled();
     });
 
     it('should fully verify and accept an empty v2 directory', async () => {
-      const registryMock = {
-        getLibraryStoreKeys: vi.fn().mockReturnValue([]),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({
+      const registryMock = createCoreLinkRegistryPort({
+        getStore: vi.fn().mockReturnValue(createStoreEntry({
           size: 0, fileCount: 0, nodeCount: 0, contentHash: 'hash123', integrityVersion: 2,
-        }),
-      };
-      const { getRegistry } = await import('../../src/core/registry.js') as {
-        getRegistry: ReturnType<typeof vi.fn>;
-      };
-      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+        })),
+      });
       const storeMock = await import('../../src/core/store.js') as {
         fullVerify: ReturnType<typeof vi.fn>;
       };
@@ -624,9 +766,14 @@ describe('link helpers', () => {
         actual: { size: 0, fileCount: 0, nodeCount: 0, contentHash: 'hash123' },
       });
 
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       const result = await verifyExistingPlatforms(
-        'mylib', 'abc123', ['macOS'], 'top-level-existing'
+        asRegistryManager(registryMock),
+        '/store',
+        'mylib',
+        'abc123',
+        ['macOS'],
+        'top-level-existing'
       );
 
       expect(result.valid).toEqual(['macOS']);
@@ -636,26 +783,25 @@ describe('link helpers', () => {
     });
 
     it('should mark corrupted when quickVerify fails', async () => {
-      const registryMock = {
-        getLibraryStoreKeys: vi.fn().mockReturnValue([]),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({
-          size: 1024, fileCount: 10, nodeCount: 11, contentHash: 'hash123', integrityVersion: 2,
-        }),
-      };
-      const { getRegistry } = await import('../../src/core/registry.js') as {
-        getRegistry: ReturnType<typeof vi.fn>;
-      };
-      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      const registryMock = createCoreLinkRegistryPort({
+        getStore: vi.fn().mockReturnValue(createStoreEntry({
+          fileCount: 10, nodeCount: 11, contentHash: 'hash123', integrityVersion: 2,
+        })),
+      });
 
       const storeMock = await import('../../src/core/store.js') as {
         fullVerify: ReturnType<typeof vi.fn>;
       };
       storeMock.fullVerify.mockResolvedValue({ valid: false, reason: 'fileCount mismatch' });
 
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       const result = await verifyExistingPlatforms(
-        'mylib', 'abc123', ['macOS'], 'top-level-existing'
+        asRegistryManager(registryMock),
+        '/store',
+        'mylib',
+        'abc123',
+        ['macOS'],
+        'top-level-existing'
       );
 
       expect(result.valid).toEqual([]);
@@ -664,17 +810,11 @@ describe('link helpers', () => {
     });
 
     it('should return valid when quickVerify passes', async () => {
-      const registryMock = {
-        getLibraryStoreKeys: vi.fn().mockReturnValue([]),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({
-          size: 1024, fileCount: 10, nodeCount: 11, contentHash: 'hash123', integrityVersion: 2,
-        }),
-      };
-      const { getRegistry } = await import('../../src/core/registry.js') as {
-        getRegistry: ReturnType<typeof vi.fn>;
-      };
-      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+      const registryMock = createCoreLinkRegistryPort({
+        getStore: vi.fn().mockReturnValue(createStoreEntry({
+          fileCount: 10, nodeCount: 11, contentHash: 'hash123', integrityVersion: 2,
+        })),
+      });
 
       const storeMock = await import('../../src/core/store.js') as {
         fullVerify: ReturnType<typeof vi.fn>;
@@ -688,9 +828,14 @@ describe('link helpers', () => {
         debug: ReturnType<typeof vi.fn>;
       };
 
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       const result = await verifyExistingPlatforms(
-        'mylib', 'abc123', ['macOS', 'iOS'], 'top-level-existing'
+        asRegistryManager(registryMock),
+        '/store',
+        'mylib',
+        'abc123',
+        ['macOS', 'iOS'],
+        'top-level-existing'
       );
 
       expect(result.valid).toEqual(['macOS', 'iOS']);
@@ -713,9 +858,15 @@ describe('link helpers', () => {
     });
 
     it('should handle empty platforms list', async () => {
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const registryMock = createCoreLinkRegistryPort();
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       const result = await verifyExistingPlatforms(
-        'mylib', 'abc123', [], 'top-level-existing'
+        asRegistryManager(registryMock),
+        '/store',
+        'mylib',
+        'abc123',
+        [],
+        'top-level-existing'
       );
 
       expect(result.valid).toEqual([]);
@@ -735,79 +886,47 @@ describe('link helpers', () => {
     });
 
     it('should defer stale General library reconciliation to the Store coordinator', async () => {
-      const library = {
-        libName: 'libopencv',
-        commit: 'abc123',
-        branch: 'main',
-        url: 'git@example.com:libopencv.git',
-        platforms: ['general'],
-        size: 512,
-        isGeneral: true,
-      };
-      const registryMock = {
-        getLibraryStoreKeys: vi.fn().mockReturnValue([]),
-        getLibraryKey: vi.fn((lib: string, commit: string) => `${lib}:${commit}`),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
-        getStore: vi.fn().mockReturnValue({
+      const library = createLibraryInfo();
+      const syncLibraryFromStores = vi.fn<RegistryManager['syncLibraryFromStores']>();
+      const updateLibrary = vi.fn<RegistryManager['updateLibrary']>();
+      const registryMock = createCoreLinkRegistryPort({
+        getStore: vi.fn().mockReturnValue(createStoreEntry({
           libName: 'libopencv',
-          commit: 'abc123',
           platform: 'wasm',
-          size: 1024,
-        }),
-        removeStore: vi.fn(),
+        })),
         getLibrary: vi.fn().mockReturnValue(library),
-        syncLibraryFromStores: vi.fn().mockReturnValue({
-          ...library,
-          platforms: ['wasm'],
-          size: 1024,
-          isGeneral: false,
-        }),
-        updateLibrary: vi.fn(),
-      };
-      const { getRegistry } = await import('../../src/core/registry.js') as {
-        getRegistry: ReturnType<typeof vi.fn>;
-      };
-      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+        syncLibraryFromStores,
+        updateLibrary,
+      });
 
       const storeMock = await import('../../src/core/store.js') as {
         exists: ReturnType<typeof vi.fn>;
       };
       storeMock.exists.mockResolvedValue(true);
 
-      const { resolveLibraryGeneralState } = await import('../../src/commands/link.js');
+      const { resolveLibraryGeneralState } = await import('../../src/core/link/scope-executor.js');
       const result = await resolveLibraryGeneralState(
+        asRegistryManager(registryMock),
+        '/store',
         { libName: 'libopencv', commit: 'abc123' },
         ['wasm'],
         'top-level-existing'
       );
 
       expect(result).toBe(false);
-      expect(registryMock.syncLibraryFromStores).not.toHaveBeenCalled();
-      expect(registryMock.updateLibrary).not.toHaveBeenCalled();
+      expect(syncLibraryFromStores).not.toHaveBeenCalled();
+      expect(updateLibrary).not.toHaveBeenCalled();
     });
 
     it('should defer stale General reconciliation until a physical platform has a StoreEntry', async () => {
-      const registryMock = {
-        getLibraryStoreKeys: vi.fn().mockReturnValue([]),
-        getLibraryKey: vi.fn((lib: string, commit: string) => `${lib}:${commit}`),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
+      const syncLibraryFromStores = vi.fn<RegistryManager['syncLibraryFromStores']>();
+      const updateLibrary = vi.fn<RegistryManager['updateLibrary']>();
+      const registryMock = createCoreLinkRegistryPort({
         getStore: vi.fn().mockReturnValue(undefined),
-        getLibrary: vi.fn().mockReturnValue({
-          libName: 'libopencv',
-          commit: 'abc123',
-          branch: 'main',
-          url: 'git@example.com:libopencv.git',
-          platforms: ['general'],
-          size: 512,
-          isGeneral: true,
-        }),
-        syncLibraryFromStores: vi.fn(),
-        updateLibrary: vi.fn(),
-      };
-      const { getRegistry } = await import('../../src/core/registry.js') as {
-        getRegistry: ReturnType<typeof vi.fn>;
-      };
-      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+        getLibrary: vi.fn().mockReturnValue(createLibraryInfo()),
+        syncLibraryFromStores,
+        updateLibrary,
+      });
 
       const storeMock = await import('../../src/core/store.js') as {
         exists: ReturnType<typeof vi.fn>;
@@ -817,60 +936,50 @@ describe('link helpers', () => {
       const logger = await import('../../src/utils/logger.js') as {
         debug: ReturnType<typeof vi.fn>;
       };
-      const { resolveLibraryGeneralState } = await import('../../src/commands/link.js');
+      const { resolveLibraryGeneralState } = await import('../../src/core/link/scope-executor.js');
       const result = await resolveLibraryGeneralState(
+        asRegistryManager(registryMock),
+        '/store',
         { libName: 'libopencv', commit: 'abc123' },
         ['wasm'],
         'top-level-existing'
       );
 
       expect(result).toBe(false);
-      expect(registryMock.syncLibraryFromStores).not.toHaveBeenCalled();
-      expect(registryMock.updateLibrary).not.toHaveBeenCalled();
+      expect(syncLibraryFromStores).not.toHaveBeenCalled();
+      expect(updateLibrary).not.toHaveBeenCalled();
       expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining(
         'actual=wasm, registered=none, action=wait-for-store-import'
       ));
     });
 
     it('should not treat platform sparse library as General when only shared content exists', async () => {
-      const registryMock = {
-        getLibraryStoreKeys: vi.fn().mockReturnValue([]),
-        getLibraryKey: vi.fn((lib: string, commit: string) => `${lib}:${commit}`),
-        getStoreKey: vi.fn((lib: string, commit: string, platform: string) => `${lib}:${commit}:${platform}`),
+      const updateLibrary = vi.fn<RegistryManager['updateLibrary']>();
+      const registryMock = createCoreLinkRegistryPort({
         getStore: vi.fn().mockReturnValue(undefined),
-        removeStore: vi.fn(),
-        getLibrary: vi.fn().mockReturnValue({
-          libName: 'libopencv',
-          commit: 'abc123',
-          platforms: ['general'],
-          isGeneral: true,
-        }),
-        updateLibrary: vi.fn(),
-      };
-      const { getRegistry } = await import('../../src/core/registry.js') as {
-        getRegistry: ReturnType<typeof vi.fn>;
-      };
-      (getRegistry as ReturnType<typeof vi.fn>).mockReturnValue(registryMock);
+        getLibrary: vi.fn().mockReturnValue(createLibraryInfo()),
+        updateLibrary,
+      });
 
       const storeMock = await import('../../src/core/store.js') as {
-        getStorePath: ReturnType<typeof vi.fn>;
         exists: ReturnType<typeof vi.fn>;
       };
-      storeMock.getStorePath.mockResolvedValue('/store');
       storeMock.exists.mockResolvedValue(false);
       const fs = await import('fs/promises');
       const fsMock = fs.default as { readdir: ReturnType<typeof vi.fn> };
       fsMock.readdir.mockResolvedValue([]);
 
-      const { resolveLibraryGeneralState } = await import('../../src/commands/link.js');
+      const { resolveLibraryGeneralState } = await import('../../src/core/link/scope-executor.js');
       const result = await resolveLibraryGeneralState(
+        asRegistryManager(registryMock),
+        '/store',
         { libName: 'libopencv', commit: 'abc123', sparse: { common: ['include'], wasm: ['wasm'] } },
         ['wasm'],
         'top-level-existing'
       );
 
       expect(result).toBe(false);
-      expect(registryMock.updateLibrary).not.toHaveBeenCalled();
+      expect(updateLibrary).not.toHaveBeenCalled();
     });
   });
 
@@ -897,7 +1006,7 @@ describe('link helpers', () => {
     it('should migrate a correct legacy General symlink', async () => {
       inspectGeneralMock.mockResolvedValue({ state: 'legacy-store-link' });
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/eigen', '/store/eigen/abc123', true, []
       );
@@ -908,7 +1017,7 @@ describe('link helpers', () => {
     it('should return relink for General lib with broken symlink', async () => {
       inspectGeneralMock.mockResolvedValue({ state: 'foreign-link' });
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/librocksdb', '/store/librocksdb/abc123', true, []
       );
@@ -919,7 +1028,7 @@ describe('link helpers', () => {
     it('should return relink for General lib with wrong symlink target', async () => {
       inspectGeneralMock.mockResolvedValue({ state: 'foreign-link' });
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/eigen', '/store/eigen/abc123', true, []
       );
@@ -930,7 +1039,7 @@ describe('link helpers', () => {
     it('should stop for an unmanaged General physical directory', async () => {
       inspectGeneralMock.mockResolvedValue({ state: 'physical-directory' });
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       await expect(
         classifyLinkStatus('/project/3rdParty/eigen', '/store/eigen/abc123', true, [])
       ).rejects.toThrow('未受管内容');
@@ -939,7 +1048,7 @@ describe('link helpers', () => {
     it('should return linked for a managed General project copy', async () => {
       inspectGeneralMock.mockResolvedValue({ state: 'managed-copy' });
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/eigen', '/store/eigen/abc123', true, []
       );
@@ -950,7 +1059,7 @@ describe('link helpers', () => {
     it('should return link_new for General lib that is missing', async () => {
       inspectGeneralMock.mockResolvedValue({ state: 'missing' });
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/eigen', '/store/eigen/abc123', true, []
       );
@@ -963,7 +1072,7 @@ describe('link helpers', () => {
     it('should return linked when all platform sub-links are correct', async () => {
       linkerMock.getPathStatus.mockResolvedValue('linked');
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/libopencv', '/store/libopencv/abc123', false, ['macOS', 'iOS']
       );
@@ -977,7 +1086,7 @@ describe('link helpers', () => {
         .mockResolvedValueOnce('linked')       // macOS ok
         .mockResolvedValueOnce('broken_link'); // iOS broken
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/libopencv', '/store/libopencv/abc123', false, ['macOS', 'iOS']
       );
@@ -988,7 +1097,7 @@ describe('link helpers', () => {
     it('should return relink when platform sub-link points to wrong target', async () => {
       linkerMock.getPathStatus.mockResolvedValue('wrong_link');
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/libopencv', '/store/libopencv/abc123', false, ['macOS']
       );
@@ -1000,7 +1109,7 @@ describe('link helpers', () => {
       // 无已有平台，但本地路径存在
       fsMock.lstat.mockResolvedValue({});
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/libopencv', '/store/libopencv/abc123', false, []
       );
@@ -1011,7 +1120,7 @@ describe('link helpers', () => {
     it('should return link_new when local path does not exist and no platforms', async () => {
       fsMock.lstat.mockRejectedValue({ code: 'ENOENT' });
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/libopencv', '/store/libopencv/abc123', false, []
       );
@@ -1027,7 +1136,7 @@ describe('link helpers', () => {
       // 修复后通过 getPathStatus 检测断链
       inspectGeneralMock.mockResolvedValue({ state: 'foreign-link' });
 
-      const { classifyLinkStatus } = await import('../../src/commands/link.js');
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
       const result = await classifyLinkStatus(
         '/project/3rdParty/libPixCook/dependencies/librocksdb',
         '/store/librocksdb/174b25b12221de748fbb96c6aca6db6584fd482e',
@@ -1043,7 +1152,7 @@ describe('link helpers', () => {
 
   describe('assessDownloadResult', () => {
     it('should treat sparse mapped request as satisfied by actual platform directory', async () => {
-      const { assessDownloadResult } = await import('../../src/commands/link.js');
+      const { assessDownloadResult } = await import('../../src/core/link/scope-executor.js');
 
       const result = assessDownloadResult(
         ['wasm'],
@@ -1065,7 +1174,7 @@ describe('link helpers', () => {
     });
 
     it('should not classify as General when only unrequested platforms were downloaded', async () => {
-      const { assessDownloadResult } = await import('../../src/commands/link.js');
+      const { assessDownloadResult } = await import('../../src/core/link/scope-executor.js');
 
       const result = assessDownloadResult(
         ['android'],
@@ -1087,7 +1196,7 @@ describe('link helpers', () => {
     });
 
     it('should classify as General only when download result has no platform artifacts', async () => {
-      const { assessDownloadResult } = await import('../../src/commands/link.js');
+      const { assessDownloadResult } = await import('../../src/core/link/scope-executor.js');
 
       const result = assessDownloadResult(
         ['android'],

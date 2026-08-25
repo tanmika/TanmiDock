@@ -544,12 +544,15 @@ describe('check --integrity', () => {
       const loggerMock = await import('../../src/utils/logger.js') as {
         warn: ReturnType<typeof vi.fn>;
       };
-      const { applyAllIssueFixesForTest } = await import('../../src/commands/check.js');
+      const { applyAllIssueFixes } = await import('../../src/core/check/repair-executor.js');
+      const { renderRepairPresentation } = await import('../../src/commands/check-presentation.js');
+      const presentation = [];
 
-      const result = await applyAllIssueFixesForTest({
+      const result = await applyAllIssueFixes({
         ...emptyIssues(),
         invalidProjects: [{ hash: 'project-a', path: '/missing/project-a' }],
-      });
+      }, undefined, presentation);
+      renderRepairPresentation(presentation);
 
       expect(removeProject).toHaveBeenCalledWith('project-a', {
         preserveStoreCommits: new Set([JSON.stringify(['futurelib', 'abc123'])]),
@@ -597,9 +600,11 @@ describe('check --integrity', () => {
       const loggerMock = await import('../../src/utils/logger.js') as {
         warn: ReturnType<typeof vi.fn>;
       };
-      const { applyAllIssueFixesForTest } = await import('../../src/commands/check.js');
+      const { applyAllIssueFixes } = await import('../../src/core/check/repair-executor.js');
+      const { renderRepairPresentation } = await import('../../src/commands/check-presentation.js');
+      const presentation = [];
 
-      const result = await applyAllIssueFixesForTest({
+      const result = await applyAllIssueFixes({
         ...emptyIssues(),
         staleReferences: [
           {
@@ -613,7 +618,8 @@ describe('check --integrity', () => {
             projectPath: '/missing/project-b',
           },
         ],
-      });
+      }, undefined, presentation);
+      renderRepairPresentation(presentation);
 
       expect(removeStoreReference).toHaveBeenCalledOnce();
       expect(removeStoreReference).toHaveBeenCalledWith(

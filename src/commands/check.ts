@@ -7,8 +7,6 @@ import { collectCheckResult } from '../core/check/collector.js';
 import { inspectCorruptedStores } from '../core/check/integrity-inspector.js';
 import type {
   CheckResult,
-  CollectOptions,
-  IntegrityRepairResult,
   IntegrityIssue,
 } from '../core/check/types.js';
 import {
@@ -17,7 +15,6 @@ import {
   coordinateCheckCollection,
 } from '../core/check/coordinator.js';
 import { hasSpaceCalibrationChoice, integrityRepairCount } from '../core/check/repair-planner.js';
-import { applyAllIssueFixes } from '../core/check/repair-executor.js';
 import {
   info,
   success,
@@ -236,37 +233,6 @@ async function fixAllIssues(
 export async function verifyIntegrity(): Promise<void> {
   const result = await collectCheckResult();
   renderReport(result);
-}
-
-export async function collectCheckResultForTest(options?: CollectOptions): Promise<CheckResult> {
-  return collectCheckResult(options);
-}
-
-export async function runCheckForTest(options: CheckOptions): Promise<void> {
-  await runCheck(options);
-}
-
-export async function interactiveCheckForTest(
-  result: CheckResult,
-  options: CheckOptions
-): Promise<void> {
-  await interactiveCheck(result, options);
-}
-
-export async function applyAllIssueFixesForTest(
-  issues: IntegrityIssue
-): Promise<IntegrityRepairResult> {
-  const presentation: Awaited<ReturnType<typeof coordinateConfirmedRepair>>['presentation'] = [];
-  const result = await applyAllIssueFixes(issues, undefined, presentation);
-  renderRepairPresentation(presentation);
-  if (
-    result.failed > 0 ||
-    result.registrySaved === false ||
-    (result.cleanupInterruptions ?? 0) > 0
-  ) {
-    process.exitCode = 1;
-  }
-  return result;
 }
 
 /**

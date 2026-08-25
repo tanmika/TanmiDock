@@ -4,25 +4,16 @@
 import path from 'path';
 import { Command } from 'commander';
 import { assertInitialized } from '../core/guard.js';
-import { getRegistry } from '../core/registry.js';
-import * as store from '../core/store.js';
 import { getPlatformHelpText } from '../core/platform.js';
 import { getDirSize } from '../utils/fs-utils.js';
 import { DownloadMonitor, MultiBarManager, ProgressTracker } from '../utils/progress.js';
 import { debug, error } from '../utils/logger.js';
-import type { ParsedDependency } from '../types/index.js';
 import { withGlobalLock } from '../utils/global-lock.js';
 import { EXIT_CODES, toCommandFailure } from '../utils/exit-codes.js';
 import type {
   LinkScopeParallelProgress,
   LinkScopeProgressFactory,
-  LinkStoreStage,
 } from '../core/link/types.js';
-import {
-  assertNoUnknownIntegrityVersionsBeforeRepair as assertNoUnknownIntegrityVersionsBeforeRepairCore,
-  resolveLibraryGeneralState as resolveLibraryGeneralStateCore,
-  verifyExistingPlatforms as verifyExistingPlatformsCore,
-} from '../core/link/scope-executor.js';
 import {
   LinkCoordinator,
   LinkCoordinatorError,
@@ -35,17 +26,6 @@ import {
 import { defaultLinkScopePresentation } from './link-scope-presentation.js';
 import { defaultLinkPostCommitPresentation } from './link-post-commit-presentation.js';
 import { defaultLinkCoordinatorPresentation } from './link-coordinator-presentation.js';
-
-export {
-  assessDownloadResult,
-  cleanupDownloadTempDir,
-  resolveUnavailablePlatforms,
-  runParallelDownloadBatch,
-} from '../core/link/scope-executor.js';
-
-// 阶段七再统一整理历史测试入口；阶段五仅迁移实现归属。
-export { classifyLinkStatus, resolveLinkedPlatforms } from '../core/link/project-coordinator.js';
-export { PlatformLayoutConversionQueue } from '../core/link/layout-conversion-queue.js';
 
 // 核心层只持有进度端口；命令层在创建时保留具体终端实现，供下载监视器复用。
 const parallelProgressManagers = new WeakMap<LinkScopeParallelProgress, MultiBarManager>();
@@ -123,46 +103,6 @@ interface LinkOptions {
   config?: string[];
   skipAction?: string[];
   submodules: boolean; // commander --no-xxx 自动为 boolean，默认 true
-}
-
-// 阶段七再统一整理历史测试入口；核心执行实现使用显式 Registry 与 Store 路径。
-export function assertNoUnknownIntegrityVersionsBeforeRepair(
-  dependency: Pick<ParsedDependency, 'libName' | 'commit'>,
-  stage: string
-): void {
-  assertNoUnknownIntegrityVersionsBeforeRepairCore(getRegistry(), dependency, stage);
-}
-
-export async function resolveLibraryGeneralState(
-  dependency: Pick<ParsedDependency, 'libName' | 'commit' | 'sparse'>,
-  requestedPlatforms: string[],
-  stage: LinkStoreStage,
-  vars?: Record<string, string>
-): Promise<boolean> {
-  return resolveLibraryGeneralStateCore(
-    getRegistry(),
-    await store.getStorePath(),
-    dependency,
-    requestedPlatforms,
-    stage,
-    vars
-  );
-}
-
-export async function verifyExistingPlatforms(
-  libName: string,
-  commit: string,
-  existingPlatforms: string[],
-  stage: LinkStoreStage
-): Promise<{ valid: string[]; corrupted: string[]; repairRequired: string[]; legacy: string[] }> {
-  return verifyExistingPlatformsCore(
-    getRegistry(),
-    await store.getStorePath(),
-    libName,
-    commit,
-    existingPlatforms,
-    stage
-  );
 }
 
 /**

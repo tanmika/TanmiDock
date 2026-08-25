@@ -6,6 +6,12 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { getConfigDir, getRegistryPath } from './platform.js';
+import {
+  JournalFileError,
+  journalFileRepository,
+  type JournalFileEntry,
+  type JournalFileIdentity,
+} from './journal-file-repository.js';
 import { debug, warn } from '../utils/logger.js';
 
 /**
@@ -56,8 +62,7 @@ interface StoredTransactionLog {
 
 interface LegacyEmptyTransactionLog {
   sourcePath: string;
-  size: number;
-  modifiedAt: string;
+  identity: JournalFileIdentity;
 }
 
 interface ReadStoredLogsOptions {
@@ -82,6 +87,20 @@ function getTransactionDir(): string {
  */
 function getTransactionPath(id: string): string {
   return path.join(getTransactionDir(), `${id}.json`);
+}
+
+function transactionJournalEntry(logPath: string): JournalFileEntry {
+  const resolvedPath = path.resolve(logPath);
+  return {
+    name: path.basename(resolvedPath),
+    filePath: resolvedPath,
+    directory: path.dirname(resolvedPath),
+  };
+}
+
+function transactionFileIdentityDescription(identity: JournalFileIdentity | undefined): string {
+  if (!identity) return 'missing';
+  return `device=${identity.device},inode=${identity.inode},size=${identity.size},mtimeMs=${identity.modifiedTimeMs}`;
 }
 
 /** 历史空日志统一保留在固定隔离区，批次目录用于避免同名文件互相覆盖。 */
@@ -363,7 +382,9 @@ function transactionPathsEqual(left: string, right: string): boolean {
 export class Transaction {
   private log: TransactionLog;
   private logPath: string;
-  private saveQueue: Promise<void>;
+  private finalization: 'commit' | 'rollback' | null;
+  private activeMutations: Map<string, number>;
+  private mutationQueue: Promise<void>;
   readonly id: string;
 
   /**
@@ -389,7 +410,9 @@ export class Transaction {
       status: 'pending',
     };
     this.logPath = getTransactionPath(id);
-    this.saveQueue = Promise.resolve();
+    this.finalization = null;
+    this.activeMutations = new Map();
+    this.mutationQueue = Promise.resolve();
   }
 
   /**
@@ -399,7 +422,9 @@ export class Transaction {
     const tx = Object.create(Transaction.prototype) as Transaction;
     tx.log = log;
     tx.logPath = logPath;
-    tx.saveQueue = Promise.resolve();
+    tx.finalization = null;
+    tx.activeMutations = new Map();
+    tx.mutationQueue = Promise.resolve();
     (tx as { id: string }).id = log.id;
     return tx;
   }
@@ -408,17 +433,19 @@ export class Transaction {
    * 开始事务（持久化日志）
    */
   async begin(): Promise<void> {
-    const txDir = getTransactionDir();
-    const [projectRealRoot, storeRealRoot, allowedProjectRealRoots] = await Promise.all([
-      fs.realpath(this.log.projectRoot),
-      fs.realpath(this.log.storeRoot),
-      Promise.all(this.log.allowedProjectRoots.map((root) => fs.realpath(root))),
-    ]);
-    this.log.projectRealRoot = path.resolve(projectRealRoot);
-    this.log.storeRealRoot = path.resolve(storeRealRoot);
-    this.log.allowedProjectRealRoots = allowedProjectRealRoots.map((root) => path.resolve(root));
-    await fs.mkdir(txDir, { recursive: true });
-    await this.save();
+    await this.runMutation('begin', async () => {
+      const txDir = getTransactionDir();
+      const [projectRealRoot, storeRealRoot, allowedProjectRealRoots] = await Promise.all([
+        fs.realpath(this.log.projectRoot),
+        fs.realpath(this.log.storeRoot),
+        Promise.all(this.log.allowedProjectRoots.map((root) => fs.realpath(root))),
+      ]);
+      await fs.mkdir(txDir, { recursive: true });
+      this.log.projectRealRoot = path.resolve(projectRealRoot);
+      this.log.storeRealRoot = path.resolve(storeRealRoot);
+      this.log.allowedProjectRealRoots = allowedProjectRealRoots.map((root) => path.resolve(root));
+      await this.persistSnapshot(structuredClone(this.log));
+    });
   }
 
   /**
@@ -439,29 +466,31 @@ export class Transaction {
    * 当前逻辑路径和物理路径，再写入事务日志；后续操作仍由统一边界检查限制。
    */
   async allowProjectRoots(projectRoots: string[]): Promise<void> {
-    const additions: Array<{ logical: string; physical: string }> = [];
-    for (const projectRoot of projectRoots) {
-      const logical = path.resolve(projectRoot);
-      if (this.log.allowedProjectRoots.some((root) => transactionPathsEqual(root, logical))) {
-        continue;
-      }
+    await this.runMutation('allowProjectRoots', async () => {
+      const additions: Array<{ logical: string; physical: string }> = [];
+      for (const projectRoot of projectRoots) {
+        const logical = path.resolve(projectRoot);
+        if (this.log.allowedProjectRoots.some((root) => transactionPathsEqual(root, logical))) {
+          continue;
+        }
 
-      const stat = await fs.lstat(logical);
-      if (!stat.isDirectory()) {
-        throw new Error(`允许的项目根目录不是目录: ${logical}`);
+        const stat = await fs.lstat(logical);
+        if (!stat.isDirectory()) {
+          throw new Error(`允许的项目根目录不是目录: ${logical}`);
+        }
+        additions.push({ logical, physical: path.resolve(await fs.realpath(logical)) });
       }
-      additions.push({ logical, physical: path.resolve(await fs.realpath(logical)) });
-    }
-    if (additions.length === 0) return;
+      if (additions.length === 0) return;
 
-    this.log.allowedProjectRoots.push(...additions.map((item) => item.logical));
-    this.log.allowedProjectRealRoots.push(...additions.map((item) => item.physical));
-    await this.save();
-    debug(
-      `[transaction] 项目修改范围扩展完成: transaction=${this.id}, ` +
-      `added=${additions.map((item) => `${item.logical}->${item.physical}`).join(',')}, ` +
-      `total=${this.log.allowedProjectRoots.length}, state=prepared`
-    );
+      this.log.allowedProjectRoots.push(...additions.map((item) => item.logical));
+      this.log.allowedProjectRealRoots.push(...additions.map((item) => item.physical));
+      await this.persistSnapshot(structuredClone(this.log));
+      debug(
+        `[transaction] 项目修改范围扩展完成: transaction=${this.id}, ` +
+        `added=${additions.map((item) => `${item.logical}->${item.physical}`).join(',')}, ` +
+        `total=${this.log.allowedProjectRoots.length}, state=prepared`
+      );
+    });
   }
 
   /**
@@ -483,7 +512,7 @@ export class Transaction {
     for (const stored of storedLogs) {
       if (stored.log.status !== 'rolledback') continue;
       try {
-        await fs.unlink(stored.logPath);
+        await journalFileRepository.remove(stored.logPath, { removeEmptyDirectory: false });
         debug(`[transaction] 已回滚事务日志清理完成: transaction=${stored.log.id}`);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -510,12 +539,15 @@ export class Transaction {
     }
     const logPath = getTransactionPath(id);
     try {
-      const content = await fs.readFile(logPath, 'utf-8');
-      const log = validateTransactionLog(JSON.parse(content) as unknown, logPath);
+      const parsed = await journalFileRepository.readJson<unknown>(transactionJournalEntry(logPath));
+      const log = validateTransactionLog(parsed, logPath);
       await Transaction.assertPhysicalRoots(log);
       return Transaction.fromLog(log, logPath);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      const code = err instanceof JournalFileError
+        ? err.code
+        : (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') return null;
       throw new Error(`事务日志无法安全恢复: ${logPath}: ${(err as Error).message}`);
     }
   }
@@ -582,29 +614,46 @@ export class Transaction {
     const legacyEmptyLogs: LegacyEmptyTransactionLog[] = [];
 
     try {
-      const files = await fs.readdir(txDir);
-      for (const file of files) {
-        if (!file.endsWith('.json')) continue;
-        const logPath = path.join(txDir, file);
+      debug(
+        `[transaction] 事务日志枚举开始: directory=${txDir}, ` +
+          `mode=${options.quarantineLegacyEmpty ? 'write-recovery' : 'read-only'}, stage=list`
+      );
+      const entries = await journalFileRepository.list(txDir);
+      for (const entry of entries) {
+        const logPath = entry.filePath;
         try {
-          const content = await fs.readFile(logPath, 'utf-8');
-          if (options.quarantineLegacyEmpty && content.length === 0) {
-            const stats = await fs.lstat(logPath);
-            if (stats.size === 0) {
+          let parsed: unknown;
+          try {
+            parsed = await journalFileRepository.readJson<unknown>(entry);
+          } catch (err) {
+            if (
+              options.quarantineLegacyEmpty &&
+              err instanceof JournalFileError &&
+              err.stage === 'parse' &&
+              err.contentBytes === 0 &&
+              err.fileSize === 0 &&
+              err.fileIdentity
+            ) {
               legacyEmptyLogs.push({
                 sourcePath: logPath,
-                size: stats.size,
-                modifiedAt: stats.mtime.toISOString(),
+                identity: err.fileIdentity,
               });
               continue;
             }
+            throw err;
           }
-          const log = validateTransactionLog(JSON.parse(content) as unknown, logPath);
+          const log = validateTransactionLog(parsed, logPath);
           await Transaction.assertPhysicalRoots(log);
           logs.push({ log, logPath });
+          debug(
+            `[transaction] 事务日志检查完成: transaction=${log.id}, status=${log.status}, ` +
+              `file=${logPath}, stage=read-validate, state=recoverable`
+          );
         } catch (err) {
+          const fileStage = err instanceof JournalFileError ? err.stage : 'validate';
           warn(
-            `[transaction] 事务日志检查失败: source=${logPath}, state=blocked, message=${(err as Error).message}`
+            `[transaction] 事务日志检查失败: transaction=${path.basename(logPath, '.json')}, ` +
+              `source=${logPath}, stage=${fileStage}, state=blocked, message=${(err as Error).message}`
           );
           throw new Error(`事务日志损坏或不可安全恢复: ${logPath}: ${(err as Error).message}`);
         }
@@ -613,6 +662,10 @@ export class Transaction {
       if (legacyEmptyLogs.length > 0) {
         await Transaction.quarantineLegacyEmptyLogs(legacyEmptyLogs);
       }
+      debug(
+        `[transaction] 事务日志枚举完成: directory=${txDir}, files=${entries.length}, ` +
+          `recoverable=${logs.length}, quarantined=${legacyEmptyLogs.length}, stage=complete`
+      );
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
       throw err;
@@ -647,17 +700,28 @@ export class Transaction {
     for (const legacyLog of legacyEmptyLogs) {
       const targetPath = path.join(batchDir, path.basename(legacyLog.sourcePath));
       try {
-        await fs.rename(legacyLog.sourcePath, targetPath);
+        await journalFileRepository.moveIfIdentityMatches(
+          legacyLog.sourcePath,
+          targetPath,
+          legacyLog.identity
+        );
       } catch (err) {
+        const identityError = err instanceof JournalFileError ? err : undefined;
         warn(
-          `[transaction] 旧版空事务日志隔离失败: source=${legacyLog.sourcePath}, size=${legacyLog.size}, modified=${legacyLog.modifiedAt}, reason=legacy-direct-write-truncated, target=${targetPath}, state=blocked, message=${(err as Error).message}`
+          `[transaction] 旧版空事务日志隔离失败: source=${legacyLog.sourcePath}, ` +
+            `expected=${transactionFileIdentityDescription(legacyLog.identity)}, ` +
+            `actual=${transactionFileIdentityDescription(identityError?.actualIdentity)}, ` +
+            `reason=legacy-direct-write-truncated, target=${targetPath}, state=blocked, ` +
+            `message=${(err as Error).message}`
         );
         throw new Error(
           `旧版空事务日志隔离失败 ${legacyLog.sourcePath}: ${(err as Error).message}`
         );
       }
       warn(
-        `[transaction] 旧版空事务日志已隔离: source=${legacyLog.sourcePath}, size=${legacyLog.size}, modified=${legacyLog.modifiedAt}, reason=legacy-direct-write-truncated, target=${targetPath}, state=quarantined`
+        `[transaction] 旧版空事务日志已隔离: source=${legacyLog.sourcePath}, ` +
+          `identity=${transactionFileIdentityDescription(legacyLog.identity)}, ` +
+          `reason=legacy-direct-write-truncated, target=${targetPath}, state=quarantined`
       );
     }
 
@@ -717,12 +781,16 @@ export class Transaction {
    * 记录操作（执行前调用）
    */
   async recordOperation(op: Omit<Operation, 'completed'>): Promise<number> {
+    return this.runMutation('recordOperation', () => this.recordOperationInternal(op));
+  }
+
+  private async recordOperationInternal(op: Omit<Operation, 'completed'>): Promise<number> {
     const operationIndex = this.log.operations.length;
     const operation: Operation = { ...op, completed: false };
     assertOperationValid(this.log, operation, operationIndex);
     await this.assertOperationPhysicalBoundaries(operation, operationIndex);
     this.log.operations.push(operation);
-    await this.save();
+    await this.persistSnapshot(structuredClone(this.log));
     return operationIndex;
   }
 
@@ -743,12 +811,16 @@ export class Transaction {
    * 操作会先持久化，再移动原路径；进程在任意阶段中断时都能根据日志恢复。
    */
   async preparePathReplacement(target: string, source?: string): Promise<void> {
-    await this.prepareReplacementBackup('replace-path', target, source, 'path');
+    await this.runMutation('preparePathReplacement', () =>
+      this.prepareReplacementBackup('replace-path', target, source, 'path')
+    );
   }
 
   /** 在写入 Registry 等关键文件前备份原文件，使文件与项目目录共用同一事务。 */
   async prepareFileReplacement(target: string, source?: string): Promise<void> {
-    await this.prepareReplacementBackup('replace-file', target, source, 'file');
+    await this.runMutation('prepareFileReplacement', () =>
+      this.prepareReplacementBackup('replace-file', target, source, 'file')
+    );
   }
 
   /**
@@ -756,6 +828,12 @@ export class Transaction {
    * prepareFileReplacement 使用相同恢复流程；临时副本先完成再提升，避免中断留下半份备份。
    */
   async prepareFileSnapshot(target: string, source?: string): Promise<void> {
+    await this.runMutation('prepareFileSnapshot', () =>
+      this.prepareFileSnapshotInternal(target, source)
+    );
+  }
+
+  private async prepareFileSnapshotInternal(target: string, source?: string): Promise<void> {
     const logicalTarget = path.resolve(target);
     let targetExisted = false;
     try {
@@ -784,7 +862,7 @@ export class Transaction {
       }
     }
 
-    const operationIndex = await this.recordOperation({
+    const operationIndex = await this.recordOperationInternal({
       type: 'replace-file',
       target: logicalTarget,
       source,
@@ -805,7 +883,7 @@ export class Transaction {
         `target=${logicalTarget}, backup=${backup}, state=backed-up`
       );
     }
-    await this.markCompleted(operationIndex);
+    await this.markCompletedInternal(operationIndex);
   }
 
   /**
@@ -813,7 +891,9 @@ export class Transaction {
    * 回滚时恢复原内容，提交后清理快照产物。
    */
   async prepareProjectFileRemoval(target: string): Promise<void> {
-    await this.prepareFileSnapshot(target, 'project-file-removal');
+    await this.runMutation('prepareProjectFileRemoval', () =>
+      this.prepareFileSnapshotInternal(target, 'project-file-removal')
+    );
   }
 
   private async prepareReplacementBackup(
@@ -846,7 +926,7 @@ export class Transaction {
       }
     }
 
-    const operationIndex = await this.recordOperation({
+    const operationIndex = await this.recordOperationInternal({
       type,
       target,
       source,
@@ -863,16 +943,20 @@ export class Transaction {
         `[transaction] 原目标已备份: transaction=${this.id}, operation=${operationIndex}, type=${type}, target=${target}, backup=${backup}, state=backed-up`
       );
     }
-    await this.markCompleted(operationIndex);
+    await this.markCompletedInternal(operationIndex);
   }
 
   /**
    * 标记操作完成
    */
   async markCompleted(index: number): Promise<void> {
+    await this.runMutation('markCompleted', () => this.markCompletedInternal(index));
+  }
+
+  private async markCompletedInternal(index: number): Promise<void> {
     if (index >= 0 && index < this.log.operations.length) {
       this.log.operations[index].completed = true;
-      await this.save();
+      await this.persistSnapshot(structuredClone(this.log));
     }
   }
 
@@ -887,13 +971,26 @@ export class Transaction {
    * 提交事务（删除日志）
    */
   async commit(): Promise<void> {
-    this.log.status = 'committed';
+    this.beginFinalization('commit');
+    const committedSnapshot: TransactionLog = {
+      ...structuredClone(this.log),
+      status: 'committed',
+    };
+    debug(
+      `[transaction] 提交开始: transaction=${this.id}, state=pending, ` +
+        `operations=${this.log.operations.length}, finalization=commit`
+    );
     try {
-      await this.save();
+      await this.persistSnapshot(committedSnapshot);
     } catch (err) {
-      this.log.status = 'pending';
+      this.finalization = null;
+      warn(
+        `[transaction] 提交状态保存失败: transaction=${this.id}, state=pending, ` +
+          `finalization=cleared, message=${(err as Error).message}`
+      );
       throw err;
     }
+    this.log.status = 'committed';
     debug(`[transaction] 提交状态已保存: transaction=${this.id}, state=committed`);
 
     const cleanupErrors = await this.finalizeCommitted();
@@ -940,7 +1037,7 @@ export class Transaction {
 
     if (errors.length === 0) {
       try {
-        await fs.unlink(this.logPath);
+        await journalFileRepository.remove(this.logPath, { removeEmptyDirectory: false });
         debug(`[transaction] 已提交事务日志清理完成: transaction=${this.id}`);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -961,6 +1058,7 @@ export class Transaction {
     if (this.log.status === 'rolledback') {
       return [];
     }
+    this.beginFinalization('rollback');
 
     const errors: string[] = [];
     debug(
@@ -1000,20 +1098,28 @@ export class Transaction {
 
     const rollbackStatus: TransactionLog['status'] =
       errors.length === 0 ? 'rolledback' : 'pending';
-    this.log.status = rollbackStatus;
+    const rollbackSnapshot: TransactionLog = {
+      ...structuredClone(this.log),
+      status: rollbackStatus,
+    };
     try {
-      await this.save();
+      await this.persistSnapshot(rollbackSnapshot);
     } catch (err) {
       // 状态文件没有完成原子替换时，磁盘仍保留 pending 日志；内存必须保持一致，
       // 避免调用方把未持久化的 rolledback 当作可恢复 Registry 和 Store 的依据。
       this.log.status = 'pending';
+      this.finalization = null;
       throw err;
+    }
+    this.log.status = rollbackStatus;
+    if (rollbackStatus === 'pending') {
+      this.finalization = null;
     }
 
     // 回滚完成后删除日志
     if (errors.length === 0) {
       try {
-        await fs.unlink(this.logPath);
+        await journalFileRepository.remove(this.logPath, { removeEmptyDirectory: false });
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
           errors.push(`删除已回滚事务日志失败: ${(err as Error).message}`);
@@ -1214,21 +1320,116 @@ export class Transaction {
    * 保存事务日志
    */
   async save(): Promise<void> {
-    const snapshot = JSON.stringify(this.log, null, 2);
-    const persist = async (): Promise<void> => {
-      const tempPath = `${this.logPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      try {
-        await fs.writeFile(tempPath, snapshot, 'utf-8');
-        await fs.rename(tempPath, this.logPath);
-      } catch (err) {
-        await fs.rm(tempPath, { force: true }).catch(() => {});
-        throw err;
-      }
-    };
+    this.assertMutable('save');
+    const snapshot = structuredClone(this.log);
+    await this.persistSnapshot(snapshot);
+  }
 
-    const queuedSave = this.saveQueue.then(persist, persist);
-    this.saveQueue = queuedSave.catch(() => {});
-    await queuedSave;
+  private assertMutable(action: string): void {
+    if (this.finalization) {
+      throw new Error(
+        `事务 ${this.id} 正在${this.finalization === 'commit' ? '提交' : '回滚'}，拒绝执行 ${action}`
+      );
+    }
+    if (this.log.status !== 'pending') {
+      throw new Error(`事务 ${this.id} 已处于 ${this.log.status} 状态，拒绝执行 ${action}`);
+    }
+  }
+
+  /**
+   * 结构修改从入口到最后一次状态保存均登记为活动，并在同一事务实例内依次执行。
+   * 串行边界覆盖操作编号分配、备份产物生成、文件动作和最终状态保存，避免并发修改
+   * 取得相同编号或写出无法恢复的中间快照。终态操作只有在队列完全结束后才能开始。
+   */
+  private async runMutation<T>(action: string, mutation: () => Promise<T>): Promise<T> {
+    this.assertMutable(action);
+    const queued = this.activeMutations.size > 0;
+    const activeCount = (this.activeMutations.get(action) ?? 0) + 1;
+    this.activeMutations.set(action, activeCount);
+    debug(
+      `[transaction] 结构修改登记: transaction=${this.id}, action=${action}, ` +
+        `queued=${queued}, active=${this.activeMutationDescription()}, state=pending`
+    );
+
+    const execution = this.mutationQueue.then(async () => {
+      debug(
+        `[transaction] 结构修改开始: transaction=${this.id}, action=${action}, ` +
+          `active=${this.activeMutationDescription()}, state=pending`
+      );
+      return mutation();
+    });
+    this.mutationQueue = execution.then(
+      () => undefined,
+      () => undefined
+    );
+
+    try {
+      const result = await execution;
+      debug(
+        `[transaction] 结构修改完成: transaction=${this.id}, action=${action}, ` +
+          `state=pending, result=completed`
+      );
+      return result;
+    } catch (err) {
+      warn(
+        `[transaction] 结构修改失败: transaction=${this.id}, action=${action}, ` +
+          `state=pending, message=${(err as Error).message}`
+      );
+      throw err;
+    } finally {
+      const remaining = (this.activeMutations.get(action) ?? 1) - 1;
+      if (remaining === 0) {
+        this.activeMutations.delete(action);
+      } else {
+        this.activeMutations.set(action, remaining);
+      }
+      debug(
+        `[transaction] 结构修改释放: transaction=${this.id}, action=${action}, ` +
+          `active=${this.activeMutationDescription()}, state=${this.log.status}`
+      );
+    }
+  }
+
+  private activeMutationDescription(): string {
+    if (this.activeMutations.size === 0) return 'none';
+    return [...this.activeMutations.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([action, count]) => `${action}:${count}`)
+      .join(',');
+  }
+
+  private beginFinalization(finalization: 'commit' | 'rollback'): void {
+    this.assertMutable(finalization);
+    if (this.activeMutations.size > 0) {
+      const active = this.activeMutationDescription();
+      warn(
+        `[transaction] 终态操作拒绝: transaction=${this.id}, ` +
+          `requested=${finalization}, active=${active}, state=pending, action=retry-after-mutation`
+      );
+      throw new Error(`事务 ${this.id} 仍有进行中的结构修改，拒绝执行 ${finalization}: ${active}`);
+    }
+    this.finalization = finalization;
+  }
+
+  private async persistSnapshot(snapshot: TransactionLog): Promise<void> {
+    debug(
+      `[transaction] 日志保存开始: transaction=${snapshot.id}, status=${snapshot.status}, ` +
+        `operations=${snapshot.operations.length}, file=${this.logPath}, stage=write-atomic`
+    );
+    try {
+      await journalFileRepository.writeJson(this.logPath, snapshot);
+    } catch (err) {
+      warn(
+        `[transaction] 日志保存失败: transaction=${snapshot.id}, status=${snapshot.status}, ` +
+          `operations=${snapshot.operations.length}, file=${this.logPath}, stage=write-atomic, ` +
+          `message=${(err as Error).message}, state=unchanged`
+      );
+      throw err;
+    }
+    debug(
+      `[transaction] 日志保存完成: transaction=${snapshot.id}, status=${snapshot.status}, ` +
+        `operations=${snapshot.operations.length}, file=${this.logPath}, stage=write-atomic, state=persisted`
+    );
   }
 
   /**

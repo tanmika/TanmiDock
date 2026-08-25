@@ -1,4 +1,3 @@
-import fs from 'fs/promises';
 import path from 'path';
 import {
   GENERAL_PLATFORM,
@@ -6,9 +5,16 @@ import {
   KNOWN_PLATFORM_VALUES,
   SHARED_PLATFORM,
 } from './platform.js';
-import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import * as logger from '../utils/logger.js';
 import type { StoreEntry } from '../types/index.js';
+import { JournalFileError, journalFileRepository } from './journal-file-repository.js';
+import { createSafeResultLogger } from '../utils/result-logger.js';
+
+const logResultSafely = createSafeResultLogger('store');
+const debugResultSafely = (message: string, context: string): void =>
+  logResultSafely(() => logger.debug(message), context);
+const warnResultSafely = (message: string, context: string): void =>
+  logResultSafely(() => logger.warn(message), context);
 
 export type StoreImportPhase =
   | 'prepared'
@@ -292,16 +298,16 @@ export class StoreImportJournal {
       journalData,
       path.join(journalDir, `${journalData.id}.json`)
     );
-    await journal.save();
+    await journal.persist(journalData, 'create', 'none', 'none');
     return journal;
   }
 
   static async inspectPending(
     journalDir: string = defaultJournalDir()
   ): Promise<StoreImportJournalInspection> {
-    let files: string[];
+    let entries: Awaited<ReturnType<typeof journalFileRepository.list>>;
     try {
-      files = await fs.readdir(journalDir);
+      entries = await journalFileRepository.list(journalDir);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') {
@@ -317,27 +323,19 @@ export class StoreImportJournal {
 
     const journals: StoreImportJournal[] = [];
     const corruptedFiles: string[] = [];
-    for (const file of files.filter((name) => name.endsWith('.json'))) {
-      const filePath = path.join(journalDir, file);
-      let content: string;
-      try {
-        content = await fs.readFile(filePath, 'utf-8');
-      } catch (err) {
-        logger.error(
-          `[store-import-journal] 日志读取失败: file=${filePath}, stage=read, ` +
-          `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
-          `message=${(err as Error).message}, state=corrupted, action=keep-file-and-stop-recovery`
-        );
-        corruptedFiles.push(filePath);
-        continue;
-      }
+    for (const entry of entries) {
+      const file = entry.name;
+      const filePath = entry.filePath;
       let parsed: StoreImportJournalData;
       try {
-        parsed = JSON.parse(content) as StoreImportJournalData;
+        parsed = await journalFileRepository.readJson<StoreImportJournalData>(entry);
       } catch (err) {
+        const stage = err instanceof JournalFileError ? err.stage : 'read';
+        const action = stage === 'parse' ? '解析' : '读取';
+        const code = err instanceof JournalFileError ? err.code : (err as NodeJS.ErrnoException).code;
         logger.error(
-          `[store-import-journal] 日志解析失败: file=${filePath}, stage=parse, ` +
-          `code=${(err as NodeJS.ErrnoException).code ?? 'invalid-json'}, ` +
+          `[store-import-journal] 日志${action}失败: file=${filePath}, stage=${stage}, ` +
+          `code=${code ?? (stage === 'parse' ? 'invalid-json' : stage === 'location' ? 'invalid-location' : 'unknown')}, ` +
           `message=${(err as Error).message}, state=corrupted, action=keep-file-and-stop-recovery`
         );
         corruptedFiles.push(filePath);
@@ -376,8 +374,7 @@ export class StoreImportJournal {
     if (!validateJournal(next)) {
       throw new Error(`Store 导入阶段与目标状态不一致: phase=${phase}`);
     }
-    this.data = next;
-    await this.save();
+    await this.persist(next, 'phase');
   }
 
   async updateTarget(
@@ -412,8 +409,11 @@ export class StoreImportJournal {
         `Store 导入目标状态与阶段不一致: phase=${this.data.phase}, target=${index}, state=${state}`
       );
     }
-    this.data = next;
-    await this.save();
+    await this.persist(
+      next,
+      'target',
+      `${index}:${target.kind}:${target.platform ?? 'shared'}:${target.state}->${state}`
+    );
   }
 
   async markPromoted(storeEntries: StoreEntry[]): Promise<void> {
@@ -432,18 +432,76 @@ export class StoreImportJournal {
     if (!validateJournal(next)) {
       throw new Error(`Store 导入登记快照不合法: transaction=${this.data.id}`);
     }
-    this.data = next;
-    await this.save();
+    await this.persist(
+      next,
+      'registry-snapshot',
+      storeEntries.map((entry) => entry.platform).join(',') || 'none'
+    );
   }
 
   async complete(): Promise<void> {
-    await fs.rm(this.filePath, { force: true });
-    const journalDir = path.dirname(this.filePath);
-    const remaining = await fs.readdir(journalDir).catch(() => []);
-    if (remaining.length === 0) await fs.rmdir(journalDir).catch(() => {});
+    debugResultSafely(
+      `[store-import-journal] 状态删除开始: journal=store-import, ` +
+        `transaction=${this.data.id}, operation=complete, file=${this.filePath}, ` +
+        `from=${this.data.phase}, to=completed, target=none, repositoryResult=pending, ` +
+        `memoryState=${this.data.phase}, finalAction=remove-journal`,
+      `store-import-complete-start:${this.data.id}`
+    );
+    try {
+      await journalFileRepository.remove(this.filePath, { removeEmptyDirectory: true });
+    } catch (err) {
+      warnResultSafely(
+        `[store-import-journal] 状态删除失败: journal=store-import, ` +
+          `transaction=${this.data.id}, operation=complete, file=${this.filePath}, ` +
+          `from=${this.data.phase}, to=completed, target=none, repositoryResult=failed, ` +
+          `memoryState=${this.data.phase}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+          `message=${(err as Error).message}, finalAction=keep-file-and-memory`,
+        `store-import-complete-failed:${this.data.id}`
+      );
+      throw err;
+    }
+    debugResultSafely(
+      `[store-import-journal] 状态删除完成: journal=store-import, ` +
+        `transaction=${this.data.id}, operation=complete, file=${this.filePath}, ` +
+        `from=${this.data.phase}, to=completed, target=none, repositoryResult=removed, ` +
+        `memoryState=${this.data.phase}, finalAction=continue`,
+      `store-import-complete-finished:${this.data.id}`
+    );
   }
 
-  private async save(): Promise<void> {
-    await writeTextFileAtomic(this.filePath, JSON.stringify(this.data, null, 2));
+  private async persist(
+    next: StoreImportJournalData,
+    operation: string,
+    target = 'none',
+    from: string = this.data.phase
+  ): Promise<void> {
+    debugResultSafely(
+      `[store-import-journal] 状态写入开始: journal=store-import, ` +
+        `transaction=${next.id}, operation=${operation}, file=${this.filePath}, ` +
+        `from=${from}, to=${next.phase}, target=${target}, repositoryResult=pending, ` +
+        `memoryState=${this.data.phase}, finalAction=write-atomic`,
+      `store-import-persist-start:${next.id}:${operation}`
+    );
+    try {
+      await journalFileRepository.writeJson(this.filePath, next);
+    } catch (err) {
+      warnResultSafely(
+        `[store-import-journal] 状态写入失败: journal=store-import, ` +
+          `transaction=${next.id}, operation=${operation}, file=${this.filePath}, ` +
+          `from=${from}, to=${next.phase}, target=${target}, repositoryResult=failed, ` +
+          `memoryState=${this.data.phase}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+          `message=${(err as Error).message}, finalAction=keep-file-and-memory`,
+        `store-import-persist-failed:${next.id}:${operation}`
+      );
+      throw err;
+    }
+    this.data = next;
+    debugResultSafely(
+      `[store-import-journal] 状态写入完成: journal=store-import, ` +
+        `transaction=${next.id}, operation=${operation}, file=${this.filePath}, ` +
+        `from=${from}, to=${next.phase}, target=${target}, repositoryResult=persisted, ` +
+        `memoryState=${this.data.phase}, finalAction=continue`,
+      `store-import-persist-finished:${next.id}:${operation}`
+    );
   }
 }

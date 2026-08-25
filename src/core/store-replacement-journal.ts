@@ -1,4 +1,3 @@
-import fs from 'fs/promises';
 import path from 'path';
 import {
   GENERAL_PLATFORM,
@@ -6,10 +5,17 @@ import {
   KNOWN_PLATFORM_VALUES,
   SHARED_PLATFORM,
 } from './platform.js';
-import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import * as logger from '../utils/logger.js';
 import type { LibraryInfo, StoreEntry } from '../types/index.js';
 import { classifyIntegrityVersion } from './store-integrity.js';
+import { JournalFileError, journalFileRepository } from './journal-file-repository.js';
+import { createSafeResultLogger } from '../utils/result-logger.js';
+
+const logResultSafely = createSafeResultLogger('store');
+const debugResultSafely = (message: string, context: string): void =>
+  logResultSafely(() => logger.debug(message), context);
+const warnResultSafely = (message: string, context: string): void =>
+  logResultSafely(() => logger.warn(message), context);
 
 export type StoreReplacementPhase =
   | 'staging'
@@ -260,7 +266,7 @@ export class StoreReplacementJournal {
       complete,
       path.join(journalDir, `${data.id}.json`)
     );
-    await journal.save();
+    await journal.persist(complete, 'create', 'none', 'none');
     return journal;
   }
 
@@ -270,9 +276,9 @@ export class StoreReplacementJournal {
   }> {
     const journals: StoreReplacementJournal[] = [];
     const corruptedFiles: string[] = [];
-    let files: string[];
+    let entries: Awaited<ReturnType<typeof journalFileRepository.list>>;
     try {
-      files = await fs.readdir(journalDir);
+      entries = await journalFileRepository.list(journalDir);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') return { journals, corruptedFiles };
@@ -283,28 +289,19 @@ export class StoreReplacementJournal {
       );
       throw err;
     }
-    for (const file of files) {
-      if (!file.endsWith('.json')) continue;
-      const filePath = path.join(journalDir, file);
-      let content: string;
-      try {
-        content = await fs.readFile(filePath, 'utf8');
-      } catch (err) {
-        logger.error(
-          `[store-replacement-journal] 日志读取失败: file=${filePath}, stage=read, ` +
-          `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
-          `message=${(err as Error).message}, state=corrupted, action=keep-file-and-stop-recovery`
-        );
-        corruptedFiles.push(filePath);
-        continue;
-      }
+    for (const entry of entries) {
+      const file = entry.name;
+      const filePath = entry.filePath;
       let data: StoreReplacementJournalData;
       try {
-        data = JSON.parse(content) as StoreReplacementJournalData;
+        data = await journalFileRepository.readJson<StoreReplacementJournalData>(entry);
       } catch (err) {
+        const stage = err instanceof JournalFileError ? err.stage : 'read';
+        const action = stage === 'parse' ? '解析' : '读取';
+        const code = err instanceof JournalFileError ? err.code : (err as NodeJS.ErrnoException).code;
         logger.error(
-          `[store-replacement-journal] 日志解析失败: file=${filePath}, stage=parse, ` +
-          `code=${(err as NodeJS.ErrnoException).code ?? 'invalid-json'}, ` +
+          `[store-replacement-journal] 日志${action}失败: file=${filePath}, stage=${stage}, ` +
+          `code=${code ?? (stage === 'parse' ? 'invalid-json' : stage === 'location' ? 'invalid-location' : 'unknown')}, ` +
           `message=${(err as Error).message}, state=corrupted, action=keep-file-and-stop-recovery`
         );
         corruptedFiles.push(filePath);
@@ -339,8 +336,9 @@ export class StoreReplacementJournal {
         `Store 替换事务阶段跳转不合法: ${this.data.phase} -> ${phase}`
       );
     }
-    this.data.phase = phase;
-    await this.save();
+    const next = structuredClone(this.data);
+    next.phase = phase;
+    await this.persist(next, 'phase');
   }
 
   async updateTarget(
@@ -358,8 +356,13 @@ export class StoreReplacementJournal {
         `Store 替换目标状态跳转不合法: ${currentState} -> ${nextState}`
       );
     }
-    this.data.targets[index] = { ...this.data.targets[index], ...update };
-    await this.save();
+    const next = structuredClone(this.data);
+    next.targets[index] = { ...next.targets[index], ...structuredClone(update) };
+    await this.persist(
+      next,
+      'target',
+      `${index}:${this.data.targets[index].platform}:${currentState}->${nextState}`
+    );
   }
 
   async updateNewLibrary(newLibrary: LibraryInfo): Promise<void> {
@@ -369,22 +372,77 @@ export class StoreReplacementJournal {
     ) {
       throw new Error(`Store 替换库级快照写入时机不合法: ${this.data.id}`);
     }
-    this.data.newLibrary = structuredClone(newLibrary);
-    await this.save();
+    const next = structuredClone(this.data);
+    next.newLibrary = structuredClone(newLibrary);
+    await this.persist(next, 'registry-snapshot');
   }
 
   async complete(): Promise<void> {
-    await fs.unlink(this.filePath).catch((err: NodeJS.ErrnoException) => {
-      if (err.code !== 'ENOENT') throw err;
-    });
-    const remaining = await fs.readdir(path.dirname(this.filePath)).catch(() => []);
-    if (remaining.length === 0) await fs.rmdir(path.dirname(this.filePath)).catch(() => {});
+    debugResultSafely(
+      `[store-replacement-journal] 状态删除开始: journal=store-replacement, ` +
+        `transaction=${this.data.id}, operation=complete, file=${this.filePath}, ` +
+        `from=${this.data.phase}, to=completed, target=none, repositoryResult=pending, ` +
+        `memoryState=${this.data.phase}, finalAction=remove-journal`,
+      `store-replacement-complete-start:${this.data.id}`
+    );
+    try {
+      await journalFileRepository.remove(this.filePath, { removeEmptyDirectory: true });
+    } catch (err) {
+      warnResultSafely(
+        `[store-replacement-journal] 状态删除失败: journal=store-replacement, ` +
+          `transaction=${this.data.id}, operation=complete, file=${this.filePath}, ` +
+          `from=${this.data.phase}, to=completed, target=none, repositoryResult=failed, ` +
+          `memoryState=${this.data.phase}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+          `message=${(err as Error).message}, finalAction=keep-file-and-memory`,
+        `store-replacement-complete-failed:${this.data.id}`
+      );
+      throw err;
+    }
+    debugResultSafely(
+      `[store-replacement-journal] 状态删除完成: journal=store-replacement, ` +
+        `transaction=${this.data.id}, operation=complete, file=${this.filePath}, ` +
+        `from=${this.data.phase}, to=completed, target=none, repositoryResult=removed, ` +
+        `memoryState=${this.data.phase}, finalAction=continue`,
+      `store-replacement-complete-finished:${this.data.id}`
+    );
   }
 
-  private async save(): Promise<void> {
-    this.data.updatedAt = Date.now();
-    if (!validate(this.data)) throw new Error(`Store 替换事务状态不合法: ${this.data.id}`);
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    await writeTextFileAtomic(this.filePath, JSON.stringify(this.data, null, 2));
+  private async persist(
+    nextData: StoreReplacementJournalData,
+    operation: string,
+    target = 'none',
+    from: string = this.data.phase
+  ): Promise<void> {
+    const next = structuredClone(nextData);
+    next.updatedAt = Date.now();
+    if (!validate(next)) throw new Error(`Store 替换事务状态不合法: ${next.id}`);
+    debugResultSafely(
+      `[store-replacement-journal] 状态写入开始: journal=store-replacement, ` +
+        `transaction=${next.id}, operation=${operation}, file=${this.filePath}, ` +
+        `from=${from}, to=${next.phase}, target=${target}, repositoryResult=pending, ` +
+        `memoryState=${this.data.phase}, finalAction=write-atomic`,
+      `store-replacement-persist-start:${next.id}:${operation}`
+    );
+    try {
+      await journalFileRepository.writeJson(this.filePath, next);
+    } catch (err) {
+      warnResultSafely(
+        `[store-replacement-journal] 状态写入失败: journal=store-replacement, ` +
+          `transaction=${next.id}, operation=${operation}, file=${this.filePath}, ` +
+          `from=${from}, to=${next.phase}, target=${target}, repositoryResult=failed, ` +
+          `memoryState=${this.data.phase}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+          `message=${(err as Error).message}, finalAction=keep-file-and-memory`,
+        `store-replacement-persist-failed:${next.id}:${operation}`
+      );
+      throw err;
+    }
+    this.data = next;
+    debugResultSafely(
+      `[store-replacement-journal] 状态写入完成: journal=store-replacement, ` +
+        `transaction=${next.id}, operation=${operation}, file=${this.filePath}, ` +
+        `from=${from}, to=${next.phase}, target=${target}, repositoryResult=persisted, ` +
+        `memoryState=${this.data.phase}, finalAction=continue`,
+      `store-replacement-persist-finished:${next.id}:${operation}`
+    );
   }
 }

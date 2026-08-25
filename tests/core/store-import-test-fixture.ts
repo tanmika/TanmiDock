@@ -3,10 +3,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { afterEach, expect, vi } from 'vitest';
-import {
-  StoreImportService,
-  storeImportContentsEqual,
-} from '../../src/core/store-import.js';
+import { StoreImportService } from '../../src/core/store-import.js';
 import { StoreImportJournal } from '../../src/core/store-import-journal.js';
 import { StoreReplacementJournal } from '../../src/core/store-replacement-journal.js';
 import { StoreLayoutConversionJournal } from '../../src/core/store-layout-conversion-journal.js';
@@ -705,7 +702,6 @@ export {
   expect,
   vi,
   StoreImportService,
-  storeImportContentsEqual,
   StoreImportJournal,
   StoreReplacementJournal,
   StoreLayoutConversionJournal,

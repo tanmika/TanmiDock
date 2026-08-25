@@ -1768,8 +1768,10 @@ describe('TC-022: Store 完整性校验', () => {
       const registry = getRegistry();
       await registry.load();
 
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       const result = await verifyExistingPlatforms(
+        registry,
+        env.storeDir,
         'curl',
         'def1234567890123456789012345678901234567',
         ['macOS', 'iOS'],
@@ -1813,8 +1815,10 @@ describe('TC-022: Store 完整性校验', () => {
 
       const registry = getRegistry();
       await registry.load();
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       const result = await verifyExistingPlatforms(
+        registry,
+        env.storeDir,
         'brotli',
         'hash123456789012345678901234567890123456',
         ['macOS'],
@@ -1920,8 +1924,10 @@ describe('TC-022: Store 完整性校验', () => {
       const reg = getRegistry();
       await reg.load();
 
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       const result = await verifyExistingPlatforms(
+        reg,
+        env.storeDir,
         'zlib',
         'bbb1234567890123456789012345678901234567',
         ['macOS'],
@@ -1978,8 +1984,10 @@ describe('TC-022: Store 完整性校验', () => {
       const reg = getRegistry();
       await reg.load();
 
-      const { verifyExistingPlatforms } = await import('../../src/commands/link.js');
+      const { verifyExistingPlatforms } = await import('../../src/core/link/scope-executor.js');
       const result = await verifyExistingPlatforms(
+        reg,
+        env.storeDir,
         'jpeg',
         'ccc1234567890123456789012345678901234567',
         ['macOS'],
@@ -2450,9 +2458,9 @@ describe('TC-022: Store 完整性校验', () => {
       process.env.TANMI_DOCK_HOME = env.homeDir;
       const { resetRegistry } = await import('../../src/core/registry.js');
       resetRegistry();
-      const { collectCheckResultForTest } = await import('../../src/commands/check.js');
+      const { coordinateCheckCollection } = await import('../../src/core/check/coordinator.js');
 
-      const result = await collectCheckResultForTest({ integrity: true, readOnly: true });
+      const result = await coordinateCheckCollection({ integrity: true, readOnly: true });
 
       expect(result.integrity.unknownIntegrityStores).toEqual([{
         libName: 'future-lib',
@@ -2487,9 +2495,9 @@ describe('TC-022: Store 完整性校验', () => {
       process.env.TANMI_DOCK_HOME = env.homeDir;
       const { resetRegistry } = await import('../../src/core/registry.js');
       resetRegistry();
-      const { collectCheckResultForTest } = await import('../../src/commands/check.js');
+      const { coordinateCheckCollection } = await import('../../src/core/check/coordinator.js');
 
-      const result = await collectCheckResultForTest({ integrity: true, readOnly: true });
+      const result = await coordinateCheckCollection({ integrity: true, readOnly: true });
 
       expect(result.integrity.unknownIntegrityStores).toEqual([{
         libName,
@@ -2521,9 +2529,9 @@ describe('TC-022: Store 完整性校验', () => {
       process.env.TANMI_DOCK_HOME = env.homeDir;
       const { resetRegistry } = await import('../../src/core/registry.js');
       resetRegistry();
-      const { collectCheckResultForTest } = await import('../../src/commands/check.js');
+      const { coordinateCheckCollection } = await import('../../src/core/check/coordinator.js');
 
-      const result = await collectCheckResultForTest({ integrity: false, readOnly: true });
+      const result = await coordinateCheckCollection({ integrity: false, readOnly: true });
 
       expect(result.integrity.unknownIntegrityStores).toEqual([{
         libName: 'future-orphan-lib',
@@ -2563,8 +2571,8 @@ describe('TC-022: Store 完整性校验', () => {
       const { resetRegistry } = await import('../../src/core/registry.js');
       resetRegistry();
 
-      const { collectCheckResultForTest } = await import('../../src/commands/check.js');
-      const result = await collectCheckResultForTest({ integrity: true, readOnly: true });
+      const { coordinateCheckCollection } = await import('../../src/core/check/coordinator.js');
+      const result = await coordinateCheckCollection({ integrity: true, readOnly: true });
 
       // 3. 独立报告 v1，且不进入损坏项
       const pngIssue = result.integrity.legacyIntegrityStores.find(
@@ -2821,8 +2829,8 @@ describe('TC-022: Store 完整性校验', () => {
 
       // 4. 运行完整健康检查
       resetRegistry();
-      const { collectCheckResultForTest } = await import('../../src/commands/check.js');
-      const result = await collectCheckResultForTest({ integrity: true, readOnly: true });
+      const { coordinateCheckCollection } = await import('../../src/core/check/coordinator.js');
+      const result = await coordinateCheckCollection({ integrity: true, readOnly: true });
       const corrupted = result.integrity.corruptedStores;
 
       // 5. 验证：A 独立报告为 v1，C 被报告损坏

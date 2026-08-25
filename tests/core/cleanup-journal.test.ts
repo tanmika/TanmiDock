@@ -95,6 +95,23 @@ describe('CleanupJournal', () => {
 
     await pending[0].complete();
     expect(await CleanupJournal.listPending(journalDir)).toEqual([]);
+    await expect(fs.access(journalDir)).resolves.toBeUndefined();
+  });
+
+  it('返回隔离快照而不暴露持久状态', async () => {
+    const journalDir = await createJournalDir();
+    const journal = await CleanupJournal.create(createPlan('/store'), journalDir);
+
+    const snapshot = journal.getData();
+    snapshot.groups[0].state = 'failed';
+    snapshot.groups[0].error = 'external mutation';
+    snapshot.groups[0].storeKeys.length = 0;
+
+    expect(journal.getData().groups[0]).toMatchObject({
+      state: 'prepared',
+      storeKeys: ['mylib:abc123:macOS'],
+    });
+    expect(journal.getData().groups[0].error).toBeUndefined();
   });
 
   it('保留损坏日志并排除恢复执行', async () => {

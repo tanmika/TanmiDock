@@ -1,11 +1,17 @@
-import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { getConfigDir, GENERAL_PLATFORM, KNOWN_PLATFORM_VALUES, SHARED_PLATFORM } from './platform.js';
-import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import * as logger from '../utils/logger.js';
 import type { LibraryInfo, StoreEntry } from '../types/index.js';
 import { classifyIntegrityVersion } from './store-integrity.js';
+import { JournalFileError, journalFileRepository } from './journal-file-repository.js';
+import { createSafeResultLogger } from '../utils/result-logger.js';
+
+const logResultSafely = createSafeResultLogger('store');
+const debugResultSafely = (message: string, context: string): void =>
+  logResultSafely(() => logger.debug(message), context);
+const warnResultSafely = (message: string, context: string): void =>
+  logResultSafely(() => logger.warn(message), context);
 
 export type StoreLayoutConversionPhase =
   | 'staging'
@@ -269,11 +275,12 @@ export class StoreLayoutConversionJournal {
       ),
     }));
     const journal = new StoreLayoutConversionJournal(data, path.join(journalDir, `${id}.json`));
-    await journal.save();
-    logger.debug(
+    await journal.persist(data, 'create', 'none', 'none');
+    debugResultSafely(
       `[store-layout-conversion-journal] 日志创建完成: transaction=${id}, lib=${data.libName}, ` +
         `commit=${data.commit}, source=${data.sourcePath}, staging=${data.stagingPath}, ` +
-        `targets=${data.targets.map((target) => target.platform).join(',')}`
+        `targets=${data.targets.map((target) => target.platform).join(',')}`,
+      `platform-to-general-create-finished:${id}`
     );
     return journal;
   }
@@ -282,22 +289,43 @@ export class StoreLayoutConversionJournal {
     journals: StoreLayoutConversionJournal[];
     corruptedFiles: string[];
   }> {
-    const files = await fs.readdir(journalDir).catch((err: NodeJS.ErrnoException) => {
-      if (err.code === 'ENOENT') return [];
+    let entries: Awaited<ReturnType<typeof journalFileRepository.list>>;
+    try {
+      entries = await journalFileRepository.list(journalDir);
+    } catch (err) {
+      logger.error(
+        `[store-layout-conversion-journal] 日志目录读取失败: journalDir=${journalDir}, ` +
+        `stage=list, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+        `message=${(err as Error).message}, state=blocked, action=stop-before-recovery`
+      );
       throw err;
-    });
+    }
     const journals: StoreLayoutConversionJournal[] = [];
     const corruptedFiles: string[] = [];
-    for (const file of files.filter((value) => value.endsWith('.json')).sort()) {
-      const filePath = path.join(journalDir, file);
+    for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+      const file = entry.name;
+      const filePath = entry.filePath;
       try {
-        const data = JSON.parse(await fs.readFile(filePath, 'utf-8')) as StoreLayoutConversionJournalData;
-        if (!validate(data) || file !== `${data.id}.json`) throw new Error('日志字段或文件名无效');
+        const data = await journalFileRepository.readJson<StoreLayoutConversionJournalData>(entry);
+        if (!validate(data) || file !== `${data.id}.json`) {
+          logger.error(
+            `[store-layout-conversion-journal] 日志字段校验失败: file=${filePath}, ` +
+            `stage=validate, code=invalid-fields, transaction=${data.id ?? 'unknown'}, ` +
+            `message=filename-or-fields-mismatch, state=corrupted, ` +
+            'action=keep-file-and-stop-recovery'
+          );
+          corruptedFiles.push(filePath);
+          continue;
+        }
         journals.push(new StoreLayoutConversionJournal(data, filePath));
       } catch (err) {
+        const stage = err instanceof JournalFileError ? err.stage : 'read';
+        const code = err instanceof JournalFileError ? err.code : (err as NodeJS.ErrnoException).code;
         logger.error(
           `[store-layout-conversion-journal] 日志读取失败: file=${filePath}, ` +
-            `message=${(err as Error).message}, state=corrupted, action=keep-file-and-stop-recovery`
+            `stage=${stage}, code=${code ?? (stage === 'parse' ? 'invalid-json' : stage === 'location' ? 'invalid-location' : 'unknown')}, ` +
+            `message=${(err as Error).message}, state=corrupted, ` +
+            'action=keep-file-and-stop-recovery'
         );
         corruptedFiles.push(filePath);
       }
@@ -314,8 +342,9 @@ export class StoreLayoutConversionJournal {
     if (phase !== this.data.phase && !PHASE_TRANSITIONS[this.data.phase].has(phase)) {
       throw new Error(`Store 布局转换阶段跳转不合法: ${this.data.phase} -> ${phase}`);
     }
-    this.data.phase = phase;
-    await this.save();
+    const next = structuredClone(this.data);
+    next.phase = phase;
+    await this.persist(next, 'phase');
   }
 
   async updateTarget(index: number, state: StoreLayoutConversionTarget['state']): Promise<void> {
@@ -324,28 +353,88 @@ export class StoreLayoutConversionJournal {
     if (state !== current && !TARGET_TRANSITIONS[current].has(state)) {
       throw new Error(`Store 布局转换目标状态跳转不合法: ${current} -> ${state}`);
     }
-    this.data.targets[index].state = state;
-    await this.save();
+    const next = structuredClone(this.data);
+    next.targets[index].state = state;
+    await this.persist(
+      next,
+      'target',
+      `${index}:${this.data.targets[index].platform}:${current}->${state}`
+    );
   }
 
   async setOutput(newEntry: StoreEntry, newLibrary: LibraryInfo): Promise<void> {
-    this.data.newEntry = structuredClone(newEntry);
-    this.data.newLibrary = structuredClone(newLibrary);
-    await this.save();
+    const next = structuredClone(this.data);
+    next.newEntry = structuredClone(newEntry);
+    next.newLibrary = structuredClone(newLibrary);
+    await this.persist(next, 'registry-snapshot', newEntry.platform);
   }
 
   async complete(): Promise<void> {
-    await fs.unlink(this.filePath).catch((err: NodeJS.ErrnoException) => {
-      if (err.code !== 'ENOENT') throw err;
-    });
-    const remaining = await fs.readdir(path.dirname(this.filePath)).catch(() => []);
-    if (remaining.length === 0) await fs.rmdir(path.dirname(this.filePath)).catch(() => {});
+    debugResultSafely(
+      `[store-layout-conversion-journal] 状态删除开始: journal=platform-to-general, ` +
+        `transaction=${this.data.id}, operation=complete, file=${this.filePath}, ` +
+        `from=${this.data.phase}, to=completed, target=none, repositoryResult=pending, ` +
+        `memoryState=${this.data.phase}, finalAction=remove-journal`,
+      `platform-to-general-complete-start:${this.data.id}`
+    );
+    try {
+      await journalFileRepository.remove(this.filePath, { removeEmptyDirectory: true });
+    } catch (err) {
+      warnResultSafely(
+        `[store-layout-conversion-journal] 状态删除失败: journal=platform-to-general, ` +
+          `transaction=${this.data.id}, operation=complete, file=${this.filePath}, ` +
+          `from=${this.data.phase}, to=completed, target=none, repositoryResult=failed, ` +
+          `memoryState=${this.data.phase}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+          `message=${(err as Error).message}, finalAction=keep-file-and-memory`,
+        `platform-to-general-complete-failed:${this.data.id}`
+      );
+      throw err;
+    }
+    debugResultSafely(
+      `[store-layout-conversion-journal] 状态删除完成: journal=platform-to-general, ` +
+        `transaction=${this.data.id}, operation=complete, file=${this.filePath}, ` +
+        `from=${this.data.phase}, to=completed, target=none, repositoryResult=removed, ` +
+        `memoryState=${this.data.phase}, finalAction=continue`,
+      `platform-to-general-complete-finished:${this.data.id}`
+    );
   }
 
-  private async save(): Promise<void> {
-    this.data.updatedAt = Date.now();
-    if (!validate(this.data)) throw new Error(`Store 布局转换事务状态无效: ${this.data.id}`);
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    await writeTextFileAtomic(this.filePath, JSON.stringify(this.data, null, 2));
+  private async persist(
+    nextData: StoreLayoutConversionJournalData,
+    operation: string,
+    target = 'none',
+    from: string = this.data.phase
+  ): Promise<void> {
+    const next = structuredClone(nextData);
+    next.updatedAt = Date.now();
+    if (!validate(next)) throw new Error(`Store 布局转换事务状态无效: ${next.id}`);
+    debugResultSafely(
+      `[store-layout-conversion-journal] 状态写入开始: journal=platform-to-general, ` +
+        `transaction=${next.id}, operation=${operation}, file=${this.filePath}, ` +
+        `from=${from}, to=${next.phase}, target=${target}, repositoryResult=pending, ` +
+        `memoryState=${this.data.phase}, finalAction=write-atomic`,
+      `platform-to-general-persist-start:${next.id}:${operation}`
+    );
+    try {
+      await journalFileRepository.writeJson(this.filePath, next);
+    } catch (err) {
+      warnResultSafely(
+        `[store-layout-conversion-journal] 状态写入失败: journal=platform-to-general, ` +
+          `transaction=${next.id}, operation=${operation}, file=${this.filePath}, ` +
+          `from=${from}, to=${next.phase}, target=${target}, repositoryResult=failed, ` +
+          `memoryState=${this.data.phase}, code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
+          `message=${(err as Error).message}, finalAction=keep-file-and-memory`,
+        `platform-to-general-persist-failed:${next.id}:${operation}`
+      );
+      throw err;
+    }
+    this.data = next;
+    debugResultSafely(
+      `[store-layout-conversion-journal] 状态写入完成: journal=platform-to-general, ` +
+        `transaction=${next.id}, operation=${operation}, file=${this.filePath}, ` +
+        `from=${from}, to=${next.phase}, target=${target}, repositoryResult=persisted, ` +
+        `memoryState=${this.data.phase}, finalAction=continue`,
+      `platform-to-general-persist-finished:${next.id}:${operation}`
+    );
   }
 }
