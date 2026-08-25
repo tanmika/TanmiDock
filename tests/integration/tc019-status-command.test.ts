@@ -117,15 +117,8 @@ async function runStatusAndGetJson(
   const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
     await runCommand('status', { json: true, all }, env, projectPath ?? env.projectDir);
-    // 获取最后一次 JSON 输出
-    const calls = spy.mock.calls;
-    for (let i = calls.length - 1; i >= 0; i--) {
-      const output = calls[i][0];
-      if (typeof output === 'string' && output.startsWith('{')) {
-        return JSON.parse(output);
-      }
-    }
-    throw new Error('No JSON output found');
+    expect(spy).toHaveBeenCalledTimes(1);
+    return JSON.parse(String(spy.mock.calls[0][0]));
   } finally {
     spy.mockRestore();
   }
@@ -353,6 +346,29 @@ describe('TC-019: status 命令测试', () => {
       expect(Object.values(jsonOutput.space.projectReports)[0].total.bytes).toBeGreaterThan(0);
       expect(Object.values(jsonOutput.space.projectReports)[0].total.basis).toBe('recorded');
       expect(jsonOutput.space.sharing.saved.basis).toBe('estimated');
+    });
+
+    it('should keep single-project and all-project JSON clean when debug logging is enabled', async () => {
+      env = await createTestEnv();
+      await createLinkedProject(
+        env,
+        [{ libName: 'libStatusDebugJson', commit: 'statusdebugjson1', platforms: ['macOS'] }],
+        ['macOS']
+      );
+      const originalDebug = process.env.DEBUG;
+      process.env.DEBUG = '1';
+      try {
+        await expect(runStatusAndGetJson(env)).resolves.toMatchObject({
+          dependencies: { total: 1, linked: 1 },
+        });
+        await expect(runStatusAndGetJson(env, undefined, true)).resolves.toMatchObject({
+          projects: expect.any(Array),
+          space: expect.any(Object),
+        });
+      } finally {
+        if (originalDebug === undefined) delete process.env.DEBUG;
+        else process.env.DEBUG = originalDebug;
+      }
     });
   });
 

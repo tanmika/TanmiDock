@@ -191,8 +191,8 @@ flowchart TD
 | 4 | 拆分 Store 变更协调与操作处理 | 完成 | 主代理、`phase4_test_structure` | `phase4_final_quality_review`、`phase4_replacement_regression_review` | 通过 |
 | 5 | 拆分 `link`、`check`、`migrate` 应用协调 | 完成 | `phase5_link_investigation`、`phase5_check_investigation`、主代理 | `phase5_planning_cancel_final`、`phase5_store_git_final` 及交叉复核 | 通过 |
 | 6 | 拆分 CodePac 客户端与下载执行 | 完成 | `stage6_codepac_download_review`、`stage6_git_features_review`、`stage6_architecture_scope_review`、主代理 | `stage6_batch1_review`、`stage6_batch2_review`、`stage6_batch4_review`、`stage6_batch5_review`、`stage6_batch6_review` | 六批通过 |
-| 7 | 整理日志基础能力、类型和测试接口 | 执行中 | `stage7_logging_context_v2`、`stage7_batch1_repo`、主代理 | `stage7_batch1_review`、`stage7_batch2_final_review` | 前三批通过 |
-| 8 | 完整回归与最终架构复核 | 未开始 | 待分配 | 待执行 | 待执行 |
+| 7 | 整理日志基础能力、类型和测试接口 | 完成 | `stage7_logging_context_v2`、`stage7_batch1_repo`、主代理 | `stage7_batch1_review`、`stage7_batch2_final_review`、`stage7_final_review` | 六批通过 |
+| 8 | 完整回归与最终架构复核 | 执行中 | 三项独立复核、主代理 | 执行中 | 执行中 |
 
 ## 九、阶段一：事务错误传播与失败提交条件
 
@@ -1567,6 +1567,50 @@ sequenceDiagram
 - 本阶段保留 `LibraryInfo`、Registry `libraries` 字段、Store 日志快照和 `StoreImportService`
   生产入口；只移除仅供测试使用的命令导出与 `storeImportContentsEqual` 门面重新导出。
 
+### 阶段八：完整回归与最终架构复核
+
+#### 12.22 验证范围与优先级
+
+阶段八先验证、后判断，不预设新的结构调整。发现问题时只修改问题所属模块、对应日志和测试，
+不得以最终复核名义扩大到版本、配置格式、Store 布局或已经确认保留的发布能力。
+
+- P0：命令依赖图一致性；项目事务、Registry 与 Store 的失败恢复；只读命令不产生磁盘写入；
+  Store 双向布局转换及中断恢复；损坏日志停止恢复；完整测试、构建和代码检查。
+- P1：`link`、`check`、`migrate`、`status`、`reset`、`unlink`、`unavailable`、`clean` 和
+  `calibrate` 的应用层与核心层边界；JSON 输出完整性；日志能否单独判断输入、阶段、跨模块返回、
+  状态写入和最终结果。
+- P2：重复实现、遗留测试接口、未完成标记、循环依赖、无生产调用方导出、文档状态与源码不一致。
+
+#### 12.23 验证用例
+
+1. 正常业务链：使用现有集成测试覆盖多平台、General、嵌套 action、版本升级、状态、解除链接、
+   重置、清理、校准、检查修复和 Store 迁移，结果与当前业务规则一致。
+2. 事务失败链：分别验证事务开始前失败、项目目录修改中失败、Registry 保存失败、Store 登记变化后
+   失败和提交后清理失败；项目目录、Registry、Store 和持久日志状态与各自提交边界一致。
+3. 恢复链：验证项目事务、四类 Store 事务、空间清理和迁移日志的损坏、权限、身份变化、中断恢复和
+   重复恢复；现场保留与停止条件符合各状态机。
+4. 只读链：验证 `dashboard`、`status`、`check` 只读模式和预演模式不会触发迁移、恢复或 Registry
+   保存；待迁移配置和待恢复日志通过结构化结果展示。
+5. 输出链：验证 `check --json` 与 `status --json` 的标准输出均为单一完整 JSON；调试日志、进度和
+   普通并发任务不污染结果，标准错误继续表达异常。
+6. 下载与发布保护：验证 Git 轻量下载开关、三项 action 下载参数、配置迁移和公开命令入口完整；
+   软件包版本、配置版本、README、CHANGELOG 和 `.gitignore` 保持不变。
+7. 静态架构：检查命令间依赖、核心到命令的反向依赖、循环依赖、测试专用导出、未完成标记和无调用方
+   包装；发现项按高、中、低等级记录，不以格式偏好作为问题。
+
+#### 12.24 验收步骤
+
+1. 保存提交 `aec3277` 的工作区状态、版本字段和发布保护文件清单；四份本地未跟踪资料继续保留。
+2. 三个独立代理分别检查应用与依赖关系、事务与恢复、日志与测试完整性，主代理逐项复核证据。
+3. 运行 P0 专项测试和命令交叉测试；发现失败时先确认测试是否真实覆盖生产入口，再判断源码问题。
+4. 对确认的问题补充运行时日志和回归测试，再在所属模块完成结构化修正；每项修正复核范围是否扩大或不足。
+5. 运行完整测试、TypeScript 构建、全项目 ESLint 和 `git diff --check`。
+6. 逐项核对版本、配置迁移、命令入口、README、CHANGELOG、`.gitignore`、Git 轻量下载和四份本地资料。
+7. 独立代理完成最终复核后记录高、中、低等级问题数量；全部阻断问题解决后才能把阶段八标记为完成。
+
+验证只使用临时测试目录和测试替身；清理范围限于测试自身创建的临时内容，不操作真实 Store、真实项目
+或全局安装。
+
 ## 十三、代理交付要求
 
 每个实施代理必须提交以下内容：
@@ -2299,7 +2343,7 @@ sequenceDiagram
 - 第六批验证：事务、Store Journal 状态一致性、Store Journal 可观察性和真实事务恢复专项 4 个测试文件共 100 项通过。最终完整测试为 108 个测试文件、1803 项通过、2 项按设计跳过；TypeScript 构建、全项目 ESLint 和 `git diff --check` 通过。四个 `ForTest` 接口保持删除，链接命令没有恢复核心辅助转发，Store 导入门面没有恢复 `storeImportContentsEqual` 导出。
 - 阶段七最终独立复核：高等级问题 0 项、中等级问题 0 项、低等级问题 0 项，没有发现修改范围扩大或不足。复核确认共享文件仓库与七类业务日志状态机边界清晰，项目事务实例队列能够同时保证操作编号、文件动作和持久快照顺序，新增安全日志不会引入持久状态、兼容分支或恢复流程。阶段七关联专项共 11 个测试文件、346 项通过。
 - 阶段七发布保护核对：软件包版本保持 `1.1.0-beta`，配置版本保持 `1.2.0`；配置迁移、README、CHANGELOG、`.gitignore`、`gitLightweightDownload` 的配置与命令入口以及四份本地资料保持原状。
-- 阶段八状态：未开始。阶段七完成并通过独立复核后才能进入。
+- 阶段八状态：执行中。验证范围、优先级、用例和验收步骤已经确认；应用依赖关系、事务恢复、日志与测试三项独立复核并行进行。
 - 每阶段进入实施时追加独立记录，禁止一次性标记完成。
 
 ## 十五、最终验收

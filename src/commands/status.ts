@@ -25,7 +25,19 @@ import { getBaseKeyForCodepac, shrinkHome } from '../core/platform.js';
 import { formatSize } from '../utils/disk.js';
 import { SpaceService } from '../core/space/service.js';
 import type { StoreSpaceSnapshot } from '../core/space/types.js';
-import { info, warn, success, hint, blank, separator, title, colorize, debug, tree as printTree } from '../utils/logger.js';
+import {
+  info,
+  warn,
+  success,
+  hint,
+  blank,
+  separator,
+  title,
+  colorize,
+  debug,
+  tree as printTree,
+  withStdoutLogsSuppressed,
+} from '../utils/logger.js';
 import { selectWithCancel, PROMPT_CANCELLED } from '../utils/prompt.js';
 import { findSubmoduleConfigs } from '../utils/git.js';
 import type { TreeItem } from '../utils/logger.js';
@@ -172,6 +184,15 @@ async function interactiveStatus(): Promise<void> {
  * 显示单个项目状态
  */
 export async function showStatus(projectPath: string, options: StatusOptions): Promise<void> {
+  if (options.json) {
+    await withStdoutLogsSuppressed(() => showStatusInternal(projectPath, options));
+    return;
+  }
+  await showStatusInternal(projectPath, options);
+}
+
+/** 状态计算保持单一实现，外层只负责机器可读输出的日志隔离。 */
+async function showStatusInternal(projectPath: string, options: StatusOptions): Promise<void> {
   const {
     absolutePath,
     normalizedPath,
@@ -465,6 +486,19 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
  * 显示所有项目
  */
 export async function showAllProjects(options: StatusOptions): Promise<void> {
+  if (options.json) {
+    await withStdoutLogsSuppressed(() => showAllProjectsInternal(options));
+    return;
+  }
+  await showAllProjectsInternal(options);
+}
+
+/** 全项目状态与空间计算保持单一实现，JSON 模式由公开入口建立输出上下文。 */
+async function showAllProjectsInternal(options: StatusOptions): Promise<void> {
+  debug(
+    `[status] 全项目状态请求: format=${options.json ? 'json' : options.tree ? 'tree' : 'text'}, ` +
+      `tree=${options.tree ?? false}`
+  );
   const registry = await openRegistryReadOnly({ command: 'status-all-projects' });
 
   const projects = registry.listProjects();
@@ -480,6 +514,11 @@ export async function showAllProjects(options: StatusOptions): Promise<void> {
   const sharingReport = spaceService.getSharingReport(spaceSnapshot);
 
   if (options.json) {
+    debug(
+      `[status] 全项目状态输出完成: format=json, projects=${projects.length}, ` +
+        `libraries=${libraries.length}, snapshot=${spaceSnapshot.id}, ` +
+        `physical=${spaceSnapshot.totals.physical.bytes}, registered=${spaceSnapshot.totals.registered.bytes}`
+    );
     console.log(JSON.stringify({
       projects,
       libraries,
