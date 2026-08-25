@@ -3,7 +3,11 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type RegistryManager from '../../src/core/registry.js';
-import { CleanupExecutionError, CleanupExecutor } from '../../src/core/space/cleanup-executor.js';
+import {
+  CleanupExecutionError,
+  CleanupExecutor,
+  CleanupStoreOwnershipError,
+} from '../../src/core/space/cleanup-executor.js';
 import { CleanupJournal } from '../../src/core/space/cleanup-journal.js';
 import { createSpaceAmount } from '../../src/core/space/types.js';
 import type { CleanupPlan } from '../../src/core/space/types.js';
@@ -134,6 +138,70 @@ afterEach(async () => {
 });
 
 describe('CleanupExecutor', () => {
+  it('清理日志属于其他 Store 且仍有未完成组时在写入前停止', async () => {
+    const root = await createRoot();
+    const recordedStorePath = path.join(root, 'recorded-store');
+    const currentStorePath = path.join(root, 'current-store');
+    const targetPath = path.join(recordedStorePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.mkdir(currentStorePath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'content.bin'), 'content');
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey);
+    const plan = createPlan(recordedStorePath, targetPath, storeKey, libraryKey);
+    await new CleanupExecutor(registry, recordedStorePath, { journalDir }).prepare(plan);
+
+    const thrown = await new CleanupExecutor(
+      registry,
+      currentStorePath,
+      { journalDir }
+    ).recoverPending().catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(CleanupStoreOwnershipError);
+    expect((thrown as CleanupStoreOwnershipError).ownership).toEqual({
+      planId: plan.id,
+      recordedStorePath,
+      currentStorePath,
+      groups: [{ index: 0, state: 'prepared', targetPath }],
+    });
+    expect(state.stores.has(storeKey)).toBe(true);
+    expect(state.libraries.has(libraryKey)).toBe(true);
+    expect(state.save).not.toHaveBeenCalled();
+    await expect(fs.access(targetPath)).resolves.toBeUndefined();
+    expect(await fs.readdir(journalDir)).toEqual([`${plan.id}.json`]);
+  });
+
+  it('清理日志属于其他 Store 且全部组已终止时只结束日志', async () => {
+    const root = await createRoot();
+    const recordedStorePath = path.join(root, 'recorded-store');
+    const currentStorePath = path.join(root, 'current-store');
+    const targetPath = path.join(recordedStorePath, 'mylib', 'abc123');
+    const journalDir = path.join(root, 'journals');
+    await fs.mkdir(recordedStorePath, { recursive: true });
+    await fs.mkdir(currentStorePath, { recursive: true });
+    const storeKey = 'mylib:abc123:macOS';
+    const libraryKey = 'mylib:abc123';
+    const { registry, state } = createRegistry(storeKey, libraryKey);
+    const plan = createPlan(recordedStorePath, targetPath, storeKey, libraryKey);
+    const prepared = await new CleanupExecutor(
+      registry,
+      recordedStorePath,
+      { journalDir }
+    ).prepare(plan);
+    await prepared.journal.updateGroup(0, 'failed', '历史操作已经终止');
+
+    await expect(new CleanupExecutor(
+      registry,
+      currentStorePath,
+      { journalDir }
+    ).recoverPending()).resolves.toBe(0);
+
+    expect(state.save).not.toHaveBeenCalled();
+    expect(await fs.readdir(journalDir).catch(() => [])).toEqual([]);
+  });
+
   it('整份计划预检返回第二个失败组的真实编号', async () => {
     const root = await createRoot();
     const storePath = path.join(root, 'store');

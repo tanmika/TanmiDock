@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { StoreRecoveryCoordinator } from '../../src/core/store-recovery-coordinator.js';
+import {
+  StoreRecoveryCoordinator,
+  StoreRecoveryCoordinatorError,
+} from '../../src/core/store-recovery-coordinator.js';
 
 interface FakeInspection {
   journals: Array<{ getData(): { id: string; phase: string } }>;
@@ -172,7 +175,14 @@ describe('StoreRecoveryCoordinator', () => {
       ordinaryImport as never
     );
 
-    await expect(coordinator.recoverPending()).rejects.toThrow('g2p recovery failed');
+    const thrown = await coordinator.recoverPending().catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(StoreRecoveryCoordinatorError);
+    expect((thrown as StoreRecoveryCoordinatorError).message).toBe('g2p recovery failed');
+    expect((thrown as StoreRecoveryCoordinatorError).progress).toEqual({
+      failedType: 'generalToPlatform',
+      recoveredStoreChanges: 1,
+    });
 
     expect(platformToGeneral.recoverPending).toHaveBeenCalledOnce();
     expect(generalToPlatform.recoverPending).toHaveBeenCalledOnce();

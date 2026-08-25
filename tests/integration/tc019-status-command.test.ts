@@ -23,6 +23,9 @@ import {
   type TestEnv,
 } from './setup.js';
 import { isSymlink } from '../../src/core/linker.js';
+import { StatusCollectionService } from '../../src/core/status-collection-service.js';
+import { createStatusCommand } from '../../src/commands/status.js';
+import { EXIT_CODES } from '../../src/utils/exit-codes.js';
 
 /**
  * 创建测试项目配置文件
@@ -124,6 +127,54 @@ async function runStatusAndGetJson(
   }
 }
 
+async function runStatusCommandEntry(
+  env: TestEnv,
+  args: string[]
+): Promise<{ stdout: string[]; stderr: string[]; exitCode: number | undefined }> {
+  process.env.TANMI_DOCK_HOME = env.homeDir;
+  const { resetRegistry } = await import('../../src/core/registry.js');
+  resetRegistry();
+
+  const previousExitCode = process.exitCode;
+  process.exitCode = undefined;
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const stdoutSpy = vi.spyOn(console, 'log').mockImplementation((value?: unknown) => {
+    stdout.push(String(value ?? ''));
+  });
+  const stderrSpy = vi.spyOn(console, 'error').mockImplementation((value?: unknown) => {
+    stderr.push(String(value ?? ''));
+  });
+
+  try {
+    await createStatusCommand().parseAsync(['node', 'td', ...args]);
+    return { stdout, stderr, exitCode: process.exitCode };
+  } finally {
+    stdoutSpy.mockRestore();
+    stderrSpy.mockRestore();
+    process.exitCode = previousExitCode;
+  }
+}
+
+async function replaceWithLegacyConfig(env: TestEnv): Promise<{
+  configPath: string;
+  content: string;
+  mtimeMs: number;
+}> {
+  const configPath = path.join(env.homeDir, 'config.json');
+  const cfg = JSON.parse(await fs.readFile(configPath, 'utf-8')) as Record<string, unknown>;
+  cfg.version = '1.1.0';
+  delete cfg.gitLightweightDownload;
+  await fs.writeFile(configPath, JSON.stringify(cfg, null, 2), 'utf-8');
+  const fixedTime = new Date('2001-02-03T04:05:06.000Z');
+  await fs.utimes(configPath, fixedTime, fixedTime);
+  return {
+    configPath,
+    content: await fs.readFile(configPath, 'utf-8'),
+    mtimeMs: (await fs.stat(configPath)).mtimeMs,
+  };
+}
+
 describe('TC-019: status 命令测试', () => {
   let env: TestEnv | null = null;
 
@@ -132,6 +183,178 @@ describe('TC-019: status 命令测试', () => {
       await env.cleanup();
       env = null;
     }
+  });
+
+  describe('S-4.0: 核心只读状态收集', () => {
+    it('单项目与全项目通过同一核心服务返回完整展示数据', async () => {
+      env = await createTestEnv();
+      await createLinkedProject(
+        env,
+        [
+          {
+            libName: 'libStatusCollection',
+            commit: 'statuscollection1',
+            platforms: ['macOS'],
+          },
+        ],
+        ['macOS']
+      );
+      const service = new StatusCollectionService();
+
+      const project = await service.collectProject(env.projectDir);
+      const all = await service.collectAllProjects();
+
+      expect(project).toMatchObject({
+        absolutePath: env.projectDir,
+        normalizedPath: env.projectDir,
+        dependencies: { total: 1, linked: 1, broken: 0, unlinked: 0 },
+        diagnostics: [],
+      });
+      expect(project.configPath).toBe(
+        path.join(env.projectDir, '3rdparty', 'codepac-dep.json')
+      );
+      expect(all.projects).toHaveLength(1);
+      expect(all.items).toEqual([
+        expect.objectContaining({
+          projectHash: hashPath(env.projectDir),
+          pathExists: true,
+          report: expect.objectContaining({ total: expect.any(Object) }),
+        }),
+      ]);
+      expect(all.projectReports[hashPath(env.projectDir)]).toBe(all.items[0].report);
+      expect(all.projectPathsByHash[hashPath(env.projectDir)]).toBe(env.projectDir);
+      expect(all.snapshot.id).toEqual(expect.any(String));
+    });
+
+    it('名称中间包含 @ 的结构化通用规则保持唯一身份和完整业务字段', async () => {
+      env = await createTestEnv();
+      await createProjectConfig(env, [
+        { libName: 'foo@bar', commit: 'named-status-commit' },
+      ]);
+      const registry = await loadRegistry(env);
+      registry.manualUnavailableRules = [{ libName: 'foo@bar', platforms: ['wasm'] }];
+      await saveRegistry(env, registry);
+      const { resetRegistry } = await import('../../src/core/registry.js');
+      resetRegistry();
+
+      const status = await new StatusCollectionService().collectProject(env.projectDir);
+
+      expect(status.manualRules).toEqual([
+        {
+          key: '["foo@bar",null]',
+          libName: 'foo@bar',
+          platforms: ['wasm'],
+        },
+      ]);
+    });
+
+    it('全项目状态在登记目录访问失败时停止并记录文件系统返回', async () => {
+      env = await createTestEnv();
+      await createLinkedProject(
+        env,
+        [{ libName: 'libStatusAccessFailure', commit: 'status-access', platforms: ['macOS'] }],
+        ['macOS']
+      );
+      const originalAccess = fs.access.bind(fs);
+      const accessError = Object.assign(new Error('permission denied'), {
+        code: 'EACCES',
+        errno: -13,
+        syscall: 'access',
+      });
+      const accessSpy = vi.spyOn(fs, 'access').mockImplementation(async (targetPath, mode) => {
+        if (String(targetPath) === env!.projectDir) throw accessError;
+        return originalAccess(targetPath, mode);
+      });
+      const logger = await import('../../src/utils/logger.js');
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+
+      try {
+        const thrown = await new StatusCollectionService()
+          .collectAllProjects()
+          .catch((error: unknown) => error);
+
+        expect(thrown).toBeInstanceOf(Error);
+        expect(thrown).toMatchObject({ kind: 'filesystem' });
+        expect((thrown as Error).message).toContain('无法访问目录');
+        expect(debugSpy).toHaveBeenCalledWith(
+          expect.stringContaining('stage=inspect-registered-project')
+        );
+        expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining('code=EACCES'));
+      } finally {
+        accessSpy.mockRestore();
+        debugSpy.mockRestore();
+      }
+    });
+
+    it('依赖目录读取失败时停止并记录检查环节', async () => {
+      env = await createTestEnv();
+      const libName = 'libStatusReadFailure';
+      const localPath = path.join(env.projectDir, '3rdparty', libName);
+      await createProjectConfig(env, [{ libName, commit: 'status-read-failure' }]);
+      await fs.mkdir(localPath, { recursive: true });
+      const originalReaddir = fs.readdir.bind(fs);
+      const readError = Object.assign(new Error('operation not permitted'), {
+        code: 'EPERM',
+        errno: -1,
+        syscall: 'scandir',
+      });
+      const readdirSpy = vi.spyOn(fs, 'readdir').mockImplementation(async (targetPath, options) => {
+        if (String(targetPath) === localPath) throw readError;
+        return originalReaddir(targetPath, options as never);
+      });
+      const logger = await import('../../src/utils/logger.js');
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+
+      try {
+        const thrown = await new StatusCollectionService()
+          .collectProject(env.projectDir)
+          .catch((error: unknown) => error);
+
+        expect(thrown).toBeInstanceOf(Error);
+        expect(thrown).toMatchObject({ kind: 'filesystem' });
+        expect((thrown as Error).message).toContain('无法检查依赖目录');
+        expect(debugSpy).toHaveBeenCalledWith(
+          expect.stringContaining('链接状态检查失败')
+        );
+        expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining('code=EPERM'));
+      } finally {
+        readdirSpy.mockRestore();
+        debugSpy.mockRestore();
+      }
+    });
+
+    it('依赖检查中的普通程序异常返回内部错误而非文件系统错误', async () => {
+      env = await createTestEnv();
+      const libName = 'libStatusProgramFailure';
+      const localPath = path.join(env.projectDir, '3rdparty', libName);
+      await createProjectConfig(env, [{ libName, commit: 'status-program-failure' }]);
+      await fs.mkdir(localPath, { recursive: true });
+      const originalReaddir = fs.readdir.bind(fs);
+      const programError = Object.assign(
+        new TypeError('unexpected status classifier failure'),
+        { code: 'ERR_INVALID_ARG_TYPE' }
+      );
+      const readdirSpy = vi.spyOn(fs, 'readdir').mockImplementation(async (targetPath, options) => {
+        if (String(targetPath) === localPath) throw programError;
+        return originalReaddir(targetPath, options as never);
+      });
+
+      try {
+        const serviceError = await new StatusCollectionService()
+          .collectProject(env.projectDir)
+          .catch((error: unknown) => error);
+        expect(serviceError).toMatchObject({ kind: 'internal' });
+
+        const commandResult = await runStatusCommandEntry(env, [env.projectDir, '--json']);
+        expect(commandResult.stdout).toEqual([]);
+        expect(commandResult.stderr).toEqual([
+          expect.stringContaining('unexpected status classifier failure'),
+        ]);
+        expect(commandResult.exitCode).toBe(EXIT_CODES.SOFTWARE);
+      } finally {
+        readdirSpy.mockRestore();
+      }
+    });
   });
 
   describe('S-4.1.1: 已链接项目的状态显示', () => {
@@ -230,7 +453,7 @@ describe('TC-019: status 命令测试', () => {
       };
 
       expect(jsonOutput.manualUnavailableRules).toEqual([
-        { key: libName, libName, platforms: ['wasm'] },
+        { key: JSON.stringify([libName, null]), libName, platforms: ['wasm'] },
       ]);
     });
   });
@@ -684,6 +907,123 @@ describe('TC-019: status 命令测试', () => {
   });
 
   describe('S-4.3: 边界情况', () => {
+    it('正式单项目入口读取旧版手动规则时保持 Registry 文件不变', async () => {
+      env = await createTestEnv();
+      const libName = 'libStatusLegacyManualRule';
+      await createProjectConfig(env, [{ libName, commit: 'statuslegacymanual' }]);
+      const registry = await loadRegistry(env);
+      registry.manualUnavailablePlatforms = { [libName]: ['wasm'] };
+      await saveRegistry(env, registry);
+      const registryPath = path.join(env.homeDir, 'registry.json');
+      const fixedTime = new Date('2002-03-04T05:06:07.000Z');
+      await fs.utimes(registryPath, fixedTime, fixedTime);
+      const beforeContent = await fs.readFile(registryPath, 'utf-8');
+      const beforeMtime = (await fs.stat(registryPath)).mtimeMs;
+
+      const result = await runStatusCommandEntry(env, [env.projectDir, '--json']);
+
+      expect(result.exitCode).toBeUndefined();
+      expect(result.stderr).toEqual([]);
+      expect(JSON.parse(result.stdout[0])).toMatchObject({
+        manualUnavailableRules: [
+          {
+            key: JSON.stringify([libName, null]),
+            libName,
+            platforms: ['wasm'],
+          },
+        ],
+      });
+      expect(await fs.readFile(registryPath, 'utf-8')).toBe(beforeContent);
+      expect((await fs.stat(registryPath)).mtimeMs).toBe(beforeMtime);
+    });
+
+    it('正式单项目入口读取旧配置时保持配置文件不变', async () => {
+      env = await createTestEnv();
+      await createProjectConfig(env, [
+        { libName: 'libStatusLegacyProject', commit: 'statuslegacyproject' },
+      ]);
+      const before = await replaceWithLegacyConfig(env);
+
+      const result = await runStatusCommandEntry(env, [env.projectDir, '--json']);
+
+      expect(result.exitCode).toBeUndefined();
+      expect(result.stderr).toEqual([]);
+      expect(result.stdout).toHaveLength(1);
+      expect(JSON.parse(result.stdout[0])).toMatchObject({
+        project: env.projectDir,
+        dependencies: { total: 1 },
+      });
+      expect(await fs.readFile(before.configPath, 'utf-8')).toBe(before.content);
+      expect((await fs.stat(before.configPath)).mtimeMs).toBe(before.mtimeMs);
+    });
+
+    it('正式全项目入口读取旧配置时保持配置文件不变', async () => {
+      env = await createTestEnv();
+      const before = await replaceWithLegacyConfig(env);
+
+      const result = await runStatusCommandEntry(env, ['--all', '--json']);
+
+      expect(result.exitCode).toBeUndefined();
+      expect(result.stderr).toEqual([]);
+      expect(result.stdout).toHaveLength(1);
+      expect(JSON.parse(result.stdout[0])).toMatchObject({
+        projects: [],
+        libraries: [],
+        space: expect.any(Object),
+      });
+      expect(await fs.readFile(before.configPath, 'utf-8')).toBe(before.content);
+      expect((await fs.stat(before.configPath)).mtimeMs).toBe(before.mtimeMs);
+    });
+
+    it('正式 JSON 入口在调试日志开启时仍只输出一个 JSON 文档', async () => {
+      env = await createTestEnv();
+      await createProjectConfig(env, [
+        { libName: 'libStatusEntryDebug', commit: 'statusentrydebug' },
+      ]);
+      const previousDebug = process.env.DEBUG;
+      process.env.DEBUG = '1';
+      try {
+        const projectResult = await runStatusCommandEntry(env, [env.projectDir, '--json']);
+        const allResult = await runStatusCommandEntry(env, ['--all', '--json']);
+
+        expect(projectResult.stdout).toHaveLength(1);
+        expect(() => JSON.parse(projectResult.stdout[0])).not.toThrow();
+        expect(allResult.stdout).toHaveLength(1);
+        expect(() => JSON.parse(allResult.stdout[0])).not.toThrow();
+      } finally {
+        if (previousDebug === undefined) delete process.env.DEBUG;
+        else process.env.DEBUG = previousDebug;
+      }
+    });
+
+    it('正式入口在项目路径无效时输出错误并设置输入退出码', async () => {
+      env = await createTestEnv();
+      const missingPath = path.join(env.tempDir, 'missing-project');
+
+      const result = await runStatusCommandEntry(env, [missingPath, '--json']);
+
+      expect(result.stdout).toEqual([]);
+      expect(result.stderr).toEqual([expect.stringContaining(`路径不存在: ${missingPath}`)]);
+      expect(result.exitCode).toBe(EXIT_CODES.NOINPUT);
+    });
+
+    it('正式入口在 Store 配置缺失时输出错误并设置配置退出码', async () => {
+      env = await createTestEnv();
+      await fs.writeFile(
+        path.join(env.homeDir, 'config.json'),
+        JSON.stringify({ version: '1.2.0', initialized: true }, null, 2),
+        'utf-8'
+      );
+
+      const result = await runStatusCommandEntry(env, ['--all', '--json']);
+
+      expect(result.stdout).toEqual([]);
+      expect(result.stderr).toEqual([
+        expect.stringContaining('Store 路径未配置，请先运行 tanmi-dock init'),
+      ]);
+      expect(result.exitCode).toBe(EXIT_CODES.CONFIG);
+    });
+
     it('should handle project with no dependencies', async () => {
       env = await createTestEnv();
 

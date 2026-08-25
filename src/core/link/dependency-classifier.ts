@@ -11,6 +11,10 @@ import type RegistryManager from '../registry.js';
 import type { LinkScopePresentation, LinkStoreStage } from './types.js';
 import { classifyLinkStatus } from './project-coordinator.js';
 
+function formatVariableKeys(vars: Record<string, string> | undefined): string {
+  return Object.keys(vars ?? {}).sort().join(',') || 'none';
+}
+
 export interface RequestedPlatformStoreState {
   actualExisting: string[];
   registeredMissing: string[];
@@ -113,7 +117,7 @@ export class LinkDependencyClassifier {
     debug(
       `[link-classifier] 分类开始: config=${request.configPath}, store=${request.storePath}, ` +
         `dependencies=${request.dependencies.length}, platforms=${request.platforms.join(',') || 'none'}, ` +
-        `vars=${JSON.stringify(request.vars ?? {})}, repairStore=${request.repairStore}, ` +
+        `varKeys=${formatVariableKeys(request.vars)}, repairStore=${request.repairStore}, ` +
         `upgradeLegacy=${request.upgradeLegacy}, unverifiedLocalStrategy=${request.unverifiedLocalStrategy}`
     );
     try {
@@ -349,7 +353,7 @@ export class LinkDependencyClassifier {
         debug(
           `[link-classifier] 依赖分类失败: config=${configPath}, store=${storePath}, ` +
             `lib=${dependency.libName}, commit=${dependency.commit}, ` +
-            `requested=${platforms.join(',') || 'none'}, vars=${JSON.stringify(vars ?? {})}, ` +
+            `requested=${platforms.join(',') || 'none'}, varKeys=${formatVariableKeys(vars)}, ` +
             `error=${dependencyError instanceof Error ? dependencyError.message : String(dependencyError)}, ` +
             'action=propagate-and-stop'
         );

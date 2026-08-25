@@ -5,9 +5,13 @@ import * as store from '../store.js';
 import type RegistryManager from '../registry.js';
 import {
   openRegistryReadOnly,
-  prepareRegistryForWrite,
-  RegistryWritePreparationError,
 } from '../registry-lifecycle.js';
+import {
+  WriteRecoveryCoordinator,
+  WriteRecoveryCoordinatorError,
+  type WriteRecoveryPreparationOptions,
+  type WriteRecoveryPreparationResult,
+} from '../write-recovery-coordinator.js';
 import {
   findAllCodepacConfigs,
   getRelativeConfigPath,
@@ -168,7 +172,6 @@ export type LinkCoordinatorStage =
   | 'discover-submodules'
   | 'preflight-dependency-graph'
   | 'prepare-project-registration'
-  | 'recover-store-cleanup'
   | 'start-project-transaction'
   | 'execute-scopes'
   | 'cancel-scopes'
@@ -180,6 +183,8 @@ export interface LinkRegistryPreparationState {
   status: 'not-started' | 'read-only' | 'prepared' | 'failed';
   recoveredProjectTransactions: number | 'unknown';
   recoveredStoreChanges: number | 'unknown';
+  recoveredCleanupGroups: number | 'unknown';
+  recoveredStoreMigrations: number | 'unknown';
   migrationChanged: boolean | 'unknown';
 }
 
@@ -266,7 +271,9 @@ export interface LinkCoordinatorOperations {
   getStorePath: typeof store.getStorePath;
   listPendingTransactions: typeof Transaction.getPendingTransactions;
   openRegistryReadOnly: typeof openRegistryReadOnly;
-  prepareRegistryForWrite: typeof prepareRegistryForWrite;
+  prepareWriteRecovery(
+    options: WriteRecoveryPreparationOptions
+  ): Promise<WriteRecoveryPreparationResult>;
   discoverProjectConfigs: typeof findAllCodepacConfigs;
   discoverSubmodules: typeof findSubmoduleConfigs;
   stat(target: string): Promise<{ isDirectory(): boolean }>;
@@ -300,7 +307,7 @@ export const defaultLinkCoordinatorOperations: LinkCoordinatorOperations = {
   getStorePath: (...args) => store.getStorePath(...args),
   listPendingTransactions: () => Transaction.getPendingTransactions(),
   openRegistryReadOnly: (...args) => openRegistryReadOnly(...args),
-  prepareRegistryForWrite: (...args) => prepareRegistryForWrite(...args),
+  prepareWriteRecovery: (options) => new WriteRecoveryCoordinator().prepare(options),
   discoverProjectConfigs: (...args) => findAllCodepacConfigs(...args),
   discoverSubmodules: (...args) => findSubmoduleConfigs(...args),
   stat: (target) => fs.stat(target),
@@ -343,6 +350,8 @@ export class LinkCoordinator {
       status: 'not-started',
       recoveredProjectTransactions: 0,
       recoveredStoreChanges: 0,
+      recoveredCleanupGroups: 0,
+      recoveredStoreMigrations: 0,
       migrationChanged: false,
     };
     let projectRegistrationState: LinkProjectRegistrationState = 'not-started';
@@ -400,10 +409,15 @@ export class LinkCoordinator {
         storePath
       );
       registry = preparedRegistry.registry;
+      storePath = preparedRegistry.storePath;
       registryPreparation = preparedRegistry.preparation;
       if (
-        registryPreparation.recoveredStoreChanges !== 'unknown' &&
-        registryPreparation.recoveredStoreChanges > 0
+        (registryPreparation.recoveredStoreChanges !== 'unknown' &&
+          registryPreparation.recoveredStoreChanges > 0) ||
+        (registryPreparation.recoveredCleanupGroups !== 'unknown' &&
+          registryPreparation.recoveredCleanupGroups > 0) ||
+        (registryPreparation.recoveredStoreMigrations !== 'unknown' &&
+          registryPreparation.recoveredStoreMigrations > 0)
       ) {
         storeRegistryChanges = 'possible-persisted';
       }
@@ -516,17 +530,6 @@ export class LinkCoordinator {
         mainConfigPath
       );
       const projectHash = registry.hashPath(root.normalizedPath);
-
-      if (!options.dryRun) {
-        reportStage('recover-store-cleanup', 'recover-store-cleanup');
-        const recovered = await this.operations.createSpaceService(registry, storePath)
-          .createCleanupExecutor()
-          .recoverPending();
-        debug(
-          `[link-coordinator] Store 清理日志恢复完成: requestId=${request.requestId}, ` +
-            `project=${root.normalizedPath}, store=${storePath}, recovered=${recovered}`
-        );
-      }
 
       layoutCoordinator = this.operations.createLayoutCoordinator();
       let projectCoordinator: LinkProjectCoordinator | undefined;
@@ -862,12 +865,18 @@ export class LinkCoordinator {
       };
     } catch (error) {
       if (error instanceof LinkCoordinatorError) throw error;
-      if (error instanceof RegistryWritePreparationError) {
+      if (error instanceof WriteRecoveryCoordinatorError) {
         registryPreparation = this.registryPreparationAfterFailure(error);
         if (
           error.progress.stage === 'recover-store-changes' ||
+          error.progress.stage === 'recover-cleanup' ||
+          error.progress.stage === 'recover-store-migrations' ||
           (registryPreparation.recoveredStoreChanges !== 'unknown' &&
-            registryPreparation.recoveredStoreChanges > 0)
+            registryPreparation.recoveredStoreChanges > 0) ||
+          (registryPreparation.recoveredCleanupGroups !== 'unknown' &&
+            registryPreparation.recoveredCleanupGroups > 0) ||
+          (registryPreparation.recoveredStoreMigrations !== 'unknown' &&
+            registryPreparation.recoveredStoreMigrations > 0)
         ) {
           storeRegistryChanges = 'possible-persisted';
         }
@@ -977,6 +986,8 @@ export class LinkCoordinator {
           `registryPreparation=${registryPreparation.status}, ` +
           `recoveredProjectTransactions=${registryPreparation.recoveredProjectTransactions}, ` +
           `recoveredStoreChanges=${registryPreparation.recoveredStoreChanges}, ` +
+          `recoveredCleanupGroups=${registryPreparation.recoveredCleanupGroups}, ` +
+          `recoveredStoreMigrations=${registryPreparation.recoveredStoreMigrations}, ` +
           `migrationChanged=${registryPreparation.migrationChanged}, ` +
           `projectRegistration=${projectRegistrationState}, storeRegistryChanges=${storeRegistryChanges}, ` +
           `registryCommitRecovery=${registryCommitRecovery
@@ -1004,7 +1015,11 @@ export class LinkCoordinator {
     request: LinkCoordinatorRequest,
     projectRoot: string,
     storePath: string
-  ): Promise<{ registry: RegistryManager; preparation: LinkRegistryPreparationState }> {
+  ): Promise<{
+    registry: RegistryManager;
+    storePath: string;
+    preparation: LinkRegistryPreparationState;
+  }> {
     if (request.options.dryRun) {
       const pending = await this.operations.listPendingTransactions();
       debug(
@@ -1014,10 +1029,13 @@ export class LinkCoordinator {
       );
       return {
         registry: await this.operations.openRegistryReadOnly({ command: 'link-dry-run' }),
+        storePath,
         preparation: {
           status: 'read-only',
           recoveredProjectTransactions: 0,
           recoveredStoreChanges: 0,
+          recoveredCleanupGroups: 0,
+          recoveredStoreMigrations: 0,
           migrationChanged: false,
         },
       };
@@ -1025,9 +1043,8 @@ export class LinkCoordinator {
     let recoveryInProgress = false;
     let recoveryTransactionId = 'not-started';
     try {
-      const preparation = await this.operations.prepareRegistryForWrite({
+      const preparation = await this.operations.prepareWriteRecovery({
         command: 'link',
-        storeRoot: storePath,
         transactionRecovery: {
           onRecoveryStart: (transaction) => {
             recoveryInProgress = true;
@@ -1058,15 +1075,21 @@ export class LinkCoordinator {
         `[link-coordinator] Registry 写入准备完成: requestId=${request.requestId}, project=${projectRoot}, ` +
           `recoveredProjectTransactions=${preparation.recoveredProjectTransactions}, ` +
           `recoveredStoreChanges=${preparation.recoveredStoreChanges}, ` +
-          `registryMigrated=${preparation.migration.changed}`
+          `recoveredCleanupGroups=${preparation.recoveredCleanupGroups}, ` +
+          `recoveredStoreMigrations=${preparation.recoveredStoreMigrations}, ` +
+          `initialStore=${preparation.initialStorePath}, store=${preparation.storePath}, ` +
+          `registryMigrated=${preparation.registryMigration.changed}`
       );
       return {
         registry: preparation.registry,
+        storePath: preparation.storePath,
         preparation: {
           status: 'prepared',
           recoveredProjectTransactions: preparation.recoveredProjectTransactions,
           recoveredStoreChanges: preparation.recoveredStoreChanges,
-          migrationChanged: preparation.migration.changed,
+          recoveredCleanupGroups: preparation.recoveredCleanupGroups,
+          recoveredStoreMigrations: preparation.recoveredStoreMigrations,
+          migrationChanged: preparation.registryMigration.changed,
         },
       };
     } catch (error) {
@@ -1499,13 +1522,16 @@ export class LinkCoordinator {
   }
 
   private registryPreparationAfterFailure(
-    error: RegistryWritePreparationError
+    error: WriteRecoveryCoordinatorError
   ): LinkRegistryPreparationState {
     return {
       status: 'failed',
       recoveredProjectTransactions: error.progress.recoveredProjectTransactions ?? 'unknown',
       recoveredStoreChanges: error.progress.recoveredStoreChanges ?? 'unknown',
-      migrationChanged: error.progress.migrationState === 'not-started' ? false : 'unknown',
+      recoveredCleanupGroups: error.progress.recoveredCleanupGroups ?? 'unknown',
+      recoveredStoreMigrations: error.progress.recoveredStoreMigrations ?? 'unknown',
+      migrationChanged:
+        error.progress.stage === 'migrate-registry-history' ? 'unknown' : false,
     };
   }
 

@@ -230,6 +230,12 @@ export function formatSize(bytes: number): string {
   return `${size.toFixed(1)} ${units[i]}`;
 }
 
+/** 格式化可正可负的容量变化，零值保持无符号。 */
+export function formatSignedSize(bytes: number): string {
+  if (bytes === 0) return formatSize(0);
+  return `${bytes > 0 ? '+' : '-'}${formatSize(Math.abs(bytes))}`;
+}
+
 /**
  * 解析大小字符串为字节数
  */

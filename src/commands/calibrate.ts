@@ -3,11 +3,11 @@ import { ensureInitialized } from '../core/guard.js';
 import * as config from '../core/config.js';
 import {
   openRegistryReadOnly,
-  prepareRegistryForWrite,
 } from '../core/registry-lifecycle.js';
+import { WriteRecoveryCoordinator } from '../core/write-recovery-coordinator.js';
 import { SpaceService } from '../core/space/service.js';
 import type { SpaceCalibrationPlan } from '../core/space/types.js';
-import { formatSize } from '../utils/disk.js';
+import { formatSignedSize, formatSize } from '../utils/disk.js';
 import { withGlobalLock } from '../utils/global-lock.js';
 import {
   blank,
@@ -29,11 +29,6 @@ interface CalibrateOptions {
 }
 
 type UnregisteredChoice = 'keep' | 'delete-unreferenced';
-
-function formatSignedSize(bytes: number): string {
-  const sign = bytes > 0 ? '+' : bytes < 0 ? '-' : '';
-  return `${sign}${formatSize(Math.abs(bytes))}`;
-}
 
 function renderPlan(plan: SpaceCalibrationPlan, choice: UnregisteredChoice): void {
   title('空间校准检查:');
@@ -102,19 +97,17 @@ export async function calibrateStore(options: CalibrateOptions): Promise<void> {
     throw new Error('配置需要迁移；dry-run 不会修改配置，请先运行一次普通命令完成迁移');
   }
 
-  const registry = options.dryRun
-    ? await openRegistryReadOnly({ command: 'calibrate-dry-run' })
-    : (
-        await prepareRegistryForWrite({
-          command: 'calibrate',
-          storeRoot: cfg.storePath,
-        })
-      ).registry;
-  const service = new SpaceService(registry, cfg.storePath);
-  const cleanupExecutor = service.createCleanupExecutor();
+  const preparation = options.dryRun
+    ? undefined
+    : await new WriteRecoveryCoordinator().prepare({ command: 'calibrate' });
+  const storePath = preparation?.storePath ?? cfg.storePath;
+  const registry = preparation?.registry
+    ?? await openRegistryReadOnly({ command: 'calibrate-dry-run' });
+  const service = new SpaceService(registry, storePath);
   if (!options.dryRun) {
-    const recovered = await cleanupExecutor.recoverPending();
-    if (recovered > 0) info(`恢复了 ${recovered} 个中断清理记录`);
+    if (preparation && preparation.recoveredCleanupGroups > 0) {
+      info(`恢复了 ${preparation.recoveredCleanupGroups} 个中断清理记录`);
+    }
   } else {
     debug('[space] 校准 dry-run 跳过配置迁移、登记迁移、清理恢复和全局写锁');
   }

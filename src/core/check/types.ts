@@ -218,6 +218,7 @@ export interface RepairPreparationResult {
   recoveredProjectTransactions: number;
   recoveredStoreChanges: number;
   recoveredCleanupGroups: number;
+  recoveredStoreMigrations: number;
   registryMigrated: boolean;
 }
 
@@ -227,6 +228,7 @@ export interface RepairPreparationInterruption {
   recoveredProjectTransactions?: number;
   recoveredStoreChanges?: number;
   recoveredCleanupGroups?: number;
+  recoveredStoreMigrations?: number;
   registryMigrated?: boolean;
   registryState: 'unknown' | 'unchanged' | 'committed' | 'reloaded' | 'uncertain';
   cleanupExecution?: CleanupInterruptedExecution;

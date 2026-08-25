@@ -72,7 +72,16 @@ export interface Registry {
   projects: Record<string, ProjectInfo>;
   libraries: Record<string, LibraryInfo>; // 旧字段，兼容读取
   stores: Record<string, StoreEntry>; // 新字段，按平台存储
+  /** 旧版手动平台规则，读取后在首次规则增删时转换为 manualUnavailableRules。 */
   manualUnavailablePlatforms: Record<string, string[]>;
+  /** 手动平台规则使用结构化身份，库名中的 @ 不再承担分隔作用。 */
+  manualUnavailableRules?: ManualUnavailableRule[];
+}
+
+export interface ManualUnavailableRule {
+  libName: string;
+  commit?: string;
+  platforms: string[];
 }
 
 /**

@@ -11,7 +11,13 @@ import { isPathMissingError } from '../utils/fs-utils.js';
 import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import * as logger from '../utils/logger.js';
 import { createSafeResultLogger } from '../utils/result-logger.js';
-import type { Registry, ProjectInfo, LibraryInfo, StoreEntry } from '../types/index.js';
+import type {
+  Registry,
+  ProjectInfo,
+  LibraryInfo,
+  StoreEntry,
+  ManualUnavailableRule,
+} from '../types/index.js';
 import { EMPTY_REGISTRY } from '../types/index.js';
 import {
   findUnknownIntegrityStores,
@@ -34,6 +40,42 @@ function validateRegistryDocument(value: unknown): Partial<Registry> {
   }
   if (value.version !== undefined && typeof value.version !== 'string') {
     throw new Error('Registry 字段 version 必须是字符串');
+  }
+  if (value.manualUnavailablePlatforms !== undefined) {
+    if (!isRecord(value.manualUnavailablePlatforms)) {
+      throw new Error('Registry 字段 manualUnavailablePlatforms 必须是对象');
+    }
+    for (const [key, platforms] of Object.entries(value.manualUnavailablePlatforms)) {
+      if (
+        key.length === 0 ||
+        !Array.isArray(platforms) ||
+        platforms.length === 0 ||
+        !platforms.every((platform) => typeof platform === 'string' && platform.length > 0)
+      ) {
+        throw new Error(`Registry 旧版手动平台规则格式无效: key=${key || '(empty)'}`);
+      }
+    }
+  }
+  if (value.manualUnavailableRules !== undefined) {
+    if (!Array.isArray(value.manualUnavailableRules)) {
+      throw new Error('Registry 字段 manualUnavailableRules 必须是数组');
+    }
+    for (const [index, rule] of value.manualUnavailableRules.entries()) {
+      if (
+        !isRecord(rule) ||
+        typeof rule.libName !== 'string' ||
+        rule.libName.length === 0 ||
+        (rule.commit !== undefined &&
+          (typeof rule.commit !== 'string' || rule.commit.length === 0)) ||
+        !Array.isArray(rule.platforms) ||
+        rule.platforms.length === 0 ||
+        !rule.platforms.every(
+          (platform) => typeof platform === 'string' && platform.length > 0
+        )
+      ) {
+        throw new Error(`Registry 手动平台规则格式无效: index=${index}`);
+      }
+    }
   }
   return value as Partial<Registry>;
 }
@@ -247,6 +289,7 @@ class RegistryManager {
     draft: Registry,
     options: RegistryMutationAuthorization = {}
   ): void {
+    validateRegistryDocument(draft);
     const changedCommits = this.changedCommitIdentities(before, draft);
     for (const { libName, commit } of changedCommits) {
       this.assertCommitMutationAllowed(before, libName, commit, options);
@@ -463,9 +506,9 @@ class RegistryManager {
       return;
     }
 
-    await ensureConfigDir();
     const registryPath = getRegistryPath();
     try {
+      await ensureConfigDir();
       await withFileLock(registryPath, async () => {
         const diskRegistry = await this.readRegistryForMutation(registryPath);
         this.assertDiskUnknownIntegrityPreserved(diskRegistry, draft, options);
@@ -476,6 +519,7 @@ class RegistryManager {
         () =>
           logger.error(
             `[registry] 原子修改保存失败，内存状态保持不变: stage=save, path=${registryPath}, ` +
+              `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}, ` +
               `message=${(err as Error).message}`
           ),
         'registry-atomic-mutation-save-failure'
@@ -1430,52 +1474,225 @@ class RegistryManager {
   }
 
   getManualUnavailableRuleKey(libName: string, commit?: string): string {
-    return commit ? `${libName}@${commit}` : libName;
+    return JSON.stringify([libName, commit ?? null]);
   }
 
-  listManualUnavailableRules(): Array<{ key: string; platforms: string[] }> {
+  private getManualUnavailableRuleIdentity(libName: string, commit?: string): string {
+    return this.getManualUnavailableRuleKey(libName, commit);
+  }
+
+  /**
+   * 旧字段只能按历史规则解释：首字符后的最后一个 @ 表示提交分隔符。
+   * 新增规则只进入结构化字段，因此合法库名中的 @ 不再产生新歧义。
+   */
+  private parseLegacyManualUnavailableRule(
+    key: string,
+    platforms: string[]
+  ): ManualUnavailableRule {
+    const atIndex = key.lastIndexOf('@');
+    const hasCommit = atIndex > 0 && atIndex < key.length - 1;
+    return {
+      libName: hasCommit ? key.slice(0, atIndex) : key,
+      ...(hasCommit ? { commit: key.slice(atIndex + 1) } : {}),
+      platforms: [...platforms],
+    };
+  }
+
+  private collectManualUnavailableRules(target: Registry = this.registry): ManualUnavailableRule[] {
+    const merged = new Map<string, ManualUnavailableRule>();
+    const addRule = (rule: ManualUnavailableRule): void => {
+      const identity = this.getManualUnavailableRuleIdentity(rule.libName, rule.commit);
+      const existing = merged.get(identity);
+      merged.set(identity, {
+        libName: rule.libName,
+        ...(rule.commit ? { commit: rule.commit } : {}),
+        platforms: [...new Set([...(existing?.platforms ?? []), ...rule.platforms])].sort(),
+      });
+    };
+
+    for (const rule of target.manualUnavailableRules ?? []) addRule(rule);
+    for (const [key, platforms] of Object.entries(target.manualUnavailablePlatforms)) {
+      addRule(this.parseLegacyManualUnavailableRule(key, platforms));
+    }
+
+    return [...merged.values()].sort((left, right) => {
+      const nameOrder = left.libName.localeCompare(right.libName);
+      if (nameOrder !== 0) return nameOrder;
+      return (left.commit ?? '').localeCompare(right.commit ?? '');
+    });
+  }
+
+  /**
+   * 每次增删前把旧字段和重复结构化身份整理为唯一规则。
+   * 整理与本次规则修改使用同一个 Registry 原子提交，保存失败时不会改变当前内存。
+   */
+  private prepareManualUnavailableRulesForMutation(target: Registry): void {
+    const legacyCount = Object.keys(target.manualUnavailablePlatforms).length;
+    const previousStructuredCount = target.manualUnavailableRules?.length ?? 0;
+    if (legacyCount > 0) {
+      logger.debug(
+        `[registry] 手动平台规则格式转换开始: legacy=${legacyCount}, ` +
+          `structured=${previousStructuredCount}, state=preparing`
+      );
+    }
+    target.manualUnavailableRules = this.collectManualUnavailableRules(target);
+    target.manualUnavailablePlatforms = {};
+    const mergedCount = previousStructuredCount + legacyCount - target.manualUnavailableRules.length;
+    if (legacyCount > 0) {
+      logger.debug(
+        `[registry] 手动平台规则格式转换完成: legacy=0, ` +
+          `structured=${target.manualUnavailableRules.length}, merged=${mergedCount}, ` +
+          'state=prepared-for-save'
+      );
+    } else if (mergedCount > 0) {
+      logger.debug(
+        `[registry] 手动平台规则身份整理完成: structured=${previousStructuredCount}, ` +
+          `unique=${target.manualUnavailableRules.length}, merged=${mergedCount}, ` +
+          'state=prepared-for-save'
+      );
+    }
+  }
+
+  private assertManualUnavailableRuleMutationInput(
+    libName: string,
+    platforms: string[],
+    commit?: string
+  ): void {
+    if (
+      libName.length === 0 ||
+      (commit !== undefined && commit.length === 0) ||
+      platforms.length === 0 ||
+      !platforms.every((platform) => platform.length > 0)
+    ) {
+      throw new Error(
+        `手动平台规则输入无效: lib=${libName || '(empty)'}, ` +
+          `commit=${commit ?? 'all'}, platforms=${platforms.join(',') || '(empty)'}`
+      );
+    }
+  }
+
+  listManualUnavailableRules(): Array<{
+    key: string;
+    libName: string;
+    commit?: string;
+    platforms: string[];
+  }> {
     this.ensureLoaded();
-    return Object.entries(this.registry.manualUnavailablePlatforms)
-      .map(([key, platforms]) => ({ key, platforms: [...platforms] }))
-      .sort((a, b) => a.key.localeCompare(b.key));
+    return this.collectManualUnavailableRules().map((rule) => ({
+      key: this.getManualUnavailableRuleKey(rule.libName, rule.commit),
+      libName: rule.libName,
+      ...(rule.commit ? { commit: rule.commit } : {}),
+      platforms: [...rule.platforms],
+    }));
   }
 
   getManualUnavailablePlatforms(libName: string, commit: string): string[] {
     this.ensureLoaded();
-    const libPlatforms = this.registry.manualUnavailablePlatforms[libName] ?? [];
-    const exactPlatforms =
-      this.registry.manualUnavailablePlatforms[this.getManualUnavailableRuleKey(libName, commit)] ??
-      [];
-    return [...new Set([...libPlatforms, ...exactPlatforms])];
-  }
-
-  addManualUnavailablePlatforms(libName: string, platforms: string[], commit?: string): string[] {
-    this.ensureLoaded();
-    const key = this.getManualUnavailableRuleKey(libName, commit);
-    const nextPlatforms = [
-      ...new Set([...(this.registry.manualUnavailablePlatforms[key] ?? []), ...platforms]),
+    return [
+      ...new Set(
+        this.collectManualUnavailableRules()
+          .filter(
+            (rule) =>
+              rule.libName === libName && (rule.commit === undefined || rule.commit === commit)
+          )
+          .flatMap((rule) => rule.platforms)
+      ),
     ].sort();
-    this.registry.manualUnavailablePlatforms[key] = nextPlatforms;
-    return [...nextPlatforms];
   }
 
-  removeManualUnavailablePlatforms(
+  async addManualUnavailablePlatforms(
     libName: string,
     platforms: string[],
     commit?: string
-  ): string[] {
+  ): Promise<string[]> {
     this.ensureLoaded();
-    const key = this.getManualUnavailableRuleKey(libName, commit);
-    const remaining = (this.registry.manualUnavailablePlatforms[key] ?? []).filter(
-      (platform) => !platforms.includes(platform)
-    );
+    this.assertManualUnavailableRuleMutationInput(libName, platforms, commit);
+    let nextPlatforms: string[] = [];
+    await this.mutateAtomically((draft) => {
+      logger.debug(
+        `[registry] 手动平台规则修改开始: operation=add, lib=${libName}, ` +
+          `commit=${commit ?? 'all'}, platforms=${platforms.join(',')}, ` +
+          `legacy=${Object.keys(draft.manualUnavailablePlatforms).length}, ` +
+          `structured=${draft.manualUnavailableRules?.length ?? 0}`
+      );
+      this.prepareManualUnavailableRulesForMutation(draft);
+      const rules = draft.manualUnavailableRules ?? [];
+      const identity = this.getManualUnavailableRuleIdentity(libName, commit);
+      const existingIndex = rules.findIndex(
+        (rule) => this.getManualUnavailableRuleIdentity(rule.libName, rule.commit) === identity
+      );
+      nextPlatforms = [
+        ...new Set([...(existingIndex >= 0 ? rules[existingIndex].platforms : []), ...platforms]),
+      ].sort();
+      const nextRule: ManualUnavailableRule = {
+        libName,
+        ...(commit ? { commit } : {}),
+        platforms: nextPlatforms,
+      };
+      if (existingIndex >= 0) rules[existingIndex] = nextRule;
+      else rules.push(nextRule);
+      draft.manualUnavailableRules = this.collectManualUnavailableRules({
+        ...draft,
+        manualUnavailablePlatforms: {},
+        manualUnavailableRules: rules,
+      });
+      logger.debug(
+        `[registry] 手动平台规则修改完成: operation=add, lib=${libName}, ` +
+          `commit=${commit ?? 'all'}, platforms=${nextPlatforms.join(',')}, ` +
+          `legacy=0, structured=${draft.manualUnavailableRules.length}, state=prepared-for-save`
+      );
+    });
+    return [...nextPlatforms];
+  }
 
-    if (remaining.length === 0) {
-      delete this.registry.manualUnavailablePlatforms[key];
-      return [];
-    }
-
-    this.registry.manualUnavailablePlatforms[key] = remaining;
+  async removeManualUnavailablePlatforms(
+    libName: string,
+    platforms: string[],
+    commit?: string
+  ): Promise<string[]> {
+    this.ensureLoaded();
+    this.assertManualUnavailableRuleMutationInput(libName, platforms, commit);
+    let remaining: string[] = [];
+    await this.mutateAtomically((draft) => {
+      logger.debug(
+        `[registry] 手动平台规则修改开始: operation=remove, lib=${libName}, ` +
+          `commit=${commit ?? 'all'}, platforms=${platforms.join(',')}, ` +
+          `legacy=${Object.keys(draft.manualUnavailablePlatforms).length}, ` +
+          `structured=${draft.manualUnavailableRules?.length ?? 0}`
+      );
+      this.prepareManualUnavailableRulesForMutation(draft);
+      const rules = draft.manualUnavailableRules ?? [];
+      const identity = this.getManualUnavailableRuleIdentity(libName, commit);
+      const existingIndex = rules.findIndex(
+        (rule) => this.getManualUnavailableRuleIdentity(rule.libName, rule.commit) === identity
+      );
+      if (existingIndex < 0) {
+        logger.debug(
+          `[registry] 手动平台规则修改完成: operation=remove, lib=${libName}, ` +
+            `commit=${commit ?? 'all'}, result=not-found, legacy=0, ` +
+            `structured=${rules.length}, state=prepared-for-save`
+        );
+        return;
+      }
+      remaining = rules[existingIndex].platforms.filter(
+        (platform) => !platforms.includes(platform)
+      );
+      if (remaining.length === 0) {
+        rules.splice(existingIndex, 1);
+        logger.debug(
+          `[registry] 手动平台规则修改完成: operation=remove, lib=${libName}, ` +
+            `commit=${commit ?? 'all'}, result=deleted, legacy=0, ` +
+            `structured=${rules.length}, state=prepared-for-save`
+        );
+        return;
+      }
+      rules[existingIndex] = { ...rules[existingIndex], platforms: remaining };
+      logger.debug(
+        `[registry] 手动平台规则修改完成: operation=remove, lib=${libName}, ` +
+          `commit=${commit ?? 'all'}, platforms=${remaining.join(',')}, legacy=0, ` +
+          `structured=${rules.length}, state=prepared-for-save`
+      );
+    });
     return [...remaining];
   }
 

@@ -16,6 +16,27 @@ interface StoreRecoveryCoordinatorOptions {
   journalDir?: string;
 }
 
+export type StoreRecoveryType =
+  | 'platformToGeneral'
+  | 'generalToPlatform'
+  | 'replacement'
+  | 'ordinaryImport';
+
+/** 执行阶段失败时保留此前已经完成的独立 Store 事务数量。 */
+export class StoreRecoveryCoordinatorError extends Error {
+  constructor(
+    message: string,
+    readonly progress: {
+      failedType: StoreRecoveryType;
+      recoveredStoreChanges: number;
+    },
+    options?: ErrorOptions
+  ) {
+    super(message, options);
+    this.name = 'StoreRecoveryCoordinatorError';
+  }
+}
+
 type RecoveryInspection = {
   journals: Array<{ getData(): { id: string; phase: string } }>;
   corruptedFiles: string[];
@@ -148,7 +169,7 @@ export class StoreRecoveryCoordinator {
       ordinaryImport: 0,
     };
     const execute = async <TInspection extends RecoveryInspection>(
-      type: keyof typeof counts,
+      type: StoreRecoveryType,
       inspection: TInspection,
       recover: (value: TInspection) => Promise<number>
     ): Promise<void> => {
@@ -169,7 +190,11 @@ export class StoreRecoveryCoordinator {
             `transactions=${this.transactions(inspection)}, completed=${total}, ` +
             `message=${(err as Error).message}, state=keep-failed-journal-and-stop`
         );
-        throw err;
+        throw new StoreRecoveryCoordinatorError(
+          (err as Error).message,
+          { failedType: type, recoveredStoreChanges: total },
+          { cause: err }
+        );
       }
     };
 

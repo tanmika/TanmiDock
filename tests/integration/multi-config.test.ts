@@ -10,7 +10,7 @@
  * - S-2.4: 非 TTY 场景 - 必须传 --config 参数
  * - S-2.5: 记忆偏好 - 保存和读取 optionalConfigs
  *
- * 注意: 这些测试用于 TDD，功能尚未实现，预期测试会失败（红灯状态）
+ * 这些测试验证多配置选择、链接和登记行为保持一致。
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import path from 'path';

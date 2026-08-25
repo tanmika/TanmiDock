@@ -708,6 +708,11 @@ describe('project dependency graph', () => {
       'module-a-lib',
       'module-a-optional',
     ]);
+    expect(all.submodules).toEqual([
+      { name: 'module-a', relativePath: path.join('modules', 'module-a'), depCount: 1 },
+      { name: 'module-b', relativePath: path.join('modules', 'module-b'), depCount: 1 },
+    ]);
+    expect(selected.submodules).toEqual(all.submodules);
     expect(
       selected.nodes.find((node) => node.dependency.libName === 'module-a-lib')?.scope
     ).toBe(path.join('modules', 'module-a'));

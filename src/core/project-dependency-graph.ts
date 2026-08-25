@@ -58,6 +58,14 @@ export interface ProjectDependencyGraph {
   projectRoot: string;
   nodes: ProjectDependencyNode[];
   diagnostics: DependencyDiagnostic[];
+  /** 图解析过程中已经发现的子模块展示元数据，调用方无需再次扫描配置。 */
+  submodules: ProjectDependencySubmodule[];
+}
+
+export interface ProjectDependencySubmodule {
+  name: string;
+  relativePath: string;
+  depCount: number;
 }
 
 export interface ProjectSubmoduleSelection {
@@ -942,10 +950,20 @@ export async function resolveProjectDependencyGraph(
     });
   }
 
-  const result = { projectRoot, nodes: [...nodes.values()], diagnostics };
+  const result: ProjectDependencyGraph = {
+    projectRoot,
+    nodes: [...nodes.values()],
+    diagnostics,
+    submodules: discoveredSubmodules.map((submodule) => ({
+      name: submodule.name,
+      relativePath: submodule.relativePath,
+      depCount: submodule.depCount,
+    })),
+  };
   debug(
     `[dependency-graph] 项目解析完成: project=${projectRoot}, nodes=${result.nodes.length}, ` +
-      `diagnostics=${diagnostics.length}, errors=${diagnostics.filter((item) => item.severity === 'error').length}`
+      `submodules=${result.submodules.length}, diagnostics=${diagnostics.length}, ` +
+      `errors=${diagnostics.filter((item) => item.severity === 'error').length}`
   );
   return result;
 }

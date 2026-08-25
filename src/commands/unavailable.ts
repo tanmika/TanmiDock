@@ -1,12 +1,12 @@
 import { Command } from 'commander';
 import { assertInitialized } from '../core/guard.js';
+import * as config from '../core/config.js';
 import { KNOWN_PLATFORM_VALUES } from '../core/platform.js';
 import { getRegistry } from '../core/registry.js';
 import {
   openRegistryReadOnly,
-  prepareRegistryForWrite,
 } from '../core/registry-lifecycle.js';
-import { getStorePath } from '../core/store.js';
+import { WriteRecoveryCoordinator } from '../core/write-recovery-coordinator.js';
 import { withGlobalLock } from '../utils/global-lock.js';
 import { CommandFailure, EXIT_CODES, toCommandFailure } from '../utils/exit-codes.js';
 import { resolveProjectRootPath } from '../core/parser.js';
@@ -36,24 +36,6 @@ interface ProjectDependencyChoice {
 interface ProjectDependencyChoiceResult {
   dependencies: ProjectDependencyChoice[];
   diagnostics: DependencyDiagnostic[];
-}
-
-interface ManualRuleView {
-  key: string;
-  libName: string;
-  commit?: string;
-  platforms: string[];
-}
-
-function parseManualRuleKey(key: string): { libName: string; commit?: string } {
-  const atIndex = key.lastIndexOf('@');
-  if (atIndex === -1) {
-    return { libName: key };
-  }
-  return {
-    libName: key.slice(0, atIndex),
-    commit: key.slice(atIndex + 1),
-  };
 }
 
 async function resolveProjectContextOrThrow(): Promise<{
@@ -113,21 +95,18 @@ async function collectProjectDependencyChoices(
 
 function collectRelevantRules(projectDependencies: ProjectDependencyChoice[]) {
   const registry = getRegistry();
-  const rules = registry.listManualUnavailableRules();
-  const libNames = new Set(projectDependencies.map((dep) => dep.libName));
-  const exactKeys = new Set(projectDependencies.map((dep) => `${dep.libName}@${dep.commit}`));
-
-  return rules
-    .filter((rule) => libNames.has(rule.key) || exactKeys.has(rule.key))
-    .map((rule) => {
-      const parsed = parseManualRuleKey(rule.key);
-      return {
-        key: rule.key,
-        libName: parsed.libName,
-        commit: parsed.commit,
-        platforms: rule.platforms,
-      } satisfies ManualRuleView;
-    })
+  const libNames = new Set(projectDependencies.map((dependency) => dependency.libName));
+  const exactKeys = new Set(
+    projectDependencies.map((dependency) =>
+      JSON.stringify([dependency.libName, dependency.commit])
+    )
+  );
+  return registry.listManualUnavailableRules()
+    .filter(
+      (rule) =>
+        libNames.has(rule.libName) &&
+        (!rule.commit || exactKeys.has(JSON.stringify([rule.libName, rule.commit])))
+    )
     .sort((a, b) => a.key.localeCompare(b.key));
 }
 
@@ -158,9 +137,9 @@ function assertDependencyGraphCanModify(result: ProjectDependencyChoiceResult): 
 
 export async function addUnavailableInteractive(): Promise<void> {
   const { projectRoot, configPath } = await resolveProjectContextOrThrow();
-  const { registry } = await prepareRegistryForWrite({
+  await config.load();
+  const { registry } = await new WriteRecoveryCoordinator().prepare({
     command: 'unavailable-add',
-    storeRoot: await getStorePath(),
   });
 
   const result = await collectProjectDependencyChoices(projectRoot, configPath);
@@ -220,12 +199,17 @@ export async function addUnavailableInteractive(): Promise<void> {
     return;
   }
 
-  registry.addManualUnavailablePlatforms(
+  debug(
+    `[unavailable] 规则写入调用: operation=add, project=${projectRoot}, ` +
+      `lib=${selectedDependency.libName}, ` +
+      `commit=${applyToAllCommits ? 'all' : selectedDependency.commit}, ` +
+      `platforms=${selectedPlatforms.join(',')}, module=Registry, state=running`
+  );
+  await registry.addManualUnavailablePlatforms(
     selectedDependency.libName,
     selectedPlatforms,
     applyToAllCommits ? undefined : selectedDependency.commit
   );
-  await registry.save();
   debug(
     `[unavailable] 规则写入完成: operation=add, project=${projectRoot}, ` +
       `lib=${selectedDependency.libName}, commit=${applyToAllCommits ? 'all' : selectedDependency.commit}, ` +
@@ -241,9 +225,9 @@ export async function addUnavailableInteractive(): Promise<void> {
 
 export async function removeUnavailableInteractive(): Promise<void> {
   const { projectRoot, configPath } = await resolveProjectContextOrThrow();
-  const { registry } = await prepareRegistryForWrite({
+  await config.load();
+  const { registry } = await new WriteRecoveryCoordinator().prepare({
     command: 'unavailable-remove',
-    storeRoot: await getStorePath(),
   });
 
   const result = await collectProjectDependencyChoices(projectRoot, configPath);
@@ -293,12 +277,16 @@ export async function removeUnavailableInteractive(): Promise<void> {
     return;
   }
 
-  registry.removeManualUnavailablePlatforms(
+  debug(
+    `[unavailable] 规则写入调用: operation=remove, project=${projectRoot}, ` +
+      `lib=${selectedRule.libName}, commit=${selectedRule.commit ?? 'all'}, ` +
+      `platforms=${selectedPlatforms.join(',')}, module=Registry, state=running`
+  );
+  await registry.removeManualUnavailablePlatforms(
     selectedRule.libName,
     selectedPlatforms,
     selectedRule.commit
   );
-  await registry.save();
   debug(
     `[unavailable] 规则写入完成: operation=remove, project=${projectRoot}, ` +
       `lib=${selectedRule.libName}, commit=${selectedRule.commit ?? 'all'}, ` +

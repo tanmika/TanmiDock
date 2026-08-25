@@ -11,7 +11,7 @@ import type {
 } from '../core/check/types.js';
 import { hasSpaceCalibrationChoice } from '../core/check/repair-planner.js';
 import type { SpaceSnapshotProgress } from '../core/space/types.js';
-import { formatSize } from '../utils/disk.js';
+import { formatSignedSize, formatSize } from '../utils/disk.js';
 import {
   blank,
   colorize,
@@ -317,11 +317,6 @@ export function renderUncachedDependencyHint(issues: IntegrityIssue): void {
   hint(
     `${issues.missingLibraries.length} 项本地未缓存依赖已保留；项目需要这些依赖时可运行 td link`
   );
-}
-
-function formatSignedSize(bytes: number): string {
-  const sign = bytes > 0 ? '+' : bytes < 0 ? '-' : '';
-  return `${sign}${formatSize(Math.abs(bytes))}`;
 }
 
 function showSpaceDetails(space: CheckResult['space']): void {

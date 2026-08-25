@@ -32,6 +32,24 @@ export class CleanupExecutionError extends Error {
   }
 }
 
+/** 清理日志只能由其记录的 Store 恢复，避免在配置切换后把删除授权应用到其他目录。 */
+export class CleanupStoreOwnershipError extends Error {
+  constructor(
+    readonly ownership: {
+      planId: string;
+      recordedStorePath: string;
+      currentStorePath: string;
+      groups: Array<{ index: number; state: CleanupJournalGroup['state']; targetPath?: string }>;
+    }
+  ) {
+    super(
+      `清理日志属于其他 Store，已停止写入: plan=${ownership.planId}, ` +
+        `recorded=${ownership.recordedStorePath}, current=${ownership.currentStorePath}`
+    );
+    this.name = 'CleanupStoreOwnershipError';
+  }
+}
+
 /** Registry 保存与重新读取同时失败时保留两段异常，避免后续诊断丢失真实状态。 */
 class CleanupRegistrySynchronizationError extends Error {
   readonly registryState = 'uncertain' as const;
@@ -1028,14 +1046,45 @@ export class CleanupExecutor {
       // 后续判断因此反映本次调用已经成功保存的阶段。
       const data = journal.getData();
       if (path.resolve(data.storePath) !== path.resolve(this.storePath)) {
+        const unfinishedGroups = data.groups
+          .filter((group) => group.state !== 'registrySaved' && group.state !== 'failed')
+          .map((group) => ({
+            index: group.index,
+            state: group.state,
+            ...(group.targetPath ? { targetPath: group.targetPath } : {}),
+          }));
+        if (unfinishedGroups.length === 0) {
+          await journal.complete();
+          completedPlanIds.push(data.planId);
+          logResultSafely(
+            () =>
+              debug(
+                `[space] 跨 Store 清理日志结束: plan=${data.planId}, ` +
+                  `journalStore=${data.storePath}, currentStore=${this.storePath}, ` +
+                  'groups=terminal, action=remove-completed-journal'
+              ),
+            `cleanup-recovery-cross-store-terminal:${data.planId}`
+          );
+          continue;
+        }
+        const ownershipError = new CleanupStoreOwnershipError({
+          planId: data.planId,
+          recordedStorePath: data.storePath,
+          currentStorePath: this.storePath,
+          groups: unfinishedGroups,
+        });
         logResultSafely(
           () =>
-            warn(
-              `[space] 跳过清理恢复: plan=${data.planId}, journalStore=${data.storePath}, currentStore=${this.storePath}`
+            error(
+              `[space] 清理恢复所有权不匹配: plan=${data.planId}, ` +
+                `journalStore=${data.storePath}, currentStore=${this.storePath}, ` +
+                `groups=${unfinishedGroups
+                  .map((group) => `${group.index}:${group.state}:${group.targetPath ?? 'registry-only'}`)
+                  .join('|')}, action=stop-before-write`
             ),
           `cleanup-recovery-store-mismatch:${data.planId}`
         );
-        continue;
+        throw ownershipError;
       }
       const protectedGroups = data.groups.flatMap((group) => {
         const entries = findUnknownIntegrityStores(

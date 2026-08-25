@@ -5,8 +5,8 @@ import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
 import {
   openRegistryReadOnly,
-  prepareRegistryForWrite,
 } from '../core/registry-lifecycle.js';
+import { WriteRecoveryCoordinator } from '../core/write-recovery-coordinator.js';
 import * as config from '../core/config.js';
 import { SpaceService } from '../core/space/service.js';
 import { getUnknownIntegrityCommitKeys } from '../core/store-integrity.js';
@@ -251,22 +251,20 @@ export async function cleanLibraries(options: CleanOptions): Promise<void> {
   }
   const cleanStrategy = cfg.cleanStrategy ?? 'unreferenced';
   const unusedDays = cfg.unusedDays ?? 30;
-  const storePath = cfg.storePath;
-  const registry = options.dryRun
-    ? await openRegistryReadOnly({ command: 'clean-dry-run' })
-    : (
-        await prepareRegistryForWrite({
-          command: 'clean',
-          storeRoot: storePath,
-        })
-      ).registry;
+  const preparation = options.dryRun
+    ? undefined
+    : await new WriteRecoveryCoordinator().prepare({ command: 'clean' });
+  const storePath = preparation?.storePath ?? cfg.storePath;
+  const registry = preparation?.registry
+    ?? await openRegistryReadOnly({ command: 'clean-dry-run' });
   const spaceService = new SpaceService(registry, storePath);
   const executor = spaceService.createCleanupExecutor();
 
   info('扫描 Store...');
   if (!options.dryRun) {
-    const recovered = await executor.recoverPending();
-    if (recovered > 0) info(`恢复了 ${recovered} 个中断清理记录`);
+    if (preparation && preparation.recoveredCleanupGroups > 0) {
+      info(`恢复了 ${preparation.recoveredCleanupGroups} 个中断清理记录`);
+    }
   } else {
     debug('[space] dry-run 跳过清理日志恢复，保证预演过程无写入');
   }

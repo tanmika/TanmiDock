@@ -14,6 +14,10 @@ import {
 } from './layout-conversion-queue.js';
 import type { Transaction } from '../transaction.js';
 
+function formatVariableKeys(vars: Record<string, string> | undefined): string {
+  return Object.keys(vars ?? {}).sort().join(',') || 'none';
+}
+
 interface MigratedGeneralProject {
   project: ProjectInfo;
   owners: Array<NonNullable<ImplicitStoreReference['owner']> | undefined>;
@@ -826,7 +830,7 @@ export class LinkLayoutConversionCoordinator {
         `lib=${request.dependency.libName}, commit=${request.dependency.commit}, ` +
         `requested=${requiredPlatforms.join(',')}, current=${request.platforms.join(',')}, ` +
         `missing=${missingPlatforms.join(',')}, sparse=${JSON.stringify(request.dependency.sparse ?? null)}, ` +
-        `vars=${JSON.stringify(request.vars)}, gitLightweightDownload=${request.useGitLightweightDownload}, fullGit=${request.fullGit ?? false}, unshallow=${request.unshallow ?? false}, disableSparse=${request.disableSparse ?? false}`
+        `varKeys=${formatVariableKeys(request.vars)}, gitLightweightDownload=${request.useGitLightweightDownload}, fullGit=${request.fullGit ?? false}, unshallow=${request.unshallow ?? false}, disableSparse=${request.disableSparse ?? false}`
     );
     const [outcome] = await new LinkDownloadCoordinator().execute([{
       requestId: `${requestId}:layout-expansion:${request.dependency.libName}@${request.dependency.commit}`,

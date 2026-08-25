@@ -4,7 +4,7 @@ const mocks = vi.hoisted(() => ({
   configLoad: vi.fn(),
   registry: {},
   openRegistryReadOnly: vi.fn(),
-  prepareRegistryForWrite: vi.fn(),
+  prepareWriteRecovery: vi.fn(),
   recoverPending: vi.fn(),
   execute: vi.fn(),
   buildSnapshot: vi.fn(),
@@ -20,7 +20,12 @@ vi.mock('../../src/core/config.js', () => ({
 
 vi.mock('../../src/core/registry-lifecycle.js', () => ({
   openRegistryReadOnly: mocks.openRegistryReadOnly,
-  prepareRegistryForWrite: mocks.prepareRegistryForWrite,
+}));
+
+vi.mock('../../src/core/write-recovery-coordinator.js', () => ({
+  WriteRecoveryCoordinator: class {
+    prepare = mocks.prepareWriteRecovery;
+  },
 }));
 
 vi.mock('../../src/core/space/service.js', () => ({
@@ -60,11 +65,15 @@ describe('calibrate command', () => {
     vi.clearAllMocks();
     mocks.configLoad.mockResolvedValue({ storePath: '/store' });
     mocks.openRegistryReadOnly.mockResolvedValue(mocks.registry);
-    mocks.prepareRegistryForWrite.mockResolvedValue({
+    mocks.prepareWriteRecovery.mockResolvedValue({
       registry: mocks.registry,
+      initialStorePath: '/store',
+      storePath: '/store',
       recoveredProjectTransactions: 0,
       recoveredStoreChanges: 0,
-      migration: {
+      recoveredCleanupGroups: 0,
+      recoveredStoreMigrations: 0,
+      registryMigration: {
         referencesAdded: 0,
         referenceFieldsCleared: 0,
         sharedStoresAdded: 0,
@@ -105,7 +114,7 @@ describe('calibrate command', () => {
 
     expect(mocks.configLoad).toHaveBeenCalledWith({ migrate: false });
     expect(mocks.openRegistryReadOnly).toHaveBeenCalledWith({ command: 'calibrate-dry-run' });
-    expect(mocks.prepareRegistryForWrite).not.toHaveBeenCalled();
+    expect(mocks.prepareWriteRecovery).not.toHaveBeenCalled();
     expect(mocks.recoverPending).not.toHaveBeenCalled();
     expect(mocks.execute).not.toHaveBeenCalled();
   });
@@ -130,12 +139,9 @@ describe('calibrate command', () => {
     await calibrateStore({ dryRun: false, yes: true });
 
     expect(mocks.configLoad).toHaveBeenCalledWith({ migrate: true });
-    expect(mocks.prepareRegistryForWrite).toHaveBeenCalledWith({
-      command: 'calibrate',
-      storeRoot: '/store',
-    });
+    expect(mocks.prepareWriteRecovery).toHaveBeenCalledWith({ command: 'calibrate' });
     expect(mocks.openRegistryReadOnly).not.toHaveBeenCalled();
-    expect(mocks.recoverPending).toHaveBeenCalledOnce();
+    expect(mocks.recoverPending).not.toHaveBeenCalled();
     expect(mocks.warn).toHaveBeenCalledWith(expect.stringContaining('空间校准部分完成'));
     expect(mocks.success).not.toHaveBeenCalledWith(expect.stringContaining('空间校准完成'));
   });

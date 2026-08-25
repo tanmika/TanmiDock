@@ -5,8 +5,9 @@ import fs from 'fs/promises';
 import path from 'path';
 import { Command } from 'commander';
 import { ensureInitialized } from '../core/guard.js';
+import * as config from '../core/config.js';
 import type RegistryManager from '../core/registry.js';
-import { prepareRegistryForWrite } from '../core/registry-lifecycle.js';
+import { WriteRecoveryCoordinator } from '../core/write-recovery-coordinator.js';
 import { expandHome, shrinkHome, isPathSafe } from '../core/platform.js';
 import { formatSize, getFreeSpace } from '../utils/disk.js';
 import { SpaceService, estimateMigrationSpace } from '../core/space/service.js';
@@ -99,16 +100,16 @@ export async function recoverPendingMigrations(registry: RegistryManager): Promi
 export async function migrateStore(newPath: string, options: MigrateOptions): Promise<void> {
   const absoluteNewPath = expandHome(newPath);
 
-  const preparationStoreRoot = await store.getStorePath();
-  const { registry } = await prepareRegistryForWrite({
+  await config.load();
+  const preparation = await new WriteRecoveryCoordinator().prepare({
     command: 'migrate',
-    storeRoot: preparationStoreRoot,
+    onMigrationProgress: renderMigrationProgress,
   });
+  const { registry } = preparation;
   const coordinator = new StoreMigrationCoordinator(registry, {
     source: 'migrate-command',
     onProgress: renderMigrationProgress,
   });
-  await coordinator.recoverPending();
 
   // 安全检查
   const safetyResult = isPathSafe(absoluteNewPath);
@@ -117,7 +118,7 @@ export async function migrateStore(newPath: string, options: MigrateOptions): Pr
     process.exit(1);
   }
 
-  const oldPath = await store.getStorePath();
+  const oldPath = preparation.storePath;
   const oldResolved = path.resolve(oldPath);
   const newResolved = path.resolve(absoluteNewPath);
 

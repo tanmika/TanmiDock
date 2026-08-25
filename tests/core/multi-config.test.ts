@@ -10,7 +10,7 @@
  * - S-1.4: 非 TTY 场景
  * - S-1.5: 记忆偏好
  *
- * 注意: 这些测试用于 TDD，功能尚未实现，预期测试会失败（红灯状态）
+ * 这些测试验证多配置解析、筛选和错误处理行为。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 

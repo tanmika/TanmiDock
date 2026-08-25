@@ -2,6 +2,7 @@ import { getRegistry } from './registry.js';
 import type RegistryManager from './registry.js';
 import { migrateLegacyRegistry, type RegistryMigrationResult } from './registry-migration.js';
 import { StoreImportService } from './store-import.js';
+import { StoreRecoveryCoordinatorError } from './store-recovery-coordinator.js';
 import { Transaction, type TransactionRecoveryOptions } from './transaction.js';
 import { getRegistryPath } from './platform.js';
 import * as logger from '../utils/logger.js';
@@ -103,6 +104,7 @@ export async function prepareRegistryForWrite(
   let stage = 'recover-project-transactions';
   let recoveredProjectTransactions = 0;
   let recoveredStoreChanges = 0;
+  let storeRecoveryProgressKnown = false;
   logResultSafely(
     () =>
       logger.debug(
@@ -139,6 +141,7 @@ export async function prepareRegistryForWrite(
 
     stage = 'recover-store-changes';
     recoveredStoreChanges = await StoreImportService.recoverPending(registry, options.storeRoot);
+    storeRecoveryProgressKnown = true;
     logResultSafely(
       () =>
         logger.debug(
@@ -169,6 +172,10 @@ export async function prepareRegistryForWrite(
       migration,
     };
   } catch (err) {
+    if (err instanceof StoreRecoveryCoordinatorError) {
+      recoveredStoreChanges = err.progress.recoveredStoreChanges;
+      storeRecoveryProgressKnown = true;
+    }
     logResultSafely(
       () =>
         logger.error(
@@ -185,7 +192,9 @@ export async function prepareRegistryForWrite(
       {
         stage,
         ...(stage !== 'recover-project-transactions' ? { recoveredProjectTransactions } : {}),
-        ...(stage === 'migrate-registry-history' ? { recoveredStoreChanges } : {}),
+        ...(stage === 'migrate-registry-history' || storeRecoveryProgressKnown
+          ? { recoveredStoreChanges }
+          : {}),
         migrationState:
           stage === 'migrate-registry-history'
             ? 'unknown'

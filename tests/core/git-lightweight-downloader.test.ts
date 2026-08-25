@@ -3,10 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { run } = vi.hoisted(() => ({ run: vi.fn() }));
-vi.mock('../../src/core/download/process-runner.js', () => ({
+const { run, debug, warn } = vi.hoisted(() => ({
+  run: vi.fn(),
+  debug: vi.fn(),
+  warn: vi.fn(),
+}));
+vi.mock('../../src/core/download/process-runner.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/download/process-runner.js')>()),
   processRunner: { run },
 }));
+vi.mock('../../src/utils/logger.js', () => ({ debug, warn }));
 vi.mock('../../src/core/download/downloaded-artifact-analyzer.js', () => ({
   inspectDownloadedArtifact: vi.fn(async () => ({
     entries: [],
@@ -26,6 +32,8 @@ describe('GitLightweightDownloader', () => {
   beforeEach(() => {
     run.mockReset();
     run.mockResolvedValue(success());
+    debug.mockReset();
+    warn.mockReset();
   });
 
   it('在成功下载后按顺序执行 sparse、提交核验、LFS、子模块和 minisize 收尾', async () => {
@@ -78,6 +86,34 @@ describe('GitLightweightDownloader', () => {
     const commands = run.mock.calls.map(([request]) => (request as { args: string[] }).args);
     expect(commands.filter((args) => args.includes('checkout'))).toHaveLength(2);
     expect(commands.some((args) => args.includes('fetch') && args.includes('abcdef1'))).toBe(true);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('调试日志净化带凭据的仓库地址', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tanmi-dock-git-log-'));
+    const libDir = path.join(root, 'libDemo');
+    run.mockImplementation(async (request: { args: string[] }) => {
+      const args = request.args;
+      if (args[0] === 'clone') await fs.mkdir(path.join(libDir, 'macOS'), { recursive: true });
+      if (args.includes('config')) return success('blob:none\n');
+      if (args.includes('ls-tree')) return success('macOS\n');
+      if (args.includes('ls-files')) return success('');
+      if (args.includes('rev-parse')) return success('abcdef1234567890\n');
+      if (args.includes('log')) return success('commit\n');
+      return success();
+    });
+
+    await expect(tryDownloadWithGit({
+      url: 'https://token-user:super-secret@example.invalid/demo.git',
+      commit: 'abcdef1',
+      branch: 'main',
+      platforms: ['macOS'],
+    }, root, libDir)).resolves.toBe(true);
+
+    const debugOutput = debug.mock.calls.flat().join('\n');
+    expect(debugOutput).toContain('[git-lightweight] 开始: repository=[url]');
+    expect(debugOutput).not.toContain('token-user');
+    expect(debugOutput).not.toContain('super-secret');
     await fs.rm(root, { recursive: true, force: true });
   });
 

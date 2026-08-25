@@ -6,8 +6,8 @@ const spaceMocks = vi.hoisted(() => ({
   recoverPending: vi.fn().mockResolvedValue(0),
 }));
 
-const lifecycleMocks = vi.hoisted(() => ({
-  prepareRegistryForWrite: vi.fn(),
+const writeRecoveryMocks = vi.hoisted(() => ({
+  prepare: vi.fn(),
 }));
 
 const storeMocks = vi.hoisted(() => ({
@@ -58,9 +58,17 @@ vi.mock('../../src/core/config.js', () => ({
 vi.mock('../../src/core/registry.js', () => ({
   getRegistry: vi.fn(),
 }));
-vi.mock('../../src/core/registry-lifecycle.js', () => ({
-  prepareRegistryForWrite: lifecycleMocks.prepareRegistryForWrite,
-}));
+vi.mock('../../src/core/write-recovery-coordinator.js', () => {
+  class WriteRecoveryCoordinatorError extends Error {}
+  return {
+    WriteRecoveryCoordinator: class WriteRecoveryCoordinator {
+      prepare(options: { command: string }) {
+        return writeRecoveryMocks.prepare(options);
+      }
+    },
+    WriteRecoveryCoordinatorError,
+  };
+});
 vi.mock('../../src/core/store.js', () => ({
   getStorePath: vi.fn().mockResolvedValue('/store'),
   exists: storeMocks.exists,
@@ -112,11 +120,15 @@ describe('check --integrity', () => {
   function mockWritePreparation(registry: object): void {
     const mutableRegistry = registry as { reload?: ReturnType<typeof vi.fn> };
     mutableRegistry.reload ??= vi.fn().mockResolvedValue(undefined);
-    lifecycleMocks.prepareRegistryForWrite.mockResolvedValue({
+    writeRecoveryMocks.prepare.mockResolvedValue({
       registry: mutableRegistry,
+      initialStorePath: '/store',
+      storePath: '/store',
       recoveredProjectTransactions: 0,
       recoveredStoreChanges: 0,
-      migration: {
+      recoveredCleanupGroups: 0,
+      recoveredStoreMigrations: 0,
+      registryMigration: {
         referencesAdded: 0,
         referenceFieldsCleared: 0,
         sharedStoresAdded: 0,

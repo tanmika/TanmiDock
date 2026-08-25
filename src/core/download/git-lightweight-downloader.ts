@@ -12,7 +12,7 @@ import {
 } from '../platform.js';
 import { inspectDownloadedArtifact } from './downloaded-artifact-analyzer.js';
 import { getProxyEnvironmentSnapshot } from './proxy-environment.js';
-import { processRunner } from './process-runner.js';
+import { processRunner, sanitizeProcessLogText } from './process-runner.js';
 
 export interface GitLightweightDownloadOptions {
   url: string;
@@ -38,7 +38,10 @@ export async function tryDownloadWithGit(
   const sparseConfig = resolveSparseConfig(sparse, vars);
   if (sparse && !sparseConfig) return false;
 
-  logger.debug(`[git-lightweight] 开始: url=${url}, commit=${commit}, branch=${branch}, platforms=${platforms.join(',')}`);
+  logger.debug(
+    `[git-lightweight] 开始: repository=${sanitizeProcessLogText(url)}, commit=${commit}, ` +
+      `branch=${branch}, platforms=${platforms.join(',')}`
+  );
   onProgress?.('尝试使用 Git 轻量下载');
   await runGit(['--version'], tempDir, onProgress, onHeartbeat);
   await runGit(['lfs', 'version'], tempDir, onProgress, onHeartbeat);

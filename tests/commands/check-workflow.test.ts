@@ -29,7 +29,7 @@ const mocks = vi.hoisted(() => ({
   inspectStoreReplacements: vi.fn(),
   recoverProjectTransactions: vi.fn(),
   getPendingProjectTransactions: vi.fn(),
-  prepareRegistryForWrite: vi.fn(),
+  prepareWriteRecovery: vi.fn(),
   info: vi.fn(),
   warn: vi.fn(),
   success: vi.fn(),
@@ -92,6 +92,7 @@ vi.mock('../../src/utils/disk.js', () => ({
     .fn()
     .mockResolvedValue([{ path: '/', total: 1_000_000, free: 500_000, isSystem: true }]),
   formatSize: vi.fn((bytes: number) => `${bytes}B`),
+  formatSignedSize: vi.fn((bytes: number) => `${bytes > 0 ? '+' : ''}${bytes}B`),
 }));
 
 vi.mock('../../src/core/config.js', () => ({
@@ -103,24 +104,34 @@ vi.mock('../../src/core/registry.js', () => ({
   getRegistry: vi.fn(() => mocks.registry),
 }));
 
-vi.mock('../../src/core/registry-lifecycle.js', () => ({
-  prepareRegistryForWrite: mocks.prepareRegistryForWrite,
-  RegistryWritePreparationError: class RegistryWritePreparationError extends Error {
+vi.mock('../../src/core/write-recovery-coordinator.js', () => {
+  class WriteRecoveryCoordinatorError extends Error {
     constructor(
       message: string,
       readonly progress: {
         stage: string;
+        initialStorePath?: string;
+        storePath?: string;
         recoveredProjectTransactions?: number;
         recoveredStoreChanges?: number;
-        migrationState?: 'not-started' | 'completed' | 'unknown';
+        recoveredCleanupGroups?: number;
+        recoveredStoreMigrations?: number;
       },
       options?: ErrorOptions
     ) {
       super(message, options);
-      this.name = 'RegistryWritePreparationError';
+      this.name = 'WriteRecoveryCoordinatorError';
     }
-  },
-}));
+  }
+  return {
+    WriteRecoveryCoordinator: class WriteRecoveryCoordinator {
+      prepare(options: { command: string }) {
+        return mocks.prepareWriteRecovery(options);
+      }
+    },
+    WriteRecoveryCoordinatorError,
+  };
+});
 
 vi.mock('../../src/core/store.js', () => ({
   getStorePath: vi.fn().mockResolvedValue('/store'),
@@ -229,7 +240,7 @@ import { collectCheckResult } from '../../src/core/check/collector.js';
 import { calibrationPlanSignature } from '../../src/core/space/calibration-planner.js';
 import { CalibrationExecutionError } from '../../src/core/space/calibration-executor.js';
 import { CleanupExecutionError } from '../../src/core/space/cleanup-executor.js';
-import { RegistryWritePreparationError } from '../../src/core/registry-lifecycle.js';
+import { WriteRecoveryCoordinatorError } from '../../src/core/write-recovery-coordinator.js';
 import {
   renderRepairCoordinationResult,
   requestInteractiveRepairSelection,
@@ -254,6 +265,25 @@ function amount(bytes: number) {
     basis: 'allocated' as const,
     quality: 'exact' as const,
     observedAt: 1,
+  };
+}
+
+function writeRecoveryResult(overrides: Record<string, unknown> = {}) {
+  return {
+    registry: mocks.registry,
+    initialStorePath: '/store',
+    storePath: '/store',
+    recoveredProjectTransactions: 0,
+    recoveredStoreChanges: 0,
+    recoveredCleanupGroups: 0,
+    recoveredStoreMigrations: 0,
+    registryMigration: {
+      changed: false,
+      referencesAdded: 0,
+      referenceFieldsCleared: 0,
+      sharedStoresAdded: 0,
+    },
+    ...overrides,
   };
 }
 
@@ -419,17 +449,7 @@ describe('check workflow', () => {
     mocks.listPendingMigrations.mockResolvedValue([]);
     mocks.recoverProjectTransactions.mockResolvedValue(0);
     mocks.getPendingProjectTransactions.mockResolvedValue([]);
-    mocks.prepareRegistryForWrite.mockResolvedValue({
-      registry: mocks.registry,
-      recoveredProjectTransactions: 0,
-      recoveredStoreChanges: 0,
-      migration: {
-        changed: false,
-        referencesAdded: 0,
-        referenceFieldsCleared: 0,
-        sharedStoresAdded: 0,
-      },
-    });
+    mocks.prepareWriteRecovery.mockResolvedValue(writeRecoveryResult());
     mocks.fullVerify.mockResolvedValue({ valid: true });
     mocks.buildCleanupPlan.mockResolvedValue({
       id: 'cleanup-plan',
@@ -558,7 +578,7 @@ describe('check workflow', () => {
 
     await expect(prepareCheckState(false)).resolves.toBeUndefined();
 
-    expect(mocks.prepareRegistryForWrite).toHaveBeenCalledOnce();
+    expect(mocks.prepareWriteRecovery).toHaveBeenCalledOnce();
   });
 
   it('keeps prepareRepairState successful when its completion log fails', async () => {
@@ -584,6 +604,7 @@ describe('check workflow', () => {
       recoveredProjectTransactions: 0,
       recoveredStoreChanges: 0,
       recoveredCleanupGroups: 0,
+      recoveredStoreMigrations: 0,
       registryMigrated: false,
     });
     expect(outcome.presentation).not.toContainEqual(
@@ -591,15 +612,14 @@ describe('check workflow', () => {
     );
   });
 
-  it('成功准备时展示三类实际恢复数量', async () => {
+  it('成功准备时展示四类实际恢复数量', async () => {
     const result = createCheckResult();
-    mocks.prepareRegistryForWrite.mockResolvedValueOnce({
-      registry: mocks.registry,
+    mocks.prepareWriteRecovery.mockResolvedValueOnce(writeRecoveryResult({
       recoveredProjectTransactions: 2,
       recoveredStoreChanges: 3,
-      migration: { changed: false },
-    });
-    mocks.recoverPending.mockResolvedValueOnce(4);
+      recoveredCleanupGroups: 4,
+      recoveredStoreMigrations: 5,
+    }));
 
     const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
       calibrateSpace: false,
@@ -609,11 +629,11 @@ describe('check workflow', () => {
 
     expect(outcome.presentation).toContainEqual({
       level: 'info',
-      message: '写入准备恢复: 项目事务 2，Store 变更 3，清理组 4',
+      message: '写入准备恢复: 项目事务 2，Store 变更 3，清理组 4，Store 迁移 5',
     });
     renderRepairCoordinationResult(outcome);
     expect(mocks.info).toHaveBeenCalledWith(
-      '写入准备恢复: 项目事务 2，Store 变更 3，清理组 4'
+      '写入准备恢复: 项目事务 2，Store 变更 3，清理组 4，Store 迁移 5'
     );
   });
 
@@ -625,7 +645,7 @@ describe('check workflow', () => {
       expectedStoreChanges: 0,
     },
     {
-      stage: 'reload-registry',
+      stage: 'reload-registry-after-project-recovery',
       recoveredProjectTransactions: 2,
       expectedProjectTransactions: 2,
       expectedStoreChanges: 0,
@@ -645,13 +665,13 @@ describe('check workflow', () => {
       expectedStoreChanges,
     }) => {
       const result = createCheckResult();
-      mocks.prepareRegistryForWrite.mockRejectedValueOnce(
-        new RegistryWritePreparationError('preparation failed', {
+      mocks.prepareWriteRecovery.mockRejectedValueOnce(
+        new WriteRecoveryCoordinatorError('preparation failed', {
           stage,
+          initialStorePath: '/store',
           ...(recoveredProjectTransactions === undefined
             ? {}
             : { recoveredProjectTransactions }),
-          migrationState: 'not-started',
         })
       );
 
@@ -664,7 +684,7 @@ describe('check workflow', () => {
       expect(outcome.preparationInterruption?.preparationProgress).toMatchObject({
         projectTransactions: expectedProjectTransactions,
         storeChanges: expectedStoreChanges,
-        cleanupGroups: 0,
+        cleanupGroups: 'unknown',
       });
       if (expectedStoreChanges === 0) {
         expect(outcome.preparationInterruption?.recoveredStoreChanges).toBe(0);
@@ -675,23 +695,18 @@ describe('check workflow', () => {
         level: 'info',
         message:
           `写入准备恢复: 项目事务 ${expectedProjectTransactions}，` +
-          `Store 变更 ${expectedStoreChanges}，清理组 0`,
+          `Store 变更 ${expectedStoreChanges}，清理组 unknown，Store 迁移 unknown`,
       });
-      expect(mocks.recoverPending).not.toHaveBeenCalled();
+      expect(mocks.prepareWriteRecovery).toHaveBeenCalledOnce();
       expect(mocks.buildSnapshot).not.toHaveBeenCalled();
     }
   );
 
   it('coordinates write preparation before read-only collection', async () => {
     const order: string[] = [];
-    mocks.prepareRegistryForWrite.mockImplementationOnce(async () => {
+    mocks.prepareWriteRecovery.mockImplementationOnce(async () => {
       order.push('prepared');
-      return {
-        registry: mocks.registry,
-        recoveredProjectTransactions: 0,
-        recoveredStoreChanges: 0,
-        migration: { changed: false },
-      };
+      return writeRecoveryResult();
     });
     mocks.buildSnapshot.mockImplementationOnce(async () => {
       order.push('collected');
@@ -709,7 +724,7 @@ describe('check workflow', () => {
 
     expect(configModule.load).toHaveBeenCalledOnce();
     expect(configModule.load).toHaveBeenCalledWith({ migrate: false });
-    expect(mocks.prepareRegistryForWrite).not.toHaveBeenCalled();
+    expect(mocks.prepareWriteRecovery).not.toHaveBeenCalled();
     expect(mocks.recoverProjectTransactions).not.toHaveBeenCalled();
     expect(mocks.recoverPending).not.toHaveBeenCalled();
     expect(mocks.registry.save).not.toHaveBeenCalled();
@@ -879,7 +894,7 @@ describe('check workflow', () => {
       await runCheckCommand({ ...checkOptions, json: true, fix: true });
 
       expect(consoleLog).toHaveBeenCalledOnce();
-      expect(mocks.prepareRegistryForWrite).toHaveBeenCalledOnce();
+      expect(mocks.prepareWriteRecovery).toHaveBeenCalledOnce();
       expect(mocks.executeCalibration).not.toHaveBeenCalled();
       expect(mocks.executeCleanup).not.toHaveBeenCalled();
       expect(mocks.selectWithCancel).not.toHaveBeenCalled();
@@ -899,7 +914,7 @@ describe('check workflow', () => {
       });
 
       expect(consoleLog).toHaveBeenCalledOnce();
-      expect(mocks.prepareRegistryForWrite).not.toHaveBeenCalled();
+      expect(mocks.prepareWriteRecovery).not.toHaveBeenCalled();
       expect(mocks.recoverProjectTransactions).not.toHaveBeenCalled();
       expect(mocks.executeCalibration).not.toHaveBeenCalled();
       expect(mocks.executeCleanup).not.toHaveBeenCalled();
@@ -911,9 +926,8 @@ describe('check workflow', () => {
   it('completes write preparation inside the lock before a normal read-only scan', async () => {
     await runCheckCommand(checkOptions);
 
-    expect(mocks.prepareRegistryForWrite).toHaveBeenCalledWith({
+    expect(mocks.prepareWriteRecovery).toHaveBeenCalledWith({
       command: 'check-scan-preparation',
-      storeRoot: '/store',
     });
     expect(mocks.registry.load).toHaveBeenCalledWith();
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('写入型前置恢复完成'));
@@ -1033,7 +1047,7 @@ describe('check workflow', () => {
     await runCheckCommand(checkOptions);
 
     expect(mocks.info).toHaveBeenCalledWith('已取消');
-    expect(mocks.prepareRegistryForWrite).toHaveBeenCalledOnce();
+    expect(mocks.prepareWriteRecovery).toHaveBeenCalledOnce();
     expect(mocks.executeCalibration).not.toHaveBeenCalled();
     expect(process.exitCode).toBeUndefined();
   });
@@ -1055,27 +1069,16 @@ describe('check workflow', () => {
     plan.unregistered.totalBytes = 0;
     plan.unregistered.deletableCount = 0;
     plan.unregistered.deletableBytes = 0;
-    const preparation = {
-      registry: mocks.registry,
-      recoveredProjectTransactions: 0,
-      recoveredStoreChanges: 0,
-      migration: {
-        changed: false,
-        referencesAdded: 0,
-        referenceFieldsCleared: 0,
-        sharedStoresAdded: 0,
-      },
-    };
+    const preparation = writeRecoveryResult();
     mocks.buildSnapshot.mockResolvedValue(snapshot);
     mocks.buildCalibrationPlan.mockReturnValue(plan);
-    mocks.prepareRegistryForWrite
+    mocks.prepareWriteRecovery
       .mockResolvedValueOnce(preparation)
       .mockRejectedValueOnce(
-        new RegistryWritePreparationError('repair preparation failed', {
-          stage: 'reload-registry',
+        new WriteRecoveryCoordinatorError('repair preparation failed', {
+          stage: 'reload-registry-after-project-recovery',
+          initialStorePath: '/store',
           recoveredProjectTransactions: 0,
-          recoveredStoreChanges: 0,
-          migrationState: 'not-started',
         })
       );
     mocks.selectWithCancel.mockResolvedValueOnce('fix-all');
@@ -1268,7 +1271,7 @@ describe('check workflow', () => {
 
     expect(mocks.recoverProjectTransactions).toHaveBeenCalledOnce();
     expect(mocks.registry.reload).toHaveBeenCalledOnce();
-    expect(mocks.prepareRegistryForWrite).not.toHaveBeenCalled();
+    expect(mocks.prepareWriteRecovery).not.toHaveBeenCalled();
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining('保留损坏 Store 变更日志'));
   });
 
@@ -1289,7 +1292,7 @@ describe('check workflow', () => {
       expect.stringContaining('项目事务日志检查完成: state=read-only, pending=1')
     );
     expect(mocks.recoverProjectTransactions).not.toHaveBeenCalled();
-    expect(mocks.prepareRegistryForWrite).not.toHaveBeenCalled();
+    expect(mocks.prepareWriteRecovery).not.toHaveBeenCalled();
   });
 
   it('reports pending Store migrations as recovery-log space issues', async () => {
@@ -1360,9 +1363,8 @@ describe('check workflow', () => {
       },
     ]);
 
-    expect(mocks.prepareRegistryForWrite).toHaveBeenCalledWith({
+    expect(mocks.prepareWriteRecovery).toHaveBeenCalledWith({
       command: 'check-fix-corrupted-stores',
-      storeRoot: '/store',
     });
     expect(mocks.buildCleanupPlan).not.toHaveBeenCalled();
     expect(mocks.success).toHaveBeenCalledWith('损坏 Store 条目状态已变化，本次无需处理');
@@ -1402,13 +1404,19 @@ describe('check workflow', () => {
       },
       { cause: originalCause }
     );
-    mocks.prepareRegistryForWrite.mockResolvedValueOnce({
-      registry: mocks.registry,
-      recoveredProjectTransactions: 2,
-      recoveredStoreChanges: 3,
-      migration: { changed: true },
-    });
-    mocks.recoverPending.mockRejectedValueOnce(cleanupError);
+    mocks.prepareWriteRecovery.mockRejectedValueOnce(
+      new WriteRecoveryCoordinatorError(
+        cleanupError.message,
+        {
+          stage: 'recover-cleanup',
+          initialStorePath: '/store',
+          recoveredProjectTransactions: 2,
+          recoveredStoreChanges: 3,
+          recoveredCleanupGroups: 0,
+        },
+        { cause: cleanupError }
+      )
+    );
 
     const thrown = await fixCorruptedStores([
       {
@@ -1426,7 +1434,8 @@ describe('check workflow', () => {
     expect(preparationError.interruption).toMatchObject({
       recoveredProjectTransactions: 2,
       recoveredStoreChanges: 3,
-      registryMigrated: true,
+      recoveredCleanupGroups: 0,
+      registryMigrated: false,
       cleanupExecution: cleanupError.execution,
       cause: originalCause,
     });
@@ -2598,7 +2607,7 @@ describe('check workflow', () => {
     );
   });
 
-  it('recovers cleanup journals once before any repair target revalidation', async () => {
+  it('completes unified write recovery before any repair target revalidation', async () => {
     const result = createCheckResult();
     await coordinateConfirmedRepair(result.integrity, result.space, {
       calibrateSpace: true,
@@ -2606,13 +2615,11 @@ describe('check workflow', () => {
       verifyStoreIntegrity: false,
     });
 
-    expect(mocks.recoverPending).toHaveBeenCalledOnce();
-    expect(mocks.recoverPending.mock.invocationCallOrder[0]).toBeLessThan(
-      mocks.registry.reload.mock.invocationCallOrder.at(-1)!
-    );
-    expect(mocks.registry.reload.mock.invocationCallOrder.at(-1)!).toBeLessThan(
+    expect(mocks.prepareWriteRecovery).toHaveBeenCalledOnce();
+    expect(mocks.prepareWriteRecovery.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.buildSnapshot.mock.invocationCallOrder[0]
     );
+    expect(mocks.recoverPending).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -2668,13 +2675,19 @@ describe('check workflow', () => {
       },
       { cause: originalCause }
     );
-    mocks.prepareRegistryForWrite.mockResolvedValueOnce({
-      registry: mocks.registry,
-      recoveredProjectTransactions: 2,
-      recoveredStoreChanges: 3,
-      migration: { changed: true },
-    });
-    mocks.recoverPending.mockRejectedValueOnce(cleanupError);
+    mocks.prepareWriteRecovery.mockRejectedValueOnce(
+      new WriteRecoveryCoordinatorError(
+        cleanupError.message,
+        {
+          stage: 'recover-cleanup',
+          initialStorePath: '/store',
+          recoveredProjectTransactions: 2,
+          recoveredStoreChanges: 3,
+          recoveredCleanupGroups: 4,
+        },
+        { cause: cleanupError }
+      )
+    );
 
     const outcome = await coordinateConfirmedRepair(result.integrity, result.space, {
       calibrateSpace: true,
@@ -2690,7 +2703,8 @@ describe('check workflow', () => {
       preparationInterruption: {
         recoveredProjectTransactions: 2,
         recoveredStoreChanges: 3,
-        registryMigrated: true,
+        recoveredCleanupGroups: 4,
+        registryMigrated: false,
         cleanupExecution: cleanupError.execution,
         cause: originalCause,
       },
@@ -2699,7 +2713,9 @@ describe('check workflow', () => {
       expect.arrayContaining([
         {
           level: 'info',
-          message: '写入准备恢复: 项目事务 2，Store 变更 3，清理组 4',
+          message:
+            '写入准备恢复: 项目事务 2，Store 变更 3，' +
+            '清理组 4，Store 迁移 unknown',
         },
         {
           level: 'error',

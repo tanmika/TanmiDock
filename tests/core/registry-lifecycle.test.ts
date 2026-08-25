@@ -271,6 +271,33 @@ describe('Registry 生命周期', () => {
     expect(mocks.migrateRegistry).not.toHaveBeenCalled();
   });
 
+  it('Store 恢复部分完成后在写入准备错误中保留完成数量', async () => {
+    const { StoreRecoveryCoordinatorError } =
+      await import('../../src/core/store-recovery-coordinator.js');
+    mocks.recoverStoreChanges.mockRejectedValueOnce(
+      new StoreRecoveryCoordinatorError(
+        'general to platform failed',
+        { failedType: 'generalToPlatform', recoveredStoreChanges: 2 }
+      )
+    );
+    const { prepareRegistryForWrite, RegistryWritePreparationError } =
+      await import('../../src/core/registry-lifecycle.js');
+
+    const thrown = await prepareRegistryForWrite({
+      command: 'link',
+      storeRoot: '/store',
+    }).catch((err: unknown) => err);
+
+    expect(thrown).toBeInstanceOf(RegistryWritePreparationError);
+    expect((thrown as InstanceType<typeof RegistryWritePreparationError>).progress).toEqual({
+      stage: 'recover-store-changes',
+      recoveredProjectTransactions: 2,
+      recoveredStoreChanges: 2,
+      migrationState: 'not-started',
+    });
+    expect(mocks.migrateRegistry).not.toHaveBeenCalled();
+  });
+
   it('同一 Registry 实例可先只读打开，再执行完整写入准备', async () => {
     const { openRegistryReadOnly, prepareRegistryForWrite } =
       await import('../../src/core/registry-lifecycle.js');

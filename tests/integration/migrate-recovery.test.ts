@@ -9,6 +9,7 @@ import { MigrationJournal } from '../../src/core/space/migration-journal.js';
 import { StoreMigrationCoordinator } from '../../src/core/store-migration-coordinator.js';
 import { recoverPendingMigrations } from '../../src/commands/migrate.js';
 import * as logger from '../../src/utils/logger.js';
+import { advanceMigrationJournal } from './helpers/migration-journal.js';
 
 let root: string;
 let originalHome: string | undefined;
@@ -37,43 +38,6 @@ async function initializeConfig(storePath: string): Promise<void> {
     path.join(process.env.TANMI_DOCK_HOME!, 'config.json'),
     JSON.stringify(config.getDefaultConfig(storePath), null, 2)
   );
-}
-
-async function advanceMigrationJournal(
-  journal: MigrationJournal,
-  targetPhase: ReturnType<MigrationJournal['getData']>['phase']
-): Promise<void> {
-  const phaseOrder = [
-    'prepared',
-    'copying',
-    'copied',
-    'promoting',
-    'promoted',
-    'configSwitched',
-    'linksUpdating',
-    'linksUpdated',
-    'sourcePreserved',
-    'sourceRemoved',
-  ] as const;
-  const targetIndex = phaseOrder.indexOf(targetPhase);
-  while (journal.getData().phase !== targetPhase) {
-    const data = journal.getData();
-    if (data.phase === 'promoting') {
-      const destinationStat = await fs.stat(data.destinationPath);
-      await journal.markPromoted(destinationStat.dev, destinationStat.ino);
-      continue;
-    }
-    if (data.phase === 'linksUpdated' && targetPhase === 'sourceRemoved') {
-      await journal.update('sourceRemoved');
-      continue;
-    }
-    const currentIndex = phaseOrder.indexOf(data.phase);
-    const nextPhase = phaseOrder[currentIndex + 1];
-    if (currentIndex < 0 || currentIndex >= targetIndex || nextPhase === undefined) {
-      throw new Error(`cannot advance migration journal from ${data.phase} to ${targetPhase}`);
-    }
-    await journal.update(nextPhase);
-  }
 }
 
 describe('Store 迁移恢复', () => {

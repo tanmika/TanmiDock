@@ -1,30 +1,17 @@
 /**
  * status 命令 - 查看项目状态
  */
-import path from 'path';
-import fs from 'fs/promises';
 import { Command } from 'commander';
-import { ensureInitialized } from '../core/guard.js';
+import { assertInitialized } from '../core/guard.js';
+import type { DependencyDiagnostic } from '../core/project-dependency-graph.js';
 import {
-  findCodepacConfig,
-  resolveProjectRootPath,
-} from '../core/parser.js';
-import {
-  dependencySelectionFromProject,
-  resolveProjectDependencyGraph,
-} from '../core/project-dependency-graph.js';
-import type {
-  DependencyDiagnostic,
-  ProjectDependencyNode,
-} from '../core/project-dependency-graph.js';
-import { getRegistry } from '../core/registry.js';
-import { openRegistryReadOnly } from '../core/registry-lifecycle.js';
-import * as linker from '../core/linker.js';
-import * as store from '../core/store.js';
-import { getBaseKeyForCodepac, shrinkHome } from '../core/platform.js';
+  StatusCollectionError,
+  StatusCollectionService,
+  type AllProjectsStatusCollection,
+  type ProjectStatusCollection,
+} from '../core/status-collection-service.js';
+import { shrinkHome } from '../core/platform.js';
 import { formatSize } from '../utils/disk.js';
-import { SpaceService } from '../core/space/service.js';
-import type { StoreSpaceSnapshot } from '../core/space/types.js';
 import {
   info,
   warn,
@@ -35,34 +22,15 @@ import {
   title,
   colorize,
   debug,
+  error,
   tree as printTree,
   withStdoutLogsSuppressed,
 } from '../utils/logger.js';
 import { selectWithCancel, PROMPT_CANCELLED } from '../utils/prompt.js';
-import { findSubmoduleConfigs } from '../utils/git.js';
 import type { TreeItem } from '../utils/logger.js';
-import { isMaterializedStoreDirectory } from '../core/store-write-protection.js';
+import { CommandFailure, EXIT_CODES, toCommandFailure } from '../utils/exit-codes.js';
 
-interface ManualRuleStatus {
-  key: string;
-  libName: string;
-  commit?: string;
-  platforms: string[];
-}
-
-interface StatusDependency {
-  libName: string;
-  commit: string;
-  localPath: string;
-}
-
-function toStatusDependency(node: ProjectDependencyNode): StatusDependency {
-  return {
-    libName: node.dependency.libName,
-    commit: node.dependency.commit,
-    localPath: path.resolve(node.targetDir, node.dependency.libName),
-  };
-}
+const statusCollectionService = new StatusCollectionService();
 
 function reportDependencyDiagnostics(diagnostics: DependencyDiagnostic[]): void {
   for (const diagnostic of diagnostics) {
@@ -75,18 +43,28 @@ function reportDependencyDiagnostics(diagnostics: DependencyDiagnostic[]): void 
   }
 }
 
-function parseManualRuleKey(key: string): { libName: string; commit?: string } {
-  const atIndex = key.lastIndexOf('@');
-  if (atIndex === -1) {
-    return { libName: key };
-  }
-  return { libName: key.slice(0, atIndex), commit: key.slice(atIndex + 1) };
-}
-
 interface StatusOptions {
   all?: boolean;
   tree?: boolean;
   json?: boolean;
+}
+
+function toStatusCommandFailure(err: unknown): CommandFailure {
+  if (err instanceof StatusCollectionError) {
+    return new CommandFailure({
+      exitCode:
+        err.kind === 'config'
+          ? EXIT_CODES.CONFIG
+          : err.kind === 'filesystem'
+            ? EXIT_CODES.IOERR
+            : err.kind === 'internal'
+              ? EXIT_CODES.SOFTWARE
+              : EXIT_CODES.NOINPUT,
+      message: err.message,
+      cause: err,
+    });
+  }
+  return toCommandFailure(err);
 }
 
 /**
@@ -113,20 +91,41 @@ export function createStatusCommand(): Command {
   td status --all --json   JSON 格式输出 (AI 调用)`
     )
     .action(async (projectPath: string | undefined, options: StatusOptions) => {
-      await ensureInitialized();
+      const runStatusCommand = async (): Promise<void> => {
+        const format = options.json ? 'json' : options.tree ? 'tree' : 'text';
+        debug(
+          `[status] 命令输入: project=${projectPath ?? 'interactive'}, all=${options.all ?? false}, ` +
+            `tree=${options.tree ?? false}, format=${format}`
+        );
+        try {
+          await assertInitialized();
 
-      // 有路径参数或 --all，直接执行
-      if (projectPath !== undefined || options.all) {
-        if (options.all) {
-          await showAllProjects(options);
-        } else {
-          await showStatus(projectPath!, options);
+          // 有路径参数或 --all，直接执行
+          if (projectPath !== undefined || options.all) {
+            if (options.all) {
+              await showAllProjects(options);
+            } else {
+              await showStatus(projectPath!, options);
+            }
+          } else {
+            await interactiveStatus();
+          }
+        } catch (err) {
+          const failure = toStatusCommandFailure(err);
+          error(failure.message);
+          debug(
+            `[status] 命令失败: project=${projectPath ?? 'interactive'}, all=${options.all ?? false}, ` +
+              `format=${format}, exitCode=${failure.exitCode}, message=${failure.message}, output=failed`
+          );
+          process.exitCode = failure.exitCode;
         }
-        return;
-      }
+      };
 
-      // 无参数，进入交互式界面
-      await interactiveStatus();
+      if (options.json) {
+        await withStdoutLogsSuppressed(runStatusCommand);
+      } else {
+        await runStatusCommand();
+      }
     });
 }
 
@@ -134,17 +133,12 @@ export function createStatusCommand(): Command {
  * 交互式状态查看
  */
 async function interactiveStatus(): Promise<void> {
-  const registry = await openRegistryReadOnly({ command: 'status-interactive' });
-  const projects = registry.listProjects();
-
-  // 检测当前目录是否是项目
   const cwd = process.cwd();
-  const configPath = await findCodepacConfig(cwd);
-  const hasCurrentProject = configPath !== null;
+  const context = await statusCollectionService.collectInteractiveContext(cwd);
 
   const choices: Array<{ value: string; name: string }> = [];
 
-  if (hasCurrentProject) {
+  if (context.hasCurrentProject) {
     choices.push({
       value: 'current',
       name: `当前项目 (${shrinkHome(cwd)})`,
@@ -153,7 +147,7 @@ async function interactiveStatus(): Promise<void> {
 
   choices.push({
     value: 'all',
-    name: `所有已链接项目 (${projects.length} 个)`,
+    name: `所有已链接项目 (${context.registeredProjectCount} 个)`,
   });
 
   choices.push({
@@ -193,73 +187,33 @@ export async function showStatus(projectPath: string, options: StatusOptions): P
 
 /** 状态计算保持单一实现，外层只负责机器可读输出的日志隔离。 */
 async function showStatusInternal(projectPath: string, options: StatusOptions): Promise<void> {
+  debug(
+    `[status] 单项目状态请求: input=${projectPath}, format=${options.json ? 'json' : 'text'}, ` +
+      'stage=collect'
+  );
+  const status = await statusCollectionService.collectProject(projectPath);
+  renderProjectStatus(status, options);
+}
+
+function renderProjectStatus(status: ProjectStatusCollection, options: StatusOptions): void {
   const {
     absolutePath,
     normalizedPath,
-    configPath: resolvedConfigPath,
-  } = await resolveProjectRootPath(projectPath);
-
-  // 检查项目路径
-  try {
-    const stat = await fs.stat(absolutePath);
-    if (!stat.isDirectory()) {
-      warn(`路径不是目录: ${absolutePath}`);
-      process.exit(1);
-    }
-  } catch {
-    warn(`路径不存在: ${absolutePath}`);
-    process.exit(1);
-  }
-
-  if (!resolvedConfigPath) {
-    warn('找不到 codepac-dep.json 配置文件，已搜索: 3rdparty, .');
-    process.exit(1);
-  }
-  const configPath = resolvedConfigPath;
-
-  // 加载注册表
-  const registry = await openRegistryReadOnly({ command: 'status-project' });
-  const statusStorePath = await store.getStorePath();
-
-  const projectInfo = registry.getProject(registry.hashPath(normalizedPath));
-  const registeredPath = normalizedPath;
-  const selection = dependencySelectionFromProject(projectInfo);
-  debug(
-    `[status] 依赖图请求: input=${projectPath}, project=${normalizedPath}, config=${configPath}, ` +
-      `platforms=${projectInfo?.platforms.join(',') || 'all'}, ` +
-      `optional=${selection.optionalConfigs.join(',') || 'none'}, ` +
-      `submodules=${selection.submodules === 'all' ? 'all' : selection.submodules.map((item) => item.relativePath).join(',') || 'none'}`
-  );
-  const dependencyGraph = await resolveProjectDependencyGraph({
-    projectRoot: normalizedPath,
-    configPath,
-    platforms: projectInfo?.platforms ?? [],
-    selection,
-  });
-  debug(
-    `[status] 依赖图返回: project=${normalizedPath}, nodes=${dependencyGraph.nodes.length}, ` +
-      `diagnostics=${dependencyGraph.diagnostics.length}, ` +
-      `errors=${dependencyGraph.diagnostics.filter((item) => item.severity === 'error').length}`
-  );
-  const dependencies = dependencyGraph.nodes
-    .filter((node) => !node.scope)
-    .map(toStatusDependency);
-  const allProjectDependencies = dependencyGraph.nodes.map(toStatusDependency);
-  const projectLibNames = new Set(allProjectDependencies.map((dep) => dep.libName));
-  const projectRuleKeys = new Set(allProjectDependencies.map((dep) => `${dep.libName}@${dep.commit}`));
-  const manualRules: ManualRuleStatus[] = registry.listManualUnavailableRules()
-    .filter((rule) => projectLibNames.has(rule.key) || projectRuleKeys.has(rule.key))
-    .map((rule) => {
-      const parsed = parseManualRuleKey(rule.key);
-      return { key: rule.key, libName: parsed.libName, commit: parsed.commit, platforms: rule.platforms };
-    });
+    projectInfo,
+    dependencies,
+    manualRules,
+    diagnostics,
+    brokenList,
+    unlinkedList,
+    submodules,
+  } = status;
 
   // 显示项目信息
   title(`项目: ${shrinkHome(absolutePath)}`);
 
   if (projectInfo) {
-    if (registeredPath !== absolutePath) {
-      info(`注册路径: ${shrinkHome(registeredPath)}`);
+    if (normalizedPath !== absolutePath) {
+      info(`注册路径: ${shrinkHome(normalizedPath)}`);
     }
     info(`最后链接: ${formatDate(projectInfo.lastLinked)}`);
     info(`平台: ${projectInfo.platforms.join(', ') || '未指定'}`);
@@ -271,96 +225,11 @@ async function showStatusInternal(projectPath: string, options: StatusOptions): 
     info(`手动平台缺失规则: ${manualRules.length} 条`);
   }
 
-  if (!options.json && dependencyGraph.diagnostics.length > 0) {
-    reportDependencyDiagnostics(dependencyGraph.diagnostics);
+  if (!options.json && diagnostics.length > 0) {
+    reportDependencyDiagnostics(diagnostics);
   }
 
   blank();
-
-  // 分析依赖状态
-  let linked = 0;
-  let broken = 0;
-  let unlinked = 0;
-  const brokenList: string[] = [];
-  const unlinkedList: string[] = [];
-
-  for (const dep of dependencies) {
-    const linkStatus = await checkLinkStatus(
-      dep.localPath,
-      path.join(statusStorePath, dep.libName, dep.commit, '_shared')
-    );
-
-    if (linkStatus.isLinked) {
-      if (linkStatus.isValid) {
-        linked++;
-      } else {
-        broken++;
-        brokenList.push(`${dep.libName} (${dep.commit.slice(0, 7)})`);
-      }
-    } else {
-      unlinked++;
-      unlinkedList.push(`${dep.libName} (${dep.commit.slice(0, 7)}) - ${linkStatus.reason}`);
-    }
-  }
-
-  // 检测 submodule 依赖
-  const statusCodepacPlatforms = (projectInfo?.platforms ?? []).map((platform) => getBaseKeyForCodepac(platform));
-  const submoduleConfigs = await findSubmoduleConfigs(normalizedPath, '', 0, statusCodepacPlatforms);
-  interface SubmoduleStatus {
-    name: string;
-    path: string;
-    depCount: number;
-    isLinked: boolean;
-    linked: number;
-    broken: number;
-    unlinked: number;
-    brokenList: string[];
-    unlinkedList: string[];
-  }
-  const submoduleStatuses: SubmoduleStatus[] = [];
-
-  for (const sub of submoduleConfigs) {
-    const isLinked = projectInfo?.submodules?.includes(sub.relativePath) ?? false;
-    const subStatus: SubmoduleStatus = {
-      name: sub.name,
-      path: sub.relativePath,
-      depCount: sub.depCount,
-      isLinked,
-      linked: 0,
-      broken: 0,
-      unlinked: 0,
-      brokenList: [],
-      unlinkedList: [],
-    };
-
-    if (isLinked) {
-      const subDeps = dependencyGraph.nodes
-        .filter((node) => node.scope === sub.relativePath)
-        .map(toStatusDependency);
-      subStatus.depCount = subDeps.length;
-
-      for (const dep of subDeps) {
-        const linkStatus = await checkLinkStatus(
-          dep.localPath,
-          path.join(statusStorePath, dep.libName, dep.commit, '_shared')
-        );
-
-        if (linkStatus.isLinked) {
-          if (linkStatus.isValid) {
-            subStatus.linked++;
-          } else {
-            subStatus.broken++;
-            subStatus.brokenList.push(`${dep.libName} (${dep.commit.slice(0, 7)})`);
-          }
-        } else {
-          subStatus.unlinked++;
-          subStatus.unlinkedList.push(`${dep.libName} (${dep.commit.slice(0, 7)}) - ${linkStatus.reason}`);
-        }
-      }
-    }
-
-    submoduleStatuses.push(subStatus);
-  }
 
   // JSON 输出
   if (options.json) {
@@ -368,49 +237,47 @@ async function showStatusInternal(projectPath: string, options: StatusOptions): 
       project: absolutePath,
       lastLinked: projectInfo?.lastLinked ?? null,
       platforms: projectInfo?.platforms ?? [],
-      dependencies: {
-        total: dependencies.length,
-        linked,
-        broken,
-        unlinked,
-      },
+      dependencies,
       manualUnavailableRules: manualRules,
-      diagnostics: dependencyGraph.diagnostics,
+      diagnostics,
       brokenList,
       unlinkedList,
     };
-    if (submoduleStatuses.length > 0) {
-      output.submodules = submoduleStatuses.map(s => ({
-        name: s.name,
-        path: s.path,
-        isLinked: s.isLinked,
+    if (submodules.length > 0) {
+      output.submodules = submodules.map((submodule) => ({
+        name: submodule.name,
+        path: submodule.path,
+        isLinked: submodule.isLinked,
         dependencies: {
-          total: s.isLinked ? s.linked + s.broken + s.unlinked : s.depCount,
-          linked: s.linked,
-          broken: s.broken,
-          unlinked: s.unlinked,
+          total: submodule.isLinked
+            ? submodule.linked + submodule.broken + submodule.unlinked
+            : submodule.depCount,
+          linked: submodule.linked,
+          broken: submodule.broken,
+          unlinked: submodule.unlinked,
         },
       }));
     }
     debug(
-      `[status] 状态输出完成: format=json, project=${normalizedPath}, main=${dependencies.length}, ` +
-        `linked=${linked}, broken=${broken}, unlinked=${unlinked}, submodules=${submoduleStatuses.length}, ` +
-        `diagnostics=${dependencyGraph.diagnostics.length}`
+      `[status] 状态输出完成: format=json, project=${normalizedPath}, main=${dependencies.total}, ` +
+        `linked=${dependencies.linked}, broken=${dependencies.broken}, ` +
+        `unlinked=${dependencies.unlinked}, submodules=${submodules.length}, ` +
+        `diagnostics=${diagnostics.length}`
     );
     console.log(JSON.stringify(output, null, 2));
     return;
   }
 
   // 显示统计
-  info(`依赖状态 (${dependencies.length} 个):`);
-  success(`  已链接: ${linked}`);
+  info(`依赖状态 (${dependencies.total} 个):`);
+  success(`  已链接: ${dependencies.linked}`);
 
-  if (broken > 0) {
-    warn(`  链接失效: ${broken}`);
+  if (dependencies.broken > 0) {
+    warn(`  链接失效: ${dependencies.broken}`);
   }
 
-  if (unlinked > 0) {
-    warn(`  未链接: ${unlinked}`);
+  if (dependencies.unlinked > 0) {
+    warn(`  未链接: ${dependencies.unlinked}`);
   }
 
   // 显示详情
@@ -439,10 +306,10 @@ async function showStatusInternal(projectPath: string, options: StatusOptions): 
   }
 
   // 显示 submodule 状态
-  if (submoduleStatuses.length > 0) {
+  if (submodules.length > 0) {
     blank();
     separator();
-    for (const sub of submoduleStatuses) {
+    for (const sub of submodules) {
       if (!sub.isLinked) {
         info(`[${sub.name}] 子模块 (${sub.depCount} 个依赖) - 未链接`);
         continue;
@@ -470,15 +337,16 @@ async function showStatusInternal(projectPath: string, options: StatusOptions): 
   }
 
   // 建议
-  if (broken > 0 || unlinked > 0) {
+  if (dependencies.broken > 0 || dependencies.unlinked > 0) {
     blank();
     separator();
     hint('运行 td link 更新链接');
   }
   debug(
-    `[status] 状态输出完成: format=text, project=${normalizedPath}, main=${dependencies.length}, ` +
-      `linked=${linked}, broken=${broken}, unlinked=${unlinked}, submodules=${submoduleStatuses.length}, ` +
-      `diagnostics=${dependencyGraph.diagnostics.length}`
+    `[status] 状态输出完成: format=text, project=${normalizedPath}, main=${dependencies.total}, ` +
+      `linked=${dependencies.linked}, broken=${dependencies.broken}, ` +
+      `unlinked=${dependencies.unlinked}, submodules=${submodules.length}, ` +
+      `diagnostics=${diagnostics.length}`
   );
 }
 
@@ -497,43 +365,43 @@ export async function showAllProjects(options: StatusOptions): Promise<void> {
 async function showAllProjectsInternal(options: StatusOptions): Promise<void> {
   debug(
     `[status] 全项目状态请求: format=${options.json ? 'json' : options.tree ? 'tree' : 'text'}, ` +
-      `tree=${options.tree ?? false}`
+      `tree=${options.tree ?? false}, stage=collect`
   );
-  const registry = await openRegistryReadOnly({ command: 'status-all-projects' });
+  const status = await statusCollectionService.collectAllProjects();
+  renderAllProjectsStatus(status, options);
+}
 
-  const projects = registry.listProjects();
-  const libraries = registry.listLibraries();
-  const spaceService = new SpaceService(registry, await store.getStorePath());
-  const spaceSnapshot = await spaceService.buildSnapshot('summary');
-  const projectReports = Object.fromEntries(
-    projects.map((project) => {
-      const projectHash = registry.hashPath(project.path);
-      return [projectHash, spaceService.getProjectReport(spaceSnapshot, projectHash)];
-    })
-  );
-  const sharingReport = spaceService.getSharingReport(spaceSnapshot);
+function renderAllProjectsStatus(
+  status: AllProjectsStatusCollection,
+  options: StatusOptions
+): void {
+  const { projects, libraries, items, projectReports, snapshot, sharing } = status;
 
   if (options.json) {
     debug(
       `[status] 全项目状态输出完成: format=json, projects=${projects.length}, ` +
-        `libraries=${libraries.length}, snapshot=${spaceSnapshot.id}, ` +
-        `physical=${spaceSnapshot.totals.physical.bytes}, registered=${spaceSnapshot.totals.registered.bytes}`
+        `libraries=${libraries.length}, snapshot=${snapshot.id}, ` +
+        `physical=${snapshot.totals.physical.bytes}, registered=${snapshot.totals.registered.bytes}`
     );
     console.log(JSON.stringify({
       projects,
       libraries,
       space: {
-        snapshotId: spaceSnapshot.id,
-        totals: spaceSnapshot.totals,
+        snapshotId: snapshot.id,
+        totals: snapshot.totals,
         projectReports,
-        sharing: sharingReport,
+        sharing,
       },
     }, null, 2));
     return;
   }
 
   if (options.tree) {
-    await showTreeView(spaceSnapshot, projects);
+    showTreeView(status);
+    debug(
+      `[status] 全项目状态输出完成: format=tree, projects=${projects.length}, ` +
+        `libraries=${libraries.length}, snapshot=${snapshot.id}`
+    );
     return;
   }
 
@@ -542,6 +410,10 @@ async function showAllProjectsInternal(options: StatusOptions): Promise<void> {
     info('暂无已链接的项目');
     blank();
     hint('使用 td link <path> 链接项目');
+    debug(
+      `[status] 全项目状态输出完成: format=text, projects=0, libraries=${libraries.length}, ` +
+        `snapshot=${snapshot.id}`
+    );
     return;
   }
 
@@ -549,11 +421,10 @@ async function showAllProjectsInternal(options: StatusOptions): Promise<void> {
   blank();
 
   let index = 1;
-  for (const project of projects) {
+  for (const item of items) {
+    const { project } = item;
     const displayPath = shrinkHome(project.path);
-    const pathExists = await checkPathExists(project.path);
-    const projectHash = registry.hashPath(project.path);
-    const projectSize = projectReports[projectHash]?.total.bytes ?? 0;
+    const projectSize = item.report.total.bytes;
 
     info(`  ${index}. ${displayPath}`);
     info(`     最后链接: ${formatDate(project.lastLinked)}`);
@@ -561,7 +432,7 @@ async function showAllProjectsInternal(options: StatusOptions): Promise<void> {
     info(`     依赖: ${project.dependencies.length} 个`);
     info(`     依赖容量: ${formatSize(projectSize)}`);
 
-    if (!pathExists) {
+    if (!item.pathExists) {
       warn(`     [warn] 路径不存在（项目可能已删除）`);
     }
 
@@ -571,32 +442,27 @@ async function showAllProjectsInternal(options: StatusOptions): Promise<void> {
 
   // 显示空间统计
   separator();
-  info(`实际占用: ${formatSize(spaceSnapshot.totals.physical.bytes)}`);
-  if (spaceSnapshot.totals.differenceBytes !== 0) {
-    warn(`登记容量: ${formatSize(spaceSnapshot.totals.registered.bytes)}，运行 td check 查看差异`);
+  info(`实际占用: ${formatSize(snapshot.totals.physical.bytes)}`);
+  if (snapshot.totals.differenceBytes !== 0) {
+    warn(`登记容量: ${formatSize(snapshot.totals.registered.bytes)}，运行 td check 查看差异`);
   }
-  if (sharingReport.saved.bytes > 0) {
-    success(`共享节省约: ${formatSize(sharingReport.saved.bytes)}`);
+  if (sharing.saved.bytes > 0) {
+    success(`共享节省约: ${formatSize(sharing.saved.bytes)}`);
   }
+  debug(
+    `[status] 全项目状态输出完成: format=text, projects=${projects.length}, ` +
+      `libraries=${libraries.length}, snapshot=${snapshot.id}, ` +
+      `physical=${snapshot.totals.physical.bytes}, registered=${snapshot.totals.registered.bytes}`
+  );
 }
 
 /**
  * 显示树状视图
  */
-async function showTreeView(
-  snapshot: StoreSpaceSnapshot,
-  projects: Array<{ path: string }>
-): Promise<void> {
-  const registry = getRegistry();
+function showTreeView(status: AllProjectsStatusCollection): void {
+  const { snapshot, projectPathsByHash } = status;
   title(`Store: ${formatSize(snapshot.totals.physical.bytes)} (${snapshot.commits.length} 个版本)`);
   blank();
-
-  // 构建项目 hash 到路径的映射
-  const hashToPath: Record<string, string> = {};
-  for (const project of projects) {
-    const hash = registry.hashPath(project.path);
-    hashToPath[hash] = shrinkHome(project.path);
-  }
 
   // 构建树
   const treeItems: TreeItem[] = [];
@@ -607,9 +473,9 @@ async function showTreeView(
     const children: TreeItem[] = [];
     const references = [...new Set(commit.segments.flatMap((segment) => segment.projectRefs))];
     for (const refHash of references) {
-      const projectPath = hashToPath[refHash];
+      const projectPath = projectPathsByHash[refHash];
       if (projectPath) {
-        children.push({ label: projectPath });
+        children.push({ label: shrinkHome(projectPath) });
       }
     }
 
@@ -621,78 +487,6 @@ async function showTreeView(
   }
 
   printTree(treeItems);
-}
-
-/**
- * 链接状态检查结果
- */
-interface LinkStatus {
-  isLinked: boolean;
-  isValid: boolean;
-  reason: string;
-}
-
-/**
- * 检查目录的链接状态
- */
-async function checkLinkStatus(
-  localPath: string,
-  expectedGeneralSource?: string
-): Promise<LinkStatus> {
-  try {
-    await fs.access(localPath);
-  } catch {
-    return { isLinked: false, isValid: false, reason: '不存在' };
-  }
-
-  const isTopLevelLink = await linker.isSymlink(localPath);
-  if (isTopLevelLink) {
-    const isValid = await linker.isValidLink(localPath);
-    return { isLinked: true, isValid, reason: '' };
-  }
-
-  if (
-    expectedGeneralSource &&
-    (await isMaterializedStoreDirectory(localPath, expectedGeneralSource))
-  ) {
-    return { isLinked: true, isValid: true, reason: '' };
-  }
-
-  try {
-    const entries = await fs.readdir(localPath, { withFileTypes: true });
-    let hasSymlink = false;
-    let allValid = true;
-
-    for (const entry of entries) {
-      const entryPath = path.join(localPath, entry.name);
-      if (await linker.isSymlink(entryPath)) {
-        hasSymlink = true;
-        if (!(await linker.isValidLink(entryPath))) {
-          allValid = false;
-        }
-      }
-    }
-
-    if (hasSymlink) {
-      return { isLinked: true, isValid: allValid, reason: '' };
-    }
-  } catch {
-    // 读取目录失败
-  }
-
-  return { isLinked: false, isValid: false, reason: '普通目录' };
-}
-
-/**
- * 检查路径是否存在
- */
-async function checkPathExists(p: string): Promise<boolean> {
-  try {
-    await fs.access(p);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**

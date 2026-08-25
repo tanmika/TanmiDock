@@ -1,12 +1,12 @@
 import * as config from '../config.js';
 import { getRegistry } from '../registry.js';
-import * as store from '../store.js';
-import {
-  prepareRegistryForWrite,
-  RegistryWritePreparationError,
-} from '../registry-lifecycle.js';
+import type RegistryManager from '../registry.js';
 import { SpaceService } from '../space/service.js';
 import { CleanupExecutionError } from '../space/cleanup-executor.js';
+import {
+  WriteRecoveryCoordinator,
+  WriteRecoveryCoordinatorError,
+} from '../write-recovery-coordinator.js';
 import type { SpaceSnapshotProgress } from '../space/types.js';
 import { withGlobalLock } from '../../utils/global-lock.js';
 import { debug } from '../../utils/logger.js';
@@ -88,6 +88,9 @@ function addPreparationRecoveryPresentation(
     preparation.recoveredCleanupGroups > 0
       ? `清理组 ${preparation.recoveredCleanupGroups}`
       : undefined,
+    preparation.recoveredStoreMigrations > 0
+      ? `Store 迁移 ${preparation.recoveredStoreMigrations}`
+      : undefined,
   ].filter((item): item is string => item !== undefined);
   if (recovered.length === 0) return;
   presentation.push({
@@ -115,7 +118,7 @@ function addPreparationInterruptionPresentation(
     level: 'info',
     message:
       `写入准备恢复: 项目事务 ${projectTransactions}，Store 变更 ${storeChanges}，` +
-      `清理组 ${cleanupGroups}`,
+      `清理组 ${cleanupGroups}，Store 迁移 ${interruption.recoveredStoreMigrations ?? 'unknown'}`,
   });
   const cleanup = interruption.cleanupExecution;
   if (!cleanup) return;
@@ -158,16 +161,17 @@ export async function prepareCheckState(readOnly: boolean): Promise<void> {
       return;
     }
     await config.load();
-    const storeRoot = await store.getStorePath();
-    const preparation = await prepareRegistryForWrite({
+    const preparation = await new WriteRecoveryCoordinator().prepare({
       command: 'check-scan-preparation',
-      storeRoot,
     });
     debugResultSafely(
       `[check] 写入型前置恢复完成: pendingStoreChanges=${storeChangeLogs.pending.length}, ` +
         `recoveredProjectTransactions=${preparation.recoveredProjectTransactions}, ` +
         `recoveredStoreChanges=${preparation.recoveredStoreChanges}, ` +
-        `registryMigrated=${preparation.migration.changed}, configMigration=completed`,
+        `recoveredCleanupGroups=${preparation.recoveredCleanupGroups}, ` +
+        `recoveredStoreMigrations=${preparation.recoveredStoreMigrations}, ` +
+        `initialStore=${preparation.initialStorePath}, store=${preparation.storePath}, ` +
+        `registryMigrated=${preparation.registryMigration.changed}, configMigration=completed`,
       'check-preparation-complete'
     );
   });
@@ -207,19 +211,28 @@ function notifySpaceProgressSafely(
   };
 }
 
-/** 修复链统一写入准备：历史恢复和迁移全部完成后，再恢复清理日志并重新读取 Registry。 */
+interface PreparedRepairState {
+  preparation: RepairPreparationResult;
+  registry: RegistryManager;
+  storeRoot: string;
+}
+
+/** 修复链统一写入准备：全部历史恢复完成后，返回最终 Store 与 Registry。 */
 async function prepareRepairState(
-  command: 'check-fix' | 'check-fix-corrupted-stores',
-  storeRoot: string
-): Promise<RepairPreparationResult> {
-  let preparation: Awaited<ReturnType<typeof prepareRegistryForWrite>>;
+  command: 'check-fix' | 'check-fix-corrupted-stores'
+): Promise<PreparedRepairState> {
+  let preparation: Awaited<ReturnType<WriteRecoveryCoordinator['prepare']>>;
   try {
-    preparation = await prepareRegistryForWrite({ command, storeRoot });
+    preparation = await new WriteRecoveryCoordinator().prepare({ command });
   } catch (err) {
-    const progress = err instanceof RegistryWritePreparationError ? err.progress : undefined;
-    const cause = err instanceof RegistryWritePreparationError ? (err.cause ?? err) : err;
+    const progress = err instanceof WriteRecoveryCoordinatorError ? err.progress : undefined;
+    const recoveryCause = err instanceof WriteRecoveryCoordinatorError ? (err.cause ?? err) : err;
+    const cleanupError = recoveryCause instanceof CleanupExecutionError ? recoveryCause : undefined;
+    const cause = cleanupError ? (cleanupError.cause ?? cleanupError) : recoveryCause;
     const storeRecoveryNotStarted =
-      progress?.stage === 'recover-project-transactions' || progress?.stage === 'reload-registry';
+      progress?.stage === 'read-initial-store' ||
+      progress?.stage === 'recover-project-transactions' ||
+      progress?.stage === 'reload-registry-after-project-recovery';
     const interruption: RepairPreparationInterruption = {
       stage: 'registry-preparation',
       ...(progress?.recoveredProjectTransactions === undefined
@@ -230,127 +243,72 @@ async function prepareRepairState(
         : progress?.recoveredStoreChanges === undefined
           ? {}
           : { recoveredStoreChanges: progress.recoveredStoreChanges }),
+      ...(progress?.recoveredCleanupGroups === undefined
+        ? {}
+        : { recoveredCleanupGroups: progress.recoveredCleanupGroups }),
+      ...(progress?.recoveredStoreMigrations === undefined
+        ? {}
+        : { recoveredStoreMigrations: progress.recoveredStoreMigrations }),
+      ...(progress && progress.stage !== 'migrate-registry-history'
+        ? { registryMigrated: false }
+        : {}),
       registryState:
-        progress?.stage === 'recover-project-transactions' ? 'unknown' : 'uncertain',
+        cleanupError?.execution.registryState ??
+        (progress?.stage === 'recover-project-transactions' ? 'unknown' : 'uncertain'),
+      ...(cleanupError ? { cleanupExecution: cleanupError.execution } : {}),
       cause,
       preparationProgress: {
         projectTransactions: progress?.recoveredProjectTransactions ?? 'unknown',
         storeChanges: storeRecoveryNotStarted
           ? 0
           : (progress?.recoveredStoreChanges ?? 'unknown'),
-        migration: progress?.migrationState ?? 'unknown',
-        cleanupGroups: 0,
+        migration:
+          progress?.stage === 'migrate-registry-history' ? 'unknown' : 'not-started',
+        cleanupGroups: progress?.recoveredCleanupGroups ?? 'unknown',
       },
     };
     debugResultSafely(
-      `[check] 修复写入准备中断: command=${command}, store=${storeRoot}, ` +
-        `stage=registry-preparation, lifecycleStage=${progress?.stage ?? 'unknown'}, ` +
+      `[check] 修复写入准备中断: command=${command}, ` +
+        `initialStore=${progress?.initialStorePath ?? 'unknown'}, store=${progress?.storePath ?? 'unknown'}, ` +
+        `stage=registry-preparation, recoveryStage=${progress?.stage ?? 'unknown'}, ` +
         `recoveredProjectTransactions=${interruption.preparationProgress?.projectTransactions ?? 'unknown'}, ` +
         `recoveredStoreChanges=${interruption.preparationProgress?.storeChanges ?? 'unknown'}, ` +
-        `recoveredCleanupGroups=0, registryState=${interruption.registryState}, ` +
-        `message=${(err as Error).message}, next=stop-before-cleanup-recovery`,
+        `recoveredCleanupGroups=${interruption.preparationProgress?.cleanupGroups ?? 'unknown'}, ` +
+        `recoveredStoreMigrations=${interruption.recoveredStoreMigrations ?? 'unknown'}, ` +
+        `registryState=${interruption.registryState}, message=${(err as Error).message}, ` +
+        'next=stop-before-revalidation',
       `repair-registry-preparation-interrupted:${command}`
-    );
-    throw new RepairPreparationError((err as Error).message, interruption, undefined, { cause });
-  }
-  const cleanupExecutor = new SpaceService(preparation.registry, storeRoot).createCleanupExecutor();
-  debugResultSafely(
-    `[check] 修复写入准备调用: command=${command}, module=CleanupExecutor.recoverPending, ` +
-      `store=${storeRoot}, state=recover-cleanup-journals`,
-    `repair-cleanup-recovery-call:${command}`
-  );
-  let recoveredCleanupGroups: number;
-  try {
-    recoveredCleanupGroups = await cleanupExecutor.recoverPending();
-  } catch (err) {
-    const cause = err instanceof CleanupExecutionError ? (err.cause ?? err) : err;
-    const interruption: RepairPreparationInterruption = {
-      stage: 'cleanup-recovery',
-      recoveredProjectTransactions: preparation.recoveredProjectTransactions,
-      recoveredStoreChanges: preparation.recoveredStoreChanges,
-      registryMigrated: preparation.migration.changed,
-      registryState:
-        err instanceof CleanupExecutionError ? err.execution.registryState : 'uncertain',
-      ...(err instanceof CleanupExecutionError ? { cleanupExecution: err.execution } : {}),
-      ...(err instanceof CleanupExecutionError
-        ? {}
-        : {
-            preparationProgress: {
-              projectTransactions: preparation.recoveredProjectTransactions,
-              storeChanges: preparation.recoveredStoreChanges,
-              migration: preparation.migration.changed ? 'completed' : 'not-started',
-              cleanupGroups: 'unknown' as const,
-            },
-          }),
-      cause,
-    };
-    debugResultSafely(
-      `[check] 修复写入准备中断: command=${command}, store=${storeRoot}, ` +
-        `recoveredProjectTransactions=${interruption.recoveredProjectTransactions}, ` +
-        `recoveredStoreChanges=${interruption.recoveredStoreChanges}, ` +
-        `registryMigrated=${interruption.registryMigrated}, ` +
-        `cleanupPlan=${interruption.cleanupExecution?.result.planId ?? 'unknown'}, ` +
-        `cleanupRecoveredGroups=${interruption.cleanupExecution?.recovery?.recoveredGroups ?? 0}, ` +
-        `cleanupStage=${interruption.cleanupExecution?.interruption.stage ?? 'inspection'}, ` +
-        `cleanupState=${interruption.cleanupExecution?.interruption.state ?? 'unknown'}, ` +
-        `message=${(err as Error).message}, ` +
-        'next=stop-before-registry-reload-and-revalidation',
-      `repair-preparation-interrupted:${command}`
     );
     throw new RepairPreparationError(
       (err as Error).message,
       interruption,
-      err instanceof CleanupExecutionError ? err : undefined,
-      {
-        cause,
-      }
+      cleanupError,
+      { cause }
     );
-  }
-  try {
-    debugResultSafely(
-      `[check] 修复写入准备调用: command=${command}, module=RegistryManager.reload, ` +
-        `store=${storeRoot}, recoveredCleanupGroups=${recoveredCleanupGroups}, state=reload-registry`,
-      `repair-registry-reload-call:${command}`
-    );
-    await preparation.registry.reload();
-  } catch (err) {
-    const interruption: RepairPreparationInterruption = {
-      stage: 'registry-reload',
-      recoveredProjectTransactions: preparation.recoveredProjectTransactions,
-      recoveredStoreChanges: preparation.recoveredStoreChanges,
-      recoveredCleanupGroups,
-      registryMigrated: preparation.migration.changed,
-      registryState: 'uncertain',
-      cause: err,
-    };
-    debugResultSafely(
-      `[check] 修复写入准备中断: command=${command}, store=${storeRoot}, stage=registry-reload, ` +
-        `recoveredProjectTransactions=${preparation.recoveredProjectTransactions}, ` +
-        `recoveredStoreChanges=${preparation.recoveredStoreChanges}, ` +
-        `recoveredCleanupGroups=${recoveredCleanupGroups}, registryState=uncertain, ` +
-        `message=${(err as Error).message}, next=stop-before-revalidation`,
-      `repair-registry-reload-interrupted:${command}`
-    );
-    throw new RepairPreparationError((err as Error).message, interruption, undefined, {
-      cause: err,
-    });
   }
   const result: RepairPreparationResult = {
     recoveredProjectTransactions: preparation.recoveredProjectTransactions,
     recoveredStoreChanges: preparation.recoveredStoreChanges,
-    recoveredCleanupGroups,
-    registryMigrated: preparation.migration.changed,
+    recoveredCleanupGroups: preparation.recoveredCleanupGroups,
+    recoveredStoreMigrations: preparation.recoveredStoreMigrations,
+    registryMigrated: preparation.registryMigration.changed,
   };
   debugResultSafely(
-    `[check] 修复写入准备完成: command=${command}, store=${storeRoot}, ` +
+    `[check] 修复写入准备完成: command=${command}, initialStore=${preparation.initialStorePath}, ` +
+      `store=${preparation.storePath}, ` +
       `recoveredProjectTransactions=${result.recoveredProjectTransactions}, ` +
       `recoveredStoreChanges=${result.recoveredStoreChanges}, ` +
       `recoveredCleanupGroups=${result.recoveredCleanupGroups}, ` +
+      `recoveredStoreMigrations=${result.recoveredStoreMigrations}, ` +
       `registryMigrated=${result.registryMigrated}, registryReloaded=true, ` +
       'next=integrity-revalidation',
     `repair-preparation-complete:${command}`
   );
-  return result;
+  return {
+    preparation: result,
+    registry: preparation.registry,
+    storeRoot: preparation.storePath,
+  };
 }
 
 function preparationChanged(preparation: RepairPreparationResult | undefined): boolean {
@@ -359,6 +317,7 @@ function preparationChanged(preparation: RepairPreparationResult | undefined): b
     (preparation.recoveredProjectTransactions > 0 ||
       preparation.recoveredStoreChanges > 0 ||
       preparation.recoveredCleanupGroups > 0 ||
+      preparation.recoveredStoreMigrations > 0 ||
       preparation.registryMigrated)
   );
 }
@@ -379,11 +338,10 @@ export async function coordinateConfirmedRepair(
     presentation,
   };
   await withGlobalLock(async () => {
-    const storeRoot = await store.getStorePath();
-    let preparation: RepairPreparationResult | undefined;
+    let preparedState: PreparedRepairState;
     try {
-      preparation = await prepareRepairState('check-fix', storeRoot);
-      addPreparationRecoveryPresentation(presentation, preparation);
+      preparedState = await prepareRepairState('check-fix');
+      addPreparationRecoveryPresentation(presentation, preparedState.preparation);
     } catch (err) {
       const message = (err as Error).message;
       if (err instanceof RepairPreparationError) {
@@ -391,7 +349,7 @@ export async function coordinateConfirmedRepair(
       }
       addPresentationError(presentation, `修复写入准备失败: ${message}`);
       debugResultSafely(
-        `[check] 修复协调失败: stage=preparation, store=${storeRoot}, message=${message}, ` +
+        `[check] 修复协调失败: stage=preparation, store=unknown, message=${message}, ` +
           'output=preserve-preparation-state',
         'repair-coordination-preparation-failure'
       );
@@ -413,6 +371,7 @@ export async function coordinateConfirmedRepair(
       };
       return;
     }
+    const { preparation, registry, storeRoot } = preparedState;
 
     let currentIntegrity: IntegrityIssue;
     try {
@@ -458,7 +417,7 @@ export async function coordinateConfirmedRepair(
         if (!sourceSpace.calibrationPlan) {
           throw new Error('缺少用户确认的空间校准计划，请重新运行 td check');
         }
-        const service = new SpaceService(getRegistry(), storeRoot);
+        const service = new SpaceService(registry, storeRoot);
         debugResultSafely(
           `[check] 空间复核调用: module=SpaceService.buildSnapshot, store=${storeRoot}, ` +
             `sourceSnapshot=${sourceSpace.snapshotId ?? 'none'}, ` +
@@ -658,8 +617,8 @@ export async function coordinateCorruptedStoreRepair(
     presentation,
   };
   await withGlobalLock(async () => {
-    const storeRoot = await store.getStorePath();
-    const preparation = await prepareRepairState('check-fix-corrupted-stores', storeRoot);
+    const preparedState = await prepareRepairState('check-fix-corrupted-stores');
+    const { preparation, storeRoot } = preparedState;
     debugResultSafely(
       `[check] 损坏 Store 数据复核调用: module=inspectCorruptedStores, store=${storeRoot}, ` +
         `requested=${requested.length}, recoveredCleanupGroups=${preparation.recoveredCleanupGroups}`,

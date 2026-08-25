@@ -3228,5 +3228,373 @@ describe('registry', () => {
         expect(registry.getStore('libA:commit-a:wasm')?.unlinkedAt).toBeUndefined();
       });
     });
+
+    it('returns parsed and isolated manual unavailable rules', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {},
+          manualUnavailablePlatforms: {
+            libGlobal: ['wasm'],
+            '@scope/lib': ['android'],
+            '@scope/lib@commit-a': ['ios'],
+          },
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      const rules = registry.listManualUnavailableRules();
+      expect(rules).toEqual([
+        {
+          key: '["@scope/lib",null]',
+          libName: '@scope/lib',
+          platforms: ['android'],
+        },
+        {
+          key: '["@scope/lib","commit-a"]',
+          libName: '@scope/lib',
+          commit: 'commit-a',
+          platforms: ['ios'],
+        },
+        {
+          key: '["libGlobal",null]',
+          libName: 'libGlobal',
+          platforms: ['wasm'],
+        },
+      ]);
+
+      rules[0].platforms.push('windows');
+      expect(registry.listManualUnavailableRules()[0].platforms).toEqual(['android']);
+    });
+
+    it('keeps structured general and exact rules distinct when a library name contains @', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {},
+          manualUnavailablePlatforms: {
+            'foo@bar': ['legacy-ios'],
+          },
+          manualUnavailableRules: [
+            { libName: 'foo@bar', platforms: ['wasm'] },
+            { libName: 'foo@bar', commit: 'commit-a', platforms: ['android'] },
+          ],
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      expect(registry.listManualUnavailableRules()).toEqual(
+        expect.arrayContaining([
+          {
+            key: '["foo","bar"]',
+            libName: 'foo',
+            commit: 'bar',
+            platforms: ['legacy-ios'],
+          },
+          {
+            key: '["foo@bar",null]',
+            libName: 'foo@bar',
+            platforms: ['wasm'],
+          },
+          {
+            key: '["foo@bar","commit-a"]',
+            libName: 'foo@bar',
+            commit: 'commit-a',
+            platforms: ['android'],
+          },
+        ])
+      );
+      expect(registry.getManualUnavailablePlatforms('foo@bar', 'commit-a')).toEqual([
+        'android',
+        'wasm',
+      ]);
+      expect(registry.getManualUnavailablePlatforms('foo', 'bar')).toEqual(['legacy-ios']);
+    });
+
+    it('merges legacy and structured platforms for the same rule identity', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {},
+          manualUnavailablePlatforms: {
+            libMergedRule: ['ios'],
+          },
+          manualUnavailableRules: [
+            { libName: 'libMergedRule', platforms: ['wasm'] },
+          ],
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      expect(registry.listManualUnavailableRules()).toEqual([
+        {
+          key: '["libMergedRule",null]',
+          libName: 'libMergedRule',
+          platforms: ['ios', 'wasm'],
+        },
+      ]);
+    });
+
+    it('reads a legacy key ending in @ as a general library rule', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {},
+          manualUnavailablePlatforms: {
+            'foo@': ['wasm'],
+          },
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      expect(registry.listManualUnavailableRules()).toEqual([
+        {
+          key: '["foo@",null]',
+          libName: 'foo@',
+          platforms: ['wasm'],
+        },
+      ]);
+    });
+
+    it('converts legacy rules before adding an unambiguous structured rule', async () => {
+      const legacyRegistry = {
+        version: '1.0.0',
+        projects: {},
+        libraries: {},
+        stores: {},
+        manualUnavailablePlatforms: {
+          '@scope/lib': ['ios'],
+          'foo@bar': ['android'],
+        },
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(legacyRegistry));
+      const logger = await import('../../src/utils/logger.js');
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+      await registry.addManualUnavailablePlatforms('foo@bar', ['wasm']);
+
+      expect(registry.getRaw().manualUnavailablePlatforms).toEqual({});
+      expect(registry.getRaw().manualUnavailableRules).toEqual(
+        expect.arrayContaining([
+          { libName: '@scope/lib', platforms: ['ios'] },
+          { libName: 'foo', commit: 'bar', platforms: ['android'] },
+          { libName: 'foo@bar', platforms: ['wasm'] },
+        ])
+      );
+      expect(debugSpy).toHaveBeenCalledWith(
+        expect.stringContaining('手动平台规则格式转换开始: legacy=2')
+      );
+      expect(debugSpy).toHaveBeenCalledWith(
+        expect.stringContaining('手动平台规则格式转换完成: legacy=0, structured=2')
+      );
+    });
+
+    it('keeps legacy rules in memory and on disk when structured conversion cannot be saved', async () => {
+      const legacyRegistry = {
+        version: '1.0.0',
+        projects: {},
+        libraries: {},
+        stores: {},
+        manualUnavailablePlatforms: {
+          'foo@bar': ['ios'],
+        },
+      };
+      fsMock.readFile.mockResolvedValue(JSON.stringify(legacyRegistry));
+      fsMock.rename.mockRejectedValueOnce(new Error('rename failed'));
+
+      const { getRegistry, resetRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      await expect(
+        registry.addManualUnavailablePlatforms('foo@bar', ['wasm'])
+      ).rejects.toThrow('rename failed');
+
+      expect(registry.getRaw().manualUnavailablePlatforms).toEqual({
+        'foo@bar': ['ios'],
+      });
+      expect(registry.getRaw().manualUnavailableRules).toBeUndefined();
+      expect(fsMock.rename).toHaveBeenCalledTimes(1);
+
+      resetRegistry();
+      const reloaded = getRegistry();
+      await reloaded.load();
+      expect(reloaded.listManualUnavailableRules()).toEqual([
+        {
+          key: '["foo","bar"]',
+          libName: 'foo',
+          commit: 'bar',
+          platforms: ['ios'],
+        },
+      ]);
+    });
+
+    it('normalizes duplicate structured identities before removing platforms', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {},
+          manualUnavailablePlatforms: {},
+          manualUnavailableRules: [
+            { libName: 'foo@bar', platforms: ['ios', 'wasm'] },
+            { libName: 'foo@bar', platforms: ['android', 'wasm'] },
+          ],
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      await expect(
+        registry.removeManualUnavailablePlatforms('foo@bar', ['wasm'])
+      ).resolves.toEqual(['android', 'ios']);
+      expect(registry.getRaw().manualUnavailableRules).toEqual([
+        { libName: 'foo@bar', platforms: ['android', 'ios'] },
+      ]);
+      expect(registry.getManualUnavailablePlatforms('foo@bar', 'commit-a')).toEqual([
+        'android',
+        'ios',
+      ]);
+    });
+
+    it('logs the save stage and keeps memory unchanged when the Registry directory cannot be prepared', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {},
+          manualUnavailablePlatforms: {
+            libDirectoryFailure: ['ios'],
+          },
+        })
+      );
+      const configMock = await import('../../src/core/config.js');
+      vi.mocked(configMock.ensureConfigDir).mockRejectedValueOnce(
+        Object.assign(new Error('mkdir failed'), { code: 'EACCES' })
+      );
+      const logger = await import('../../src/utils/logger.js');
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      await expect(
+        registry.addManualUnavailablePlatforms('libDirectoryFailure', ['wasm'])
+      ).rejects.toThrow('mkdir failed');
+      expect(registry.getRaw().manualUnavailablePlatforms).toEqual({
+        libDirectoryFailure: ['ios'],
+      });
+      expect(registry.getRaw().manualUnavailableRules).toBeUndefined();
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          '原子修改保存失败，内存状态保持不变: stage=save, path='
+        )
+      );
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('code=EACCES'));
+    });
+
+    it.each([
+      { libName: '', platforms: ['wasm'], commit: undefined },
+      { libName: 'foo', platforms: [], commit: undefined },
+      { libName: 'foo', platforms: ['wasm'], commit: '' },
+    ])('rejects invalid manual unavailable mutation input: %#', async (input) => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {},
+          manualUnavailablePlatforms: {},
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      await expect(
+        registry.addManualUnavailablePlatforms(
+          input.libName,
+          input.platforms,
+          input.commit
+        )
+      ).rejects.toThrow('手动平台规则输入无效');
+      expect(fsMock.rename).not.toHaveBeenCalled();
+    });
+
+    it('removes a legacy exact rule through its historical identity after conversion', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {},
+          manualUnavailablePlatforms: {
+            'foo@bar': ['ios', 'wasm'],
+          },
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+      await registry.load();
+
+      await expect(
+        registry.removeManualUnavailablePlatforms('foo', ['wasm'], 'bar')
+      ).resolves.toEqual(['ios']);
+      expect(registry.getRaw().manualUnavailablePlatforms).toEqual({});
+      expect(registry.getRaw().manualUnavailableRules).toEqual([
+        { libName: 'foo', commit: 'bar', platforms: ['ios'] },
+      ]);
+    });
+
+    it('rejects malformed structured manual unavailable rules without changing memory state', async () => {
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          version: '1.0.0',
+          projects: {},
+          libraries: {},
+          stores: {},
+          manualUnavailablePlatforms: {},
+          manualUnavailableRules: [{ libName: 'libA', platforms: 'wasm' }],
+        })
+      );
+
+      const { getRegistry } = await import('../../src/core/registry.js');
+      const registry = getRegistry();
+
+      await expect(registry.load()).rejects.toThrow(
+        'Registry 无法安全加载: Registry 手动平台规则格式无效: index=0'
+      );
+      expect(registry.isLoaded()).toBe(false);
+    });
   });
 });

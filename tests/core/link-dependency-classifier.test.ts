@@ -348,7 +348,7 @@ describe('LinkDependencyClassifier', () => {
       dependencies: [dependency],
       configPath: '/project/3rdparty/codepac-dep.json',
       platforms: ['macOS'],
-      vars: { ARCH: 'arm64' },
+      vars: { TOKEN: 'secret-value', ARCH: 'arm64' },
       repairStore: true,
       upgradeLegacy: true,
       presentation: { present: vi.fn(), forParallelProgress() { return this; } },
@@ -365,5 +365,9 @@ describe('LinkDependencyClassifier', () => {
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining(
       'platforms=macOS, error=store inspection failed, action=propagate-and-stop'
     ));
+    const debugOutput = mocks.debug.mock.calls.flat().join('\n');
+    expect(debugOutput).toContain('varKeys=ARCH,TOKEN');
+    expect(debugOutput).not.toContain('secret-value');
+    expect(debugOutput).not.toContain('arm64');
   });
 });

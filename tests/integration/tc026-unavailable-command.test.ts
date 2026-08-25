@@ -94,6 +94,37 @@ async function createProjectWithNestedDependencies(env: TestEnv): Promise<void> 
   );
 }
 
+async function createProjectWithNamedDependency(
+  env: TestEnv,
+  libName: string,
+  commit: string
+): Promise<void> {
+  const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+  await fs.mkdir(thirdPartyDir, { recursive: true });
+  await fs.writeFile(
+    path.join(thirdPartyDir, 'codepac-dep.json'),
+    JSON.stringify(
+      {
+        version: '1.0.0',
+        vars: {},
+        repos: {
+          common: [
+            {
+              url: `https://github.com/test/${libName}.git`,
+              commit,
+              branch: 'main',
+              dir: libName,
+            },
+          ],
+        },
+      },
+      null,
+      2
+    ),
+    'utf-8'
+  );
+}
+
 async function createPlatformAndSubmoduleDependencies(env: TestEnv): Promise<void> {
   const thirdPartyDir = path.join(env.projectDir, '3rdparty');
   await fs.mkdir(thirdPartyDir, { recursive: true });
@@ -184,7 +215,11 @@ describe('TC-026: unavailable 命令测试', () => {
     }, env, env.projectDir);
 
     const registry = await loadRegistry(env);
-    expect(registry.manualUnavailablePlatforms.librocksdb).toEqual(['wasm']);
+    expect(registry.manualUnavailablePlatforms).toEqual({});
+    expect(registry.manualUnavailableRules).toContainEqual({
+      libName: 'librocksdb',
+      platforms: ['wasm'],
+    });
   });
 
   it('should not expand child actions after disable_action', async () => {
@@ -281,7 +316,109 @@ describe('TC-026: unavailable 命令测试', () => {
     }, env, env.projectDir);
 
     const nextRegistry = await loadRegistry(env);
-    expect(nextRegistry.manualUnavailablePlatforms.librocksdb).toEqual(['ios']);
+    expect(nextRegistry.manualUnavailablePlatforms).toEqual({});
+    expect(nextRegistry.manualUnavailableRules).toContainEqual({
+      libName: 'librocksdb',
+      platforms: ['ios'],
+    });
+  });
+
+  it('lists and removes a structured general rule for a scoped library name', async () => {
+    env = await createTestEnv();
+    await createProjectWithNamedDependency(env, '@scope/lib', 'scopedcommit123');
+    const registry = await loadRegistry(env);
+    registry.manualUnavailableRules = [
+      { libName: '@scope/lib', platforms: ['wasm'] },
+    ];
+    await saveRegistry(env, registry);
+
+    expect(await captureUnavailableList(env)).toContain('@scope/lib (所有 commit): wasm');
+
+    await runCommand(
+      'unavailableRemove',
+      {
+        searchResult: {
+          key: '["@scope/lib",null]',
+          libName: '@scope/lib',
+          platforms: ['wasm'],
+        },
+        selectedPlatforms: ['wasm'],
+      },
+      env,
+      env.projectDir
+    );
+
+    const nextRegistry = await loadRegistry(env);
+    expect(nextRegistry.manualUnavailableRules).toEqual([]);
+  });
+
+  it('lists a legacy rule without converting or rewriting the Registry file', async () => {
+    env = await createTestEnv();
+    const libName = 'libUnavailableLegacyRead';
+    await createProjectWithNamedDependency(env, libName, 'legacyreadcommit');
+    const registry = await loadRegistry(env);
+    registry.manualUnavailablePlatforms = { [libName]: ['wasm'] };
+    await saveRegistry(env, registry);
+    const registryPath = path.join(env.homeDir, 'registry.json');
+    const fixedTime = new Date('2003-04-05T06:07:08.000Z');
+    await fs.utimes(registryPath, fixedTime, fixedTime);
+    const beforeContent = await fs.readFile(registryPath, 'utf-8');
+    const beforeMtime = (await fs.stat(registryPath)).mtimeMs;
+
+    expect(await captureUnavailableList(env)).toContain(
+      `${libName} (所有 commit): wasm`
+    );
+    expect(await fs.readFile(registryPath, 'utf-8')).toBe(beforeContent);
+    expect((await fs.stat(registryPath)).mtimeMs).toBe(beforeMtime);
+  });
+
+  it('adds and removes a general foo@bar rule without consuming a legacy exact rule', async () => {
+    env = await createTestEnv();
+    await createProjectWithNamedDependency(env, 'foo@bar', 'currentcommit123');
+    const registry = await loadRegistry(env);
+    registry.manualUnavailablePlatforms = { 'foo@bar': ['ios'] };
+    await saveRegistry(env, registry);
+    const dependency = (await resolveAllProjectDependencies(env))[0];
+
+    await runCommand(
+      'unavailableAdd',
+      {
+        searchResult: dependency,
+        selectedPlatforms: ['wasm'],
+        applyToAllCommits: true,
+      },
+      env,
+      env.projectDir
+    );
+
+    let nextRegistry = await loadRegistry(env);
+    expect(nextRegistry.manualUnavailablePlatforms).toEqual({});
+    expect(nextRegistry.manualUnavailableRules).toEqual(
+      expect.arrayContaining([
+        { libName: 'foo', commit: 'bar', platforms: ['ios'] },
+        { libName: 'foo@bar', platforms: ['wasm'] },
+      ])
+    );
+    expect(await captureUnavailableList(env)).toContain('foo@bar (所有 commit): wasm');
+
+    await runCommand(
+      'unavailableRemove',
+      {
+        searchResult: {
+          key: '["foo@bar",null]',
+          libName: 'foo@bar',
+          platforms: ['wasm'],
+        },
+        selectedPlatforms: ['wasm'],
+      },
+      env,
+      env.projectDir
+    );
+
+    nextRegistry = await loadRegistry(env);
+    expect(nextRegistry.manualUnavailableRules).toEqual([
+      { libName: 'foo', commit: 'bar', platforms: ['ios'] },
+    ]);
   });
 
   it('should stop add before registry write when dependency graph has errors', async () => {

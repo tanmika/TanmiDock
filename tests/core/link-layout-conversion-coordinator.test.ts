@@ -1,5 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ParsedDependency, ProjectInfo } from '../../src/types/index.js';
+
+const logs = vi.hoisted(() => ({
+  debug: vi.fn(),
+  error: vi.fn(),
+  info: vi.fn(),
+}));
+
+vi.mock('../../src/utils/logger.js', () => logs);
+
 import { LinkLayoutConversionCoordinator } from '../../src/core/link/layout-conversion-coordinator.js';
 import { StoreImportService } from '../../src/core/store-import.js';
 import { LinkDownloadCoordinator } from '../../src/core/link/download-coordinator.js';
@@ -223,7 +232,7 @@ describe('LinkLayoutConversionCoordinator', () => {
       platforms: ['macOS'],
       requestedPlatforms: ['macOS'],
       stages: ['initial'],
-      vars: { FEATURE: '1' },
+      vars: { FEATURE: 'enabled', API_TOKEN: 'secret-value' },
       useGitLightweightDownload: true,
       fullGit: true,
       unshallow: true,
@@ -278,6 +287,10 @@ describe('LinkLayoutConversionCoordinator', () => {
       ['iOS', 'macOS'],
       'historical-project-platform-download'
     );
+    const debugOutput = logs.debug.mock.calls.flat().join('\n');
+    expect(debugOutput).toContain('varKeys=API_TOKEN,FEATURE');
+    expect(debugOutput).not.toContain('secret-value');
+    expect(debugOutput).not.toContain('enabled');
     execute.mockRestore();
   });
 });

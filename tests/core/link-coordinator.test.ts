@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type RegistryManager from '../../src/core/registry.js';
-import { RegistryWritePreparationError } from '../../src/core/registry-lifecycle.js';
+import {
+  WriteRecoveryCoordinatorError,
+  type WriteRecoveryPreparationResult,
+} from '../../src/core/write-recovery-coordinator.js';
 import type { Transaction } from '../../src/core/transaction.js';
 import { LinkLayoutConversionCoordinator } from '../../src/core/link/layout-conversion-coordinator.js';
 import {
@@ -13,6 +16,28 @@ import {
 import { LinkRegistryCommitError } from '../../src/core/link/registry-committer.js';
 import { LinkPostCommitError } from '../../src/core/link/post-commit-coordinator.js';
 import type { LinkScopeCompletedResult } from '../../src/core/link/types.js';
+
+function preparedWriteRecovery(
+  registry: RegistryManager,
+  overrides: Partial<WriteRecoveryPreparationResult> = {}
+): WriteRecoveryPreparationResult {
+  return {
+    registry,
+    initialStorePath: '/store',
+    storePath: '/store',
+    recoveredProjectTransactions: 0,
+    recoveredStoreChanges: 0,
+    recoveredCleanupGroups: 0,
+    recoveredStoreMigrations: 0,
+    registryMigration: {
+      referencesAdded: 0,
+      referenceFieldsCleared: 0,
+      sharedStoresAdded: 0,
+      changed: false,
+    },
+    ...overrides,
+  };
+}
 
 function completed(platforms = ['macOS']): LinkScopeCompletedResult {
   return {
@@ -116,15 +141,10 @@ function operations(
     loadConfig: vi.fn(async () => ({ concurrency: 2, gitLightweightDownload: true })),
     checkConfigVersion: vi.fn(() => 'current'),
     getStorePath: vi.fn(async () => '/store'),
-    prepareRegistryForWrite: vi.fn(async () => {
+    prepareWriteRecovery: vi.fn(async () => {
       events.push('registry-prepare');
-      return {
-        registry,
-        recoveredProjectTransactions: 0,
-        recoveredStoreChanges: 0,
-        migration: { changed: false, fromVersion: '1', toVersion: '1' },
-      };
-    }) as LinkCoordinatorOperations['prepareRegistryForWrite'],
+      return preparedWriteRecovery(registry);
+    }),
     openRegistryReadOnly: vi.fn(async () => {
       events.push('registry-read-only');
       return registry;
@@ -148,11 +168,9 @@ function operations(
         };
       }),
     })) as LinkCoordinatorOperations['createPlanningService'],
-    createSpaceService: vi.fn(() => ({
-      createCleanupExecutor: () => ({
-        recoverPending: vi.fn(async () => { events.push('cleanup-recovery'); return 0; }),
-      }),
-    })) as LinkCoordinatorOperations['createSpaceService'],
+    createSpaceService: vi.fn(
+      () => ({} as ReturnType<LinkCoordinatorOperations['createSpaceService']>)
+    ),
     createTransaction: vi.fn(() => tx),
     createProjectCoordinator: vi.fn(() => ({})) as LinkCoordinatorOperations['createProjectCoordinator'],
     createLayoutCoordinator: vi.fn(() => new LinkLayoutConversionCoordinator()),
@@ -207,7 +225,6 @@ describe('LinkCoordinator', () => {
     expect(events).toEqual([
       'registry-prepare',
       'dependency-preflight',
-      'cleanup-recovery',
       'transaction-begin',
       'registry-snapshot',
       'scope-execution',
@@ -215,6 +232,79 @@ describe('LinkCoordinator', () => {
       'post-commit',
     ]);
     expect(tx.getStatus()).toBe('committed');
+  });
+
+  it('统一准备切换 Store 后全部后续业务只使用最终 Store', async () => {
+    const events: string[] = [];
+    const tx = createTransaction(events);
+    const registry = createRegistry(events);
+    const spaceService = {} as ReturnType<LinkCoordinatorOperations['createSpaceService']>;
+    const ops = operations(events, tx, registry, {
+      getStorePath: vi.fn(async () => '/store-a'),
+      prepareWriteRecovery: vi.fn(async () => preparedWriteRecovery(registry, {
+        initialStorePath: '/store-a',
+        storePath: '/store-b',
+        recoveredStoreMigrations: 1,
+      })),
+      createTransaction: vi.fn((projectRoot, storePath) => {
+        expect(projectRoot).toBe('/project');
+        expect(storePath).toBe('/store-b');
+        return tx;
+      }),
+      executeScopes: vi.fn(async (input) => {
+        expect(input.mainRequest.storePath).toBe('/store-b');
+        return { status: 'completed', mainResult: completed(), subResults: [] };
+      }),
+      commitRegistry: vi.fn(async (input) => {
+        expect(input.storePath).toBe('/store-b');
+        await tx.commit();
+        return {
+          status: 'committed',
+          requestId: 'commit-1',
+          project: {} as never,
+          references: { added: [], removed: [], retained: [] },
+          retainedHistoricalDependencies: 0,
+          conversions: [],
+          commitCall: 'completed',
+        };
+      }),
+      createSpaceService: vi.fn((receivedRegistry, storePath) => {
+        expect(receivedRegistry).toBe(registry);
+        expect(storePath).toBe('/store-b');
+        return spaceService;
+      }),
+      executePostCommit: vi.fn(async (input) => {
+        expect(input.storePath).toBe('/store-b');
+        expect(input.spaceService).toBe(spaceService);
+        return {
+          status: 'completed',
+          completion: {
+            main: {
+              scopeName: '主项目',
+              scopePath: 'main',
+              topLevelCount: 0,
+              nestedCount: 0,
+              totalCount: 0,
+            },
+            submodules: [],
+            totalLinked: 0,
+            savedBytes: 0,
+          },
+          space: { physicalBytes: 0, unreferencedCount: 0, unreferencedBytes: 0 },
+          capacityCleanup: { status: 'not-applicable' },
+        };
+      }),
+    });
+
+    await expect(new LinkCoordinator(ops).execute(request())).resolves.toMatchObject({
+      status: 'completed',
+    });
+
+    expect(ops.prepareWriteRecovery).toHaveBeenCalledOnce();
+    expect(ops.createTransaction).toHaveBeenCalledWith('/project', '/store-b');
+    expect(ops.createSpaceService).toHaveBeenCalledWith(registry, '/store-b');
+    expect(ops.commitRegistry).toHaveBeenCalledOnce();
+    expect(ops.executePostCommit).toHaveBeenCalledOnce();
   });
 
   it('dry-run 使用只读 Registry、执行作用域且跳过所有写入阶段', async () => {
@@ -233,7 +323,7 @@ describe('LinkCoordinator', () => {
     expect(result.status).toBe('dry-run-completed');
     expect(events).toEqual(['registry-read-only', 'dependency-preflight', 'scope-execution']);
     expect(ops.loadConfig).toHaveBeenCalledWith({ migrate: false });
-    expect(ops.prepareRegistryForWrite).not.toHaveBeenCalled();
+    expect(ops.prepareWriteRecovery).not.toHaveBeenCalled();
     expect(ops.createTransaction).not.toHaveBeenCalled();
     expect(ops.createProjectCoordinator).not.toHaveBeenCalled();
     expect(ops.commitRegistry).not.toHaveBeenCalled();
@@ -272,16 +362,11 @@ describe('LinkCoordinator', () => {
       }
     });
     const ops = operations(events, tx, registry, {
-      prepareRegistryForWrite: vi.fn(async (options) => {
+      prepareWriteRecovery: vi.fn(async (options) => {
         options.transactionRecovery?.onRecoveryStart?.(tx);
         options.transactionRecovery?.onRecoveryComplete?.(tx);
-        return {
-          registry,
-          recoveredProjectTransactions: 1,
-          recoveredStoreChanges: 0,
-          migration: { changed: false, fromVersion: '1', toVersion: '1' },
-        };
-      }) as LinkCoordinatorOperations['prepareRegistryForWrite'],
+        return preparedWriteRecovery(registry, { recoveredProjectTransactions: 1 });
+      }),
     });
 
     await expect(new LinkCoordinator(ops).execute(input)).resolves.toMatchObject({
@@ -301,10 +386,10 @@ describe('LinkCoordinator', () => {
       }
     });
     const ops = operations(events, tx, registry, {
-      prepareRegistryForWrite: vi.fn(async (options) => {
+      prepareWriteRecovery: vi.fn(async (options) => {
         options.transactionRecovery?.onRecoveryStart?.(tx);
         throw primary;
-      }) as LinkCoordinatorOperations['prepareRegistryForWrite'],
+      }),
     });
 
     const result = await new LinkCoordinator(ops).execute(input).catch((error) => error);
@@ -640,12 +725,16 @@ describe('LinkCoordinator', () => {
     const tx = createTransaction(events);
     const registry = createRegistry(events);
     const ops = operations(events, tx, registry, {
-      prepareRegistryForWrite: vi.fn(async () => ({
-        registry,
+      prepareWriteRecovery: vi.fn(async () => preparedWriteRecovery(registry, {
         recoveredProjectTransactions: 2,
         recoveredStoreChanges: 1,
-        migration: { changed: true, fromVersion: '1', toVersion: '2' },
-      })) as LinkCoordinatorOperations['prepareRegistryForWrite'],
+        registryMigration: {
+          referencesAdded: 1,
+          referenceFieldsCleared: 0,
+          sharedStoresAdded: 0,
+          changed: true,
+        },
+      })),
       createPlanningService: vi.fn(() => ({
         prepare: vi.fn(async () => { throw new Error('preflight failed'); }),
       })) as LinkCoordinatorOperations['createPlanningService'],
@@ -670,16 +759,16 @@ describe('LinkCoordinator', () => {
     const events: string[] = [];
     const tx = createTransaction(events);
     const registry = createRegistry(events);
-    const failure = new RegistryWritePreparationError(
+    const failure = new WriteRecoveryCoordinatorError(
       'store recovery failed',
       {
         stage: 'recover-store-changes',
+        initialStorePath: '/store',
         recoveredProjectTransactions: 1,
-        migrationState: 'not-started',
       }
     );
     const ops = operations(events, tx, registry, {
-      prepareRegistryForWrite: vi.fn(async () => { throw failure; }),
+      prepareWriteRecovery: vi.fn(async () => { throw failure; }),
     });
 
     const result = await new LinkCoordinator(ops).execute(request()).catch((error) => error);
