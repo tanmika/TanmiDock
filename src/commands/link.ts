@@ -59,7 +59,7 @@ export function createLinkCommand(): Command {
     .option('-y, --yes', '跳过确认提示')
     .option('--no-download', '不自动下载缺失库')
     .option('--dry-run', '只显示将要执行的操作')
-    .option('--config <configs...>', '指定可选配置文件 (如 codepac-dep-inner.json)')
+    .option('--config <names...>', '指定可选配置名称 (如 inner，可多选)')
     .option('--skip-action, --skip_action, -sa <names...>', '按 action.name 跳过指定嵌套 action')
     .option('--no-submodules', '不检测 git submodule 依赖')
     .addHelpText(
@@ -73,7 +73,7 @@ export function createLinkCommand(): Command {
   td link -p mac android        链接多个平台
   td link --dry-run             预览操作，不实际执行
   td link -y                    跳过确认，自动执行
-  td link --config codepac-dep-inner.json   使用指定的可选配置
+  td link --config inner          使用 codepac-dep-inner.json
   td link --skip-action prepareNested       跳过指定 action.name
   td link --no-submodules       跳过 git submodule 检测`
     )

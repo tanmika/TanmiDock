@@ -176,7 +176,7 @@ describe('multi-config: selectOptionalConfigs', () => {
         // Then: 应该抛出错误
         await expect(
           selectOptionalConfigs(configs, { isTTY: false, specifiedConfigs: [] })
-        ).rejects.toThrow('非交互模式下必须使用 --config 参数指定配置文件');
+        ).rejects.toThrow('非交互模式下必须使用 --config 参数指定配置名称');
       } finally {
         process.stdout.isTTY = originalIsTTY;
       }
@@ -223,7 +223,7 @@ describe('multi-config: selectOptionalConfigs', () => {
           isTTY: false,
           specifiedConfigs: ['nonexistent'],
         })
-      ).rejects.toThrow('找不到指定的配置文件: nonexistent');
+      ).rejects.toThrow('找不到指定的配置名称: nonexistent');
     });
   });
 

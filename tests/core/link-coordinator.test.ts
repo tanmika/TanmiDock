@@ -876,4 +876,60 @@ describe('LinkCoordinator', () => {
       submoduleName: 'Module A',
     });
   });
+
+  it('指定的可选配置名称不存在时返回名称错误并展示可用名称', async () => {
+    const events: string[] = [];
+    const tx = createTransaction(events);
+    const registry = createRegistry(events);
+    const input = request();
+    input.options.config = ['missing'];
+    const ops = operations(events, tx, registry, {
+      discoverProjectConfigs: vi.fn(async () => ({
+        mainConfig: '/project/codepac-dep.json',
+        optionalConfigs: [{ name: 'inner', path: '/project/codepac-dep-inner.json' }],
+      })),
+    });
+
+    await expect(new LinkCoordinator(ops).execute(input)).rejects.toMatchObject({
+      message: '找不到指定的配置名称: missing',
+      originalError: {
+        exitCode: 2,
+        message: '找不到指定的配置名称: missing',
+      },
+    });
+    expect(input.presentation.present).toHaveBeenCalledWith({
+      type: 'available-configs',
+      names: ['inner'],
+    });
+  });
+
+  it('非交互模式未选择可选配置时明确提示配置名称参数', async () => {
+    const events: string[] = [];
+    const tx = createTransaction(events);
+    const registry = createRegistry(events);
+    const input = request();
+    input.options.yes = false;
+    const ops = operations(events, tx, registry, {
+      discoverProjectConfigs: vi.fn(async () => ({
+        mainConfig: '/project/codepac-dep.json',
+        optionalConfigs: [{ name: 'inner', path: '/project/codepac-dep-inner.json' }],
+      })),
+    });
+
+    await expect(new LinkCoordinator(ops).execute(input)).rejects.toMatchObject({
+      message: '发现可选配置，非交互模式下必须使用 --config 指定配置名称，或使用 --yes 跳过可选配置',
+      originalError: {
+        exitCode: 2,
+        message: '发现可选配置，非交互模式下必须使用 --config 指定配置名称，或使用 --yes 跳过可选配置',
+      },
+    });
+    expect(input.presentation.present).toHaveBeenCalledWith({
+      type: 'available-configs',
+      names: ['inner'],
+      example: 'inner',
+    });
+    expect(input.presentation.present).toHaveBeenCalledWith({
+      type: 'optional-config-required-hint',
+    });
+  });
 });

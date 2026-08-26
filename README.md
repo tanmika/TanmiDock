@@ -69,6 +69,7 @@ td status
 | `td init` | 初始化，设置 Store 路径 |
 | `td link` | 链接项目依赖 |
 | `td link -p mac ios` | 指定平台链接 |
+| `td link --config inner` | 使用可选配置 `codepac-dep-inner.json` |
 | `td status` | 查看当前项目状态 |
 | `td projects` | 列出所有已链接项目 |
 | `td clean` | 清理无引用的库 |
@@ -102,6 +103,15 @@ td link -p mac ios android  # 多平台
 | `linux` | Linux/Ubuntu | - |
 | `wasm` | WebAssembly | - |
 | `ohos` | OpenHarmony | - |
+
+## 可选配置
+
+`--config` 接收配置名称。配置文件 `codepac-dep-inner.json` 对应名称 `inner`，多个名称可以连续传入：
+
+```bash
+td link --config inner
+td link --config inner testcase
+```
 
 ## 配置
 

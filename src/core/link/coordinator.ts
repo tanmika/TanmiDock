@@ -1168,7 +1168,7 @@ export class LinkCoordinator {
           request.presentation.present({ type: 'available-configs', names: configs.map((item) => item.name) });
           throw new CommandFailure({
             exitCode: EXIT_CODES.MISUSE,
-            message: `找不到指定的配置: ${name}`,
+            message: `找不到指定的配置名称: ${name}`,
           });
         }
         selected.push(found);
@@ -1197,7 +1197,7 @@ export class LinkCoordinator {
     request.presentation.present({ type: 'optional-config-required-hint' });
     throw new CommandFailure({
       exitCode: EXIT_CODES.MISUSE,
-      message: '发现可选配置文件，非交互模式下必须使用 --config 或 --yes 参数',
+      message: '发现可选配置，非交互模式下必须使用 --config 指定配置名称，或使用 --yes 跳过可选配置',
     });
   }
 

@@ -50,8 +50,8 @@ describe('LinkCoordinator 命令展示适配器', () => {
     defaultLinkCoordinatorPresentation.present({ type: 'platform-required-hint' });
     defaultLinkCoordinatorPresentation.present({
       type: 'available-configs',
-      names: ['codepac-dep-inner.json'],
-      example: 'codepac-dep-inner.json',
+      names: ['inner'],
+      example: 'inner',
     });
     defaultLinkCoordinatorPresentation.present({ type: 'optional-config-required-hint' });
     defaultLinkCoordinatorPresentation.present({ type: 'submodule-selection-started' });
@@ -74,7 +74,8 @@ describe('LinkCoordinator 命令展示适配器', () => {
     });
 
     expect(logger.hint).toHaveBeenCalledWith('示例: tanmi-dock link -p mac ios');
-    expect(logger.hint).toHaveBeenCalledWith('可用配置: codepac-dep-inner.json');
+    expect(logger.hint).toHaveBeenCalledWith('可用配置: inner');
+    expect(logger.hint).toHaveBeenCalledWith('示例: td link --config inner');
     expect(logger.hint).toHaveBeenCalledWith('检测到子模块: module-a');
     expect(logger.info).toHaveBeenCalledWith('检测到 git submodule 包含依赖配置:');
     expect(logger.blank).toHaveBeenCalledOnce();

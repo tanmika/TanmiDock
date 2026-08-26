@@ -145,7 +145,17 @@ tanmi-dock link [path] [options]
 | `-y, --yes` | 跳过确认提示 |
 | `--no-download` | 不自动下载缺失库 |
 | `--dry-run` | 只显示将要执行的操作 |
+| `--config <names...>` | 指定一个或多个可选配置名称，例如 `inner` |
 | `--no-submodules` | 不检测 git submodule 依赖 |
+
+### 可选配置
+
+`--config` 使用配置名称。配置文件 `codepac-dep-inner.json` 对应名称 `inner`，配置文件 `codepac-dep-testcase.json` 对应名称 `testcase`。
+
+```bash
+tanmi-dock link --config inner
+tanmi-dock link --config inner testcase
+```
 
 ### 支持的平台
 

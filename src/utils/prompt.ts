@@ -822,7 +822,7 @@ export interface SelectOptionalConfigsOptions {
 }
 
 /**
- * 选择可选配置文件
+ * 选择可选配置
  *
  * @param configs 可选配置对象数组
  * @param options 选项，包含 isTTY 和 specifiedConfigs
@@ -839,7 +839,7 @@ export async function selectOptionalConfigs(
   // 非 TTY 模式：必须通过 --config 指定配置
   if (!isTTY) {
     if (specifiedConfigs.length === 0) {
-      throw new Error('非交互模式下必须使用 --config 参数指定配置文件');
+      throw new Error('非交互模式下必须使用 --config 参数指定配置名称');
     }
 
     // 查找指定的配置
@@ -847,7 +847,7 @@ export async function selectOptionalConfigs(
     for (const specName of specifiedConfigs) {
       const found = configs.find((c) => c.name === specName);
       if (!found) {
-        throw new Error(`找不到指定的配置文件: ${specName}`);
+        throw new Error(`找不到指定的配置名称: ${specName}`);
       }
       result.push(found);
     }
