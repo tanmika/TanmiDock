@@ -208,6 +208,8 @@ export interface RepoConfig {
   name?: string;
   source?: RepoConfigSource;
   sparse?: object | string;
+  /** CodePac 更新已有目录时需要保留的相对目录。 */
+  exclude_delete_dir?: string[];
 }
 
 /**
@@ -220,6 +222,7 @@ export interface RepoConfigSource {
   dir: string;
   name?: string;
   sparse?: object | string;
+  exclude_delete_dir?: string[];
 }
 
 /**
@@ -243,6 +246,8 @@ export interface ParsedDependency {
   name: string;
   source: RepoConfigSource;
   sparse?: object | string;
+  /** 更新项目依赖目录时保留的相对目录。 */
+  excludeDeleteDirs?: string[];
 }
 
 // ============ 依赖状态 ============

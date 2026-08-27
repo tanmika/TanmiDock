@@ -19,6 +19,14 @@ vi.mock('fs/promises', () => ({
 
 describe('parser', () => {
   describe('extractDependencies', () => {
+    it('should preserve and normalize exclude_delete_dir', () => {
+      const config: CodepacDep = {
+        version: '1.0.0',
+        repos: { common: [{ url: 'u', commit: 'c', branch: 'b', dir: 'lib', exclude_delete_dir: ['dependencies', 'resources', 'dependencies'] }] },
+      };
+      expect(extractDependencies(config)[0].excludeDeleteDirs).toEqual(['dependencies', 'resources']);
+    });
+
     it('should extract dependencies from valid config', () => {
       const config: CodepacDep = {
         version: '1.0.0',
@@ -244,6 +252,18 @@ describe('parser', () => {
 
       expect(() => extractDependencies(config, { configPath: '/project/codepac-dep.json' }))
         .toThrow('sparse 字符串必须是可解析的 JSON 对象');
+    });
+
+    it('should reject an unsafe exclude_delete_dir after vars replacement', () => {
+      const config: CodepacDep = {
+        version: '1.0.0',
+        vars: { EXCLUDED: '../outside' },
+        repos: {
+          common: [{ url: 'u', commit: 'c', branch: 'b', dir: 'lib', exclude_delete_dir: ['${EXCLUDED}'] }],
+        },
+      };
+      expect(() => extractDependencies(config, { configPath: '/project/codepac-dep.json' }))
+        .toThrow('exclude_delete_dir 插值后必须是安全的相对目录');
     });
 
     it('should use repo.name before source.dir and dir for dependency identity', () => {

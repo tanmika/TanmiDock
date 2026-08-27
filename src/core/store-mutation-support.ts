@@ -27,6 +27,8 @@ export interface StoreMutationRequest {
   libDir: string;
   libName: string;
   commit: string;
+  /** CodePac 更新时需要保留的相对目录。 */
+  excludeDeleteDirs?: string[];
 }
 
 export interface PhysicalStoreRoot {
@@ -67,6 +69,56 @@ export function isPathInside(root: string, target: string, allowEqual = true): b
   const relative = path.relative(comparableRoot, comparableTarget);
   if (relative === '') return allowEqual;
   return !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+/** 将旧目录中未被新来源覆盖的内容合并到新目录，保持 CodePac exclude_delete_dir 语义。 */
+export async function mergeExcludedDirectory(
+  previousPath: string,
+  nextPath: string,
+  previousRoot: string
+): Promise<void> {
+  const previousStat = await fs.lstat(previousPath);
+  if (previousStat.isSymbolicLink()) {
+    const resolved = await fs.realpath(previousPath);
+    if (!isPathInside(previousRoot, resolved, false)) {
+      throw new Error(`exclude_delete_dir 符号链接越出 Store shared 目录: ${previousPath}`);
+    }
+    try {
+      await fs.lstat(nextPath);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    await fs.mkdir(path.dirname(nextPath), { recursive: true });
+    await fs.cp(previousPath, nextPath, { recursive: true, dereference: false });
+    return;
+  }
+  if (!previousStat.isDirectory()) {
+    try {
+      await fs.lstat(nextPath);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    await fs.mkdir(path.dirname(nextPath), { recursive: true });
+    await fs.cp(previousPath, nextPath, { recursive: true, dereference: false });
+    return;
+  }
+  let nextStat: Awaited<ReturnType<typeof fs.lstat>> | undefined;
+  try {
+    nextStat = await fs.lstat(nextPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if (nextStat && (!nextStat.isDirectory() || nextStat.isSymbolicLink())) return;
+  if (!nextStat) await fs.mkdir(nextPath, { recursive: true });
+  for (const entry of await fs.readdir(previousPath)) {
+    await mergeExcludedDirectory(
+      path.join(previousPath, entry),
+      path.join(nextPath, entry),
+      previousRoot
+    );
+  }
 }
 
 export function pathsEqual(left: string, right: string): boolean {

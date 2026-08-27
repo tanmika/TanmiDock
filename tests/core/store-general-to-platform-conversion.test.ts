@@ -106,6 +106,9 @@ describe('StoreGeneralToPlatformConversion', () => {
     const context = await createContext();
     await seedLegacyEntry(context, 'general', 'old-general', { usedBy: [] });
     await upgradeSeedToV2(context, 'general');
+    const oldDependencies = path.join(context.storePath, 'libA', 'commitA', '_shared', 'dependencies');
+    await fs.mkdir(oldDependencies, { recursive: true });
+    await fs.writeFile(path.join(oldDependencies, 'local-only.txt'), 'keep-local');
     context.registry.libraries.set(
       'libA:commitA',
       createLibrarySnapshot(context.registry.stores.get('libA:commitA:general')!.size, {
@@ -115,6 +118,8 @@ describe('StoreGeneralToPlatformConversion', () => {
     );
     await writePlatform(context.sourcePath, 'new-platform');
     await fs.writeFile(path.join(context.sourcePath, 'common.txt'), 'new-shared');
+    await fs.mkdir(path.join(context.sourcePath, 'dependencies'), { recursive: true });
+    await fs.writeFile(path.join(context.sourcePath, 'dependencies', 'managed.txt'), 'new-managed');
 
     const result = await context.service.convertGeneralLayoutToPlatforms(
       {
@@ -125,6 +130,7 @@ describe('StoreGeneralToPlatformConversion', () => {
         url: 'https://example.test/libA.git',
         sourceKind: 'download',
         platforms: ['macOS'],
+        excludeDeleteDirs: ['dependencies'],
       },
       []
     );
@@ -143,6 +149,12 @@ describe('StoreGeneralToPlatformConversion', () => {
     await expect(
       fs.readFile(path.join(context.storePath, 'libA', 'commitA', 'macOS', 'lib.a'), 'utf-8')
     ).resolves.toBe('new-platform');
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', '_shared', 'dependencies', 'local-only.txt'), 'utf-8')
+    ).resolves.toBe('keep-local');
+    await expect(
+      fs.readFile(path.join(context.storePath, 'libA', 'commitA', '_shared', 'dependencies', 'managed.txt'), 'utf-8')
+    ).resolves.toBe('new-managed');
     await expect(
       fs.readFile(path.join(result.sharedPath, 'common.txt'), 'utf-8')
     ).resolves.toBe('new-shared');

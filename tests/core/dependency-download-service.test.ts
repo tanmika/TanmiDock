@@ -38,6 +38,16 @@ describe('dependency download service', () => {
     expect(client.install).toHaveBeenCalledOnce();
   });
 
+  it('将 exclude_delete_dir 写入临时 CodePac 配置', async () => {
+    git.tryDownloadWithGit.mockResolvedValue(false);
+    let configText = '';
+    client.install.mockImplementation(async ({ configPath }: { configPath: string }) => {
+      configText = await (await import('fs/promises')).default.readFile(configPath, 'utf8');
+    });
+    await downloadDependency({ ...request(), excludeDeleteDirs: ['dependencies'] });
+    expect(JSON.parse(configText).repos.common[0].exclude_delete_dir).toEqual(['dependencies']);
+  });
+
   it('任一完整 Git 行为参数存在时跳过轻量 Git并传给 CodePac', async () => {
     await downloadDependency({ ...request(), fullGit: true, unshallow: true, disableSparse: true });
     expect(git.tryDownloadWithGit).not.toHaveBeenCalled();

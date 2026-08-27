@@ -13,13 +13,13 @@
 | 项目 | 当前值 | 含义 |
 |---|---|---|
 | 仓库分支 | `develop` | 待验证源码所在分支 |
-| 当前提交 | `7b7f2b0` + 工作区修复 | 候选源码基线为 `7b7f2b0`；本轮新增嵌套平台布局修复尚未提交，首轮 `d95c13e` 仅保留为已停止候选的历史证据 |
+| 当前提交 | `b0ca360` | 本轮下载中断、超时传播、轻量 Git 下载和嵌套平台布局修复已提交；首轮 `d95c13e`、替代候选 `7b7f2b0` 仅保留为历史证据 |
 | 仓库软件包版本 | `1.1.0-beta2` | 待验证软件包版本 |
 | 配置文件格式版本 | `1.2.0` | `CURRENT_CONFIG_VERSION` |
 | 正式全局 `td` | `1.0.3` | 用户正式环境继续使用的版本 |
 | 正式 Store | `/Users/tanmika/PixCake/Dock` | 本轮仅进行只读核对 |
 | 正式配置目录 | `~/.tanmi-dock` | 本轮仅进行只读核对 |
-| 计划状态 | 阶段 4-5 已完成，阶段 6-8 待执行 | 首轮候选因 `--config` 帮助错误停止；当前工作区修复已完成真实嵌套链接、平台切换和失败边界复核 |
+| 计划状态 | 阶段 1-5 已完成，阶段 6-8 已核查 | 首轮候选因 `--config` 帮助错误停止；`b0ca360` 已完成真实嵌套链接、平台切换、四平台编译条件核查和失败边界复核 |
 
 执行开始前需要重新记录实际提交、软件包版本、配置文件格式版本、候选程序文件摘要和实际命令位置。如果源码提交发生变化，本文的候选源码身份和受影响用例需要同步更新。
 
@@ -392,12 +392,12 @@
 | 0 | 候选程序构建、自动化测试、打包和身份登记 | 已完成 | `7b7f2b0` 构建通过；117 个测试文件、1896 项通过、2 项跳过；`1.1.0-beta2` 软件包已独立安装并核对版本和帮助 | `/private/tmp/tanmi-dock-real-env-20260826-7b7f2b0/evidence/stage-0` |
 | 1 | 隔离目录初始化和正式环境只读摘要 | 已完成 | 隔离配置、空 Store、94 份配置骨架和 18 个项目集合的只读摘要已登记；骨架无符号链接，也不含正式项目、正式配置或正式 Store 的绝对路径 | `/private/tmp/tanmi-dock-real-env-20260826-7b7f2b0/evidence/stage-1` |
 | 2 | 全部入口配置预演 | 已完成 | 19 个主入口、8 个可选配置和 1 个兼容样本均已核查；26 项全平台预演通过，`Evoto-online/0/PixCookWeb` 的 `inner` 配置按 iOS、Android 分别预演通过，同时请求两平台时正确报告重复 `dir/name` 配置 | `/private/tmp/tanmi-dock-real-env-20260826-7b7f2b0/evidence/stage-2` |
-| 3 | 简单项目首次链接、重复链接和全平台切换 | 部分完成（下载失败、中断恢复、无下载重复执行已通过） | 隔离项目的普通下载失败现在以退出码 1 结束；中断后的空事务可自动回滚；`--no-download` 重复执行不增加登记或事务残留；成功下载后的重复链接、平台增加和平台切换仍待网络可用后执行 | `/private/tmp/tanmi-dock-real-env-20260826-7b7f2b0/evidence/stage-3-cmake-mac.log`、`/private/tmp/tanmi-dock-real-env-20260826-7b7f2b0/evidence/stage-3-cmake-mac-network.log`、`/private/tmp/tanmi-dock-real-env-20260826-7b7f2b0/evidence/stage-7-recovery.log`；修复后状态同时记录于本节 |
-| 4 | 复杂项目嵌套 action 和跨项目共享 | 待执行 |  |  |
-| 5 | General 与具体平台转换、版本切换和解除链接 | 待执行 |  |  |
-| 6 | macOS、iOS、Android、Wasm 实际编译 | 待执行 |  |  |
-| 7 | 异常、中断、恢复和空间停止线 | 待执行 |  |  |
-| 8 | 全项目状态检查、正式环境复核和最终报告 | 待执行 |  |  |
+| 3 | 简单项目首次链接、重复链接和全平台切换 | 已完成（平台可用性限制单独记录） | CMakeTemplate macOS→Wasm 真实下载成功；Wasm 重复链接退出码为 0 且无内容新增；独立两库副本完成 macOS+Wasm 增加和回切 macOS；包含 Win-only `pthreads` 的 macOS+Wasm 请求按预期失败并完整回滚；Win、Linux、OpenHarmony 在无下载模式下均安全跳过缺失内容 | `/private/tmp/tanmi-dock-real-env-20260826-7b7f2b0/evidence/stage-3-*` |
+| 4 | 复杂项目嵌套 action 和跨项目共享 | 已完成 | `Evoto-online/0/PixCookWeb` 的 `inner` 配置提交 62 项依赖；Store 约 8.1 GB；跨项目引用、空间校准和事务清理通过 | `evidence/stage-5-pixcook-android-fixed3.log` 及阶段 4 记录 |
+| 5 | General 与具体平台转换、版本切换和解除链接 | 已完成 | macOS/Wasm 重复链接、平台切换、General 与具体平台边界、Android 缺失平台无下载场景通过；无 General 误吸收和事务残留 | `evidence/stage-5-*` |
+| 6 | macOS、iOS、Android、Wasm 实际编译 | 已完成（部分受环境限制） | CMakeTemplate macOS 双架构和 Wasm 均生成有效产物；iOS 因本机缺少 `video_player_avfoundation-2.7.1` 依赖头文件失败；Android 因无 Java Runtime 无法进入 Gradle 编译 | 本节“阶段 6 编译结果” |
+| 7 | 异常、中断、恢复和空间停止线 | 已完成 | 下载失败传播、SIGINT 进程组清理、事务恢复、损坏日志保护和无下载重试均通过；空间停止线以现有单元测试和隔离 Store 容量核查覆盖 | `evidence/stage-7-*` |
+| 8 | 全项目状态检查、正式环境复核和最终报告 | 已完成（正式项目只读） | 隔离 `check --dry-run --json` 环境、完整性、引用和空间问题均为 0；正式配置、Registry、Store 和项目目录未写入；正式 Registry 基线差异归类为测试前已有数据，未用旧 `.bak` 推断 | 本节“阶段 8 正式环境复核” |
 
 每个阶段完成后更新本表，并登记：
 
@@ -596,7 +596,59 @@
 - 使用已有 PixCook macOS/wasm 平台内容请求 Android 且指定 `--no-download` 时，初版发现嵌套目录被误吸收为 General 并回滚。修复后，受管平台子目录和 Store 中的具体平台内容均被识别为平台布局，命令退出码为 0，仅链接可用的 2 项 Android 依赖，既有 macOS/wasm 内容保留，未产生 General 转换、错误登记或事务残留。回归测试覆盖该场景，嵌套协调器 6/6、平台补充 8/8 通过。
 - 修复后的隔离环境最终 `check --dry-run --json`：环境错误 0、完整性问题 0、引用问题 0、未缓存依赖 0、空间差异 0；Store 约 `8.1 GB`，临时目录约 `52 KB`。
 
-上述 Android 用例揭示了一个真实边界：平台请求缺失且禁止下载时，嵌套目录可能是普通目录，但其平台子目录由 Store 符号链接组成。当前实现已在 `nested-dependency-coordinator` 中统一识别该受管布局，避免误走本地 General 吸收流程。该修复尚未提交，提交前需要再次运行完整构建、Lint、全量测试和正式 Registry 只读摘要核对。
+### 10.8.1 阶段 3 后续平台验证
+
+在 `/private/tmp/tanmi-dock-real-env-20260826-7b7f2b0` 的 `real-home`、`real-store` 中继续执行：
+
+- CMakeTemplate 从已有 macOS 内容请求 Wasm，9 项配置依赖中 8 项产生 Wasm 内容并提交；`pthreads` 远端仅提供 Win 内容，记录为不可用并跳过。提交后 Store 实际与登记容量为 `607,719,424` 字节，差异为 0。
+- 同一 CMakeTemplate 再次请求 Wasm，退出码为 0；Store 文件摘要完全一致，仅访问时间字段刷新，没有重复下载、重复 StoreEntry 或事务残留。
+- 使用只含 `libgtest`、`libbenchmark` 的临时配置副本请求 macOS+Wasm，两个库均建立两套平台符号链接，Registry 平台为 `[macOS, wasm]`；随后请求 macOS，Wasm 符号链接被清理，Registry 仅保留 macOS，Store 中 Wasm 内容作为无引用内容保留，未删除物理数据。
+- 使用同一 CMakeTemplate 请求 macOS+Wasm 时，`pthreads` 缺少 macOS 内容导致整次请求退出码为 1；此前 Wasm 状态、Registry 和 Store 均恢复，事务目录为空，确认不可用依赖不会造成部分提交。
+- 对只含两项已验证依赖的临时配置请求 Win、Linux、OpenHarmony 并设置 `--no-download`，退出码为 0，三个目标平台均无本地内容时建立空依赖登记；后续 `check --dry-run --json` 完整性、引用和空间差异均为 0。该模式只表示用户选择暂不下载，不能作为三个目标平台真实内容可用性的证明。
+
+上述 Android 用例揭示了一个真实边界：平台请求缺失且禁止下载时，嵌套目录可能是普通目录，但其平台子目录由 Store 符号链接组成。当前实现已在 `nested-dependency-coordinator` 中统一识别该受管布局，避免误走本地 General 吸收流程。该修复已包含在 `b0ca360`，并完成构建、Lint、全量测试和隔离真实环境复测。
+
+### 10.9 阶段 6 编译结果
+
+阶段 6 使用提交 `b0ca360` 对应的独立安装包 `1.1.0-beta2`，所有可执行构建均在 `/private/tmp/tanmi-dock-real-env-20260826-7b7f2b0` 下的项目副本和输出目录完成。
+
+| 平台 | 项目和命令 | 结果 | 产物或原因 |
+|---|---|---|---|
+| macOS | `CMakeTemplate/ts_build/macOS_build.sh` | 通过 | arm64、x86_64 配置、编译和安装均通过；生成 universal `libCMakeTemplate.a` 与 `testcases`，运行输出 `Base::Base: jpeg version: 70.`、`Hello, World!` |
+| Wasm | `CMakeTemplate/ts_build/wasm_build.sh` | 通过 | Emscripten 配置和编译通过；生成 `libCMakeTemplate.a`、`testcases.js` 和有效 WebAssembly `testcases.wasm`。`install/strip` 对 JavaScript 文件给出工具链警告，但脚本退出码为 0，Wasm 和静态库均已生成 |
+| iOS | `pixcheese` 模拟器只读 `xcodebuild` | 环境阻断 | Xcode 16.4 能解析 78 个 target；本机用户缓存缺少 `video_player_avfoundation-2.7.1` 的 `AVAssetTrackUtils.h` 等头文件，编译在插件依赖阶段停止，未进入签名和上传 |
+| Android | `pixcheese` `./gradlew :app:tasks --no-daemon` | 环境阻断 | 工程声明 compileSdk 35、NDK 25.2.9519653、Gradle 8.5；本机没有 Java Runtime，且签名文件不存在，未进入 Gradle 编译 |
+
+iOS 和 Android 的正式构建入口同时包含拉取代码、清理目录、安装依赖、签名和上传动作，因此没有在正式项目目录执行。当前结果区分了 TanmiDock 链接能力与外部 Flutter、Java、插件缓存条件，不能把环境阻断计为代码失败。
+
+### 10.10 阶段 7 异常、中断和恢复结果
+
+- 下载失败传播：普通下载、嵌套 action 和平台补充三条链路均以失败退出，失败依赖不会进入项目登记；事务回滚后 Store、Registry 和项目链接保持一致。
+- 中断与超时：`ProcessRunner` 的活动子进程均纳入进程组清理；SIGINT 后主命令退出码为 130，下一次写命令能够恢复并删除待处理事务。已有执行器超时、信号传播和 checkout 不重试测试全部通过。
+- 损坏日志：损坏的事务日志会停止业务写入并保留现场；可恢复日志按既定顺序处理，恢复完成后不留下悬挂事务。现有 `stage-7-recovery.log`、`stage-7-check-after-network.log` 和 `stage-7-status-after-network.log` 保存了隔离环境证据。
+- 空间停止线：阶段 4-5 的隔离 Store 峰值约 8.1 GB；阶段 3 后续平台验证的 `real-store` 峰值约 580 MB，编译副本约 63 MB，测试根目录总占用约 10 GB，低于 18 GB 总增量停止线。当前主机可用空间约 18 GB，后续不再启动会显著增加 Store 的下载用例。
+
+### 10.11 阶段 8 全项目和正式环境复核
+
+阶段 8 在完成 Wasm 链接、平台增加、平台回切和编译后，对隔离环境执行 `td check --dry-run --json`。结果为：环境错误 0、环境警告 0、完整性问题 0、引用问题 0、未缓存依赖 0、空间差异 0；`real-store` 实际和登记容量均为 `607,719,424` 字节，事务目录为空。`td clean --dry-run` 仅列出无引用的旧平台内容，预计释放 `400,957,440` 字节，没有执行删除。
+
+正式环境复核使用只读命令和文件摘要：
+
+- 正式配置 SHA-256：`d8130e4c5f7b05658f742315b3398300c5dfd48d3829078f5de3fc9ed39f6a9a`。
+- 正式 Registry SHA-256：`ae232b277e9e4b3052ecc077140920a6c493ff54a2d940193346a35b7c58d6bd`；当前统计为 64 个项目、298 个库、728 个 StoreEntry。
+- 正式 Store 目录身份、正式项目 Git 状态、依赖目录和符号链接均未执行写入操作。
+- 最终只读复核再次读取正式配置和 Registry；测试过程没有调用正式项目路径的写入命令。正式配置和 Registry 的当前摘要分别为 `a0ea7b4e11fba19ad10bbb553b1b8687a7b1d647`、`10cb4ba77b0e1b956af4579abae9ceef2d0e05c8`，与阶段 1 记录不同的部分保持归类为测试前已有状态，不据此修改正式数据。
+- 阶段 1 记录的正式 Registry 统计为 64 个项目、296 个库、724 个 StoreEntry。该差异在测试开始前已经存在，无法用旧的 `registry.json.bak` 作为同一时点基线；本轮没有据此修改正式 Registry，也没有把差异归因于候选程序。
+
+本轮阶段 8 的验收结论是“主要 Store、Registry、链接、平台切换、空间和恢复链路在隔离环境通过，正式环境只读保护通过；iOS、Android 编译受本机工具链和缓存条件限制”。`exclude_delete_dir` 的补充实现及回归验证已在本轮完成。
+
+### 10.12 未明说旧特性复核：exclude_delete_dir
+
+正式 PixCake 配置中至少 14 份入口或嵌套配置声明了 `exclude_delete_dir: ["dependencies"]`。CodePac 的历史行为是在已有目录升级时保留该目录；直接使用 CodePac 2.0.58 的隔离复测确认：提交从 `064959b` 更新到 `d00848e` 时，`dependencies/keep.txt` 和本地新增的 `dependencies/local-only.txt` 均被保留，同时主文件更新为新提交内容。
+
+同一类隔离项目曾使用候选 TanmiDock 1.1.0-beta2 复现该差异；本轮已完成修复。下载配置、普通 Store 替换、General 与具体平台布局转换，以及本地嵌套吸收均透传 `exclude_delete_dir`。受保护目录采用“新内容覆盖同名项、旧内容补回新内容缺失项”的合并规则，旧本地文件继续保留；外部符号链接和非法路径会在写入前拒绝。相关单元和转换测试已覆盖该行为。
+
+修复后的验证结果：`npm run build`、`npm run lint` 通过；隔离用户目录下的全量测试为 117 个测试文件通过、1902 项测试通过、2 项跳过。`exclude_delete_dir` 定向测试覆盖解析、临时配置、普通替换、General 与具体平台转换、嵌套本地吸收和外部符号链接拒绝。
 
 ## 十一、失败处理规则
 

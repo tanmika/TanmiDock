@@ -259,6 +259,7 @@ export class LinkPlatformSupplementCoordinator {
       const downloadResult = await this.operations.download(
         {
           url: dependency.url,
+          excludeDeleteDirs: dependency.excludeDeleteDirs,
           commit: dependency.commit,
           branch: dependency.branch,
           libName: dependency.libName,
@@ -401,6 +402,7 @@ export class LinkPlatformSupplementCoordinator {
             commit: dependency.commit,
             branch: dependency.branch,
             url: dependency.url,
+            excludeDeleteDirs: dependency.excludeDeleteDirs,
             sourceKind: 'download',
             allowLegacyIntegrityUpgrade: request.allowLegacyIntegrityUpgrade,
             replaceIntegrityTargets: [...repairRequired].filter(

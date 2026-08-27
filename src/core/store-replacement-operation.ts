@@ -31,6 +31,7 @@ import {
   replacementEntryMatches,
   replacementLibraryMatches,
   resolvePhysicalStoreRoot,
+  mergeExcludedDirectory,
   type PhysicalStoreRoot,
   type StoreMutationRequest,
 } from './store-mutation-support.js';
@@ -160,6 +161,25 @@ export class StoreReplacementOperation {
           }
         } else {
           await copyStoreSourceWithVerification(target.sourcePath, target.stagingPath);
+        }
+        if (options.excludeDeleteDirs?.length && (selectedTarget.sharedEntries || target.platform === GENERAL_PLATFORM)) {
+          for (const relativePath of [...new Set(options.excludeDeleteDirs)]) {
+            const normalized = path.normalize(relativePath);
+            if (!normalized || normalized === '.' || normalized === '..' || path.isAbsolute(normalized) || normalized.startsWith(`..${path.sep}`)) {
+              throw new Error(`exclude_delete_dir 包含非法相对目录: lib=${options.libName}, directory=${relativePath}`);
+            }
+            const oldPath = path.join(target.targetPath, normalized);
+            const newPath = path.join(target.stagingPath, normalized);
+            try {
+              await mergeExcludedDirectory(oldPath, newPath, await fs.realpath(target.targetPath));
+              debug(
+                `[store-replacement] 保留排除目录: transaction=${id}, lib=${options.libName}, ` +
+                `commit=${options.commit}, directory=${relativePath}, source=${oldPath}, target=${newPath}`
+              );
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+            }
+          }
         }
         const integrity = await getDirectoryIntegrity(target.stagingPath);
         const usedBy = [...(target.oldEntry.usedBy ?? [])];

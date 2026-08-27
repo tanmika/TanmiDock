@@ -262,8 +262,28 @@ function validateRepoGroups(repos: Record<string, unknown>, configPath: string):
           `配置文件格式错误: repos.${platform}[${index}].source 必须是对象 (${configPath})`
         );
       }
+      if (repo.source && typeof repo.source === 'object' && !Array.isArray(repo.source)) {
+        const source = repo.source as Record<string, unknown>;
+        if (source.exclude_delete_dir !== undefined && (!Array.isArray(source.exclude_delete_dir) || source.exclude_delete_dir.some((entry) => !isSafeRelativeDirectory(entry)))) {
+          throw new Error(
+            `配置文件格式错误: repos.${platform}[${index}].source.exclude_delete_dir 必须是相对目录字符串数组 (${configPath})`
+          );
+        }
+      }
+      if (repo.exclude_delete_dir !== undefined && (!Array.isArray(repo.exclude_delete_dir) || repo.exclude_delete_dir.some((entry) => !isSafeRelativeDirectory(entry)))) {
+        throw new Error(
+          `配置文件格式错误: repos.${platform}[${index}].exclude_delete_dir 必须是相对目录字符串数组 (${configPath})`
+        );
+      }
     });
   }
+}
+
+function isSafeRelativeDirectory(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || path.isAbsolute(value)) return false;
+  const normalized = value.replaceAll('\\', '/');
+  if (normalized.startsWith('/') || normalized === '.' || normalized === '..') return false;
+  return !normalized.split('/').some((segment) => segment === '.' || segment === '..' || segment.length === 0);
 }
 
 function validateActionGroups(actions: Record<string, unknown>, configPath: string): void {
@@ -340,6 +360,11 @@ function normalizeRepoConfig(
   const branch = interpolateCodepacVars(repo.branch, vars);
   const dir = interpolateCodepacVars(repo.dir, vars);
   const source = normalizeRepoSource(repo, { url, commit, branch, dir }, vars, configPath);
+  const excludeDeleteDirs = normalizeExcludeDeleteDirs(
+    repo.exclude_delete_dir ?? repo.source?.exclude_delete_dir,
+    vars,
+    configPath
+  );
   const name = repo.name
     ? interpolateCodepacVars(repo.name, vars)
     : source.dir || dir;
@@ -356,7 +381,26 @@ function normalizeRepoConfig(
       name: source.name ? interpolateCodepacVars(source.name, vars) : name,
     },
     sparse: interpolateSparse(repo.sparse, vars, configPath),
+    ...(excludeDeleteDirs.length > 0
+      ? { excludeDeleteDirs: [...new Set(excludeDeleteDirs.map((entry) => interpolateCodepacVars(entry, vars)))].sort() }
+      : {}),
   };
+}
+
+function normalizeExcludeDeleteDirs(
+  values: string[] | undefined,
+  vars?: Record<string, string>,
+  configPath?: string
+): string[] {
+  if (!values?.length) return [];
+  const normalized = [...new Set(values.map((entry) => interpolateCodepacVars(entry, vars)))].sort();
+  const invalid = normalized.find((entry) => !isSafeRelativeDirectory(entry));
+  if (invalid) {
+    throw new Error(
+      `配置文件格式错误: exclude_delete_dir 插值后必须是安全的相对目录 (${configPath ?? 'unknown'}): ${invalid}`
+    );
+  }
+  return normalized;
 }
 
 function normalizeRepoSource(
@@ -373,6 +417,7 @@ function normalizeRepoSource(
       dir: resolved.dir,
       name: repo.name ? interpolateCodepacVars(repo.name, vars) : resolved.dir,
       sparse: interpolateSparse(repo.sparse, vars, configPath),
+      ...(repo.exclude_delete_dir?.length ? { exclude_delete_dir: [...repo.exclude_delete_dir] } : {}),
     };
   }
 
@@ -384,6 +429,7 @@ function normalizeRepoSource(
     dir: interpolateCodepacVars(repo.source.dir, vars),
     name: repo.source.name ? interpolateCodepacVars(repo.source.name, vars) : repo.source.name,
     sparse: interpolateSparse(repo.source.sparse, vars, configPath),
+    ...(repo.source.exclude_delete_dir?.length ? { exclude_delete_dir: repo.source.exclude_delete_dir.map((entry) => interpolateCodepacVars(entry, vars)) } : {}),
   };
 }
 

@@ -458,6 +458,7 @@ async function resolveLocalAndAbsorb(
     operations: NestedDependencyOperations;
     branch: string;
     url: string;
+    excludeDeleteDirs?: string[];
     allowLegacyIntegrityUpgrade: boolean;
     presentation: LinkScopePresentation;
     onMismatch?: (actualCommit?: string) => void | Promise<void>;
@@ -482,6 +483,7 @@ async function resolveLocalAndAbsorb(
           commit,
           branch: options.branch,
           url: options.url,
+          excludeDeleteDirs: options.excludeDeleteDirs,
           sourceKind: 'local',
           allowLegacyIntegrityUpgrade: options.allowLegacyIntegrityUpgrade,
         });
@@ -520,6 +522,7 @@ async function resolveLocalAndAbsorb(
             commit,
             branch: options.branch,
             url: options.url,
+            excludeDeleteDirs: options.excludeDeleteDirs,
             sourceKind: 'local',
             allowLegacyIntegrityUpgrade: options.allowLegacyIntegrityUpgrade,
           });
@@ -758,6 +761,7 @@ async function linkNestedDependencies(
         storeCoordinator: options.storeCoordinator,
         branch: dep.branch,
         url: dep.url,
+        excludeDeleteDirs: dep.excludeDeleteDirs,
         allowLegacyIntegrityUpgrade,
         presentation: options.presentation,
         deleteLocalPath: async () => {
@@ -822,6 +826,7 @@ async function linkNestedDependencies(
                 sparse: dep.sparse,
                 vars,
                 useGitLightweightDownload: options.gitLightweightDownload,
+                excludeDeleteDirs: dep.excludeDeleteDirs,
                 fullGit: context.downloadOptions?.fullGit,
                 unshallow: context.downloadOptions?.unshallow,
                 disableSparse: context.downloadOptions?.disableSparse,
@@ -861,6 +866,7 @@ async function linkNestedDependencies(
                     commit: dep.commit,
                     branch: dep.branch,
                     url: dep.url,
+                    excludeDeleteDirs: dep.excludeDeleteDirs,
                     sourceKind: 'download',
                     allowLegacyIntegrityUpgrade,
                   });
@@ -1268,6 +1274,7 @@ async function linkNestedDependencies(
             sparse: dep.sparse,
             vars,
             useGitLightweightDownload: options.gitLightweightDownload,
+            excludeDeleteDirs: dep.excludeDeleteDirs,
             fullGit: context.downloadOptions?.fullGit,
             unshallow: context.downloadOptions?.unshallow,
             disableSparse: context.downloadOptions?.disableSparse,
@@ -1363,6 +1370,7 @@ async function linkNestedDependencies(
             commit: dep.commit,
             branch: dep.branch,
             url: dep.url,
+            excludeDeleteDirs: dep.excludeDeleteDirs,
             sourceKind: 'download',
             allowLegacyIntegrityUpgrade,
             replaceIntegrityTargets: repairRequiredPlatforms.filter(
@@ -1458,6 +1466,7 @@ async function linkNestedDependencies(
             commit: dep.commit,
             branch: dep.branch,
             url: dep.url,
+            excludeDeleteDirs: dep.excludeDeleteDirs,
             sourceKind: 'download',
             allowLegacyIntegrityUpgrade,
             replaceIntegrityTargets: repairRequiredPlatforms.filter(

@@ -50,6 +50,7 @@ export interface StoreImportOptions extends AbsorbProgressOptions {
   commit: string;
   branch?: string;
   url?: string;
+  excludeDeleteDirs?: string[];
   sourceKind: 'download' | 'local';
   /** 仅在当前命令允许下载时更新历史 v1；缺失表示允许，用于独立导入调用。 */
   allowLegacyIntegrityUpgrade?: boolean;

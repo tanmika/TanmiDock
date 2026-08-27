@@ -196,10 +196,14 @@ function stableJson(value: unknown): string {
 
 /** 同一物理依赖只有在稀疏配置和变量一致时，才能合并平台请求。 */
 export function dependencyRequestIdentity(
-  dependency: Pick<ParsedDependency, 'sparse'>,
+  dependency: Pick<ParsedDependency, 'sparse' | 'excludeDeleteDirs'>,
   vars?: Record<string, string>
 ): string {
-  return stableJson({ sparse: dependency.sparse ?? null, vars: vars ?? {} });
+  return stableJson({
+    sparse: dependency.sparse ?? null,
+    excludeDeleteDirs: [...new Set(dependency.excludeDeleteDirs ?? [])].sort(),
+    vars: vars ?? {},
+  });
 }
 
 interface TrackedDependencyRequest {

@@ -363,6 +363,7 @@ export class LinkStoreCoordinator {
       commit: request.commit,
       branch: request.branch,
       url: request.url,
+      excludeDeleteDirs: request.excludeDeleteDirs,
       sourceKind: request.sourceKind,
       allowLegacyIntegrityUpgrade: request.allowLegacyIntegrityUpgrade,
       replaceIntegrityTargets: request.replaceIntegrityTargets,

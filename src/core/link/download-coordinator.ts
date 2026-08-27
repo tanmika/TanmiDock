@@ -50,6 +50,7 @@ export class LinkDownloadCoordinator {
       commit: options.commit,
       platforms: options.platforms,
       sparse: options.sparse,
+      excludeDeleteDirs: options.excludeDeleteDirs,
       vars: options.vars,
       url: options.url,
       branch: options.branch,
@@ -79,6 +80,7 @@ export class LinkDownloadCoordinator {
       const result = await codepac.downloadToTemp({
         url: request.url, commit: request.commit, branch: request.branch, libName: request.libName,
         platforms: request.platforms, sparse: request.sparse, vars: request.vars,
+        excludeDeleteDirs: request.excludeDeleteDirs,
         useGitLightweightDownload: request.gitLightweightDownload,
         fullGit: request.fullGit,
         unshallow: request.unshallow,

@@ -394,6 +394,7 @@ export interface LinkDownloadRequest {
   commit: string;
   platforms: string[];
   sparse?: DownloadOptions['sparse'];
+  excludeDeleteDirs?: string[];
   vars?: Record<string, string>;
   url: string;
   branch: string;
@@ -462,6 +463,7 @@ export interface LinkStoreIdentity {
   url?: string;
   requestedPlatforms?: string[];
   sparse?: ParsedDependency['sparse'];
+  excludeDeleteDirs?: string[];
   vars?: Record<string, string>;
   allowLegacyIntegrityUpgrade?: boolean;
   verifyIntegrity?: boolean;

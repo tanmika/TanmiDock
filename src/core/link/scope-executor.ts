@@ -1824,6 +1824,7 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
               commit: dependency.commit,
               branch: dependency.branch,
               url: dependency.url,
+              excludeDeleteDirs: dependency.excludeDeleteDirs,
               sourceKind: 'local' as const,
               allowLegacyIntegrityUpgrade,
               totalSize: absorbSize,
@@ -2021,6 +2022,7 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
               downloadResult = await downloadThroughCoordinator({
                 url: dependency.url, commit: dependency.commit, branch: dependency.branch,
                 libName: dependency.libName, platforms: missing, sparse: dependency.sparse, vars: configVars,
+                excludeDeleteDirs: dependency.excludeDeleteDirs,
                 useGitLightweightDownload: gitLightweightDownload,
                 onTempDirCreated: (_tempDir, libDir) => { linkNewMonitor.start(libDir); },
                 onHeartbeat: (message) => { linkNewMonitor.heartbeat(message); },
@@ -2080,6 +2082,7 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                   commit: dependency.commit,
                   branch: dependency.branch,
                   url: dependency.url,
+                  excludeDeleteDirs: dependency.excludeDeleteDirs,
                   sourceKind: 'download',
                   allowLegacyIntegrityUpgrade,
                   replaceIntegrityTargets: (repairRequiredPlatforms ?? []).filter(
@@ -2468,6 +2471,7 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                 downloadResult = await downloadThroughCoordinator({
                   url: dependency.url, commit: dependency.commit, branch: dependency.branch,
                   libName: dependency.libName, platforms: dlToDownload, sparse: dependency.sparse,
+                  excludeDeleteDirs: dependency.excludeDeleteDirs,
                   vars: configVars,
                   useGitLightweightDownload: gitLightweightDownload,
                   onTempDirCreated: (_tempDir, libDir) => { downloadMonitor.start(libDir); },
@@ -2562,6 +2566,7 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                     commit: dependency.commit,
                     branch: dependency.branch,
                     url: dependency.url,
+                    excludeDeleteDirs: dependency.excludeDeleteDirs,
                     sourceKind: 'download',
                     allowLegacyIntegrityUpgrade,
                     replaceIntegrityTargets: (repairRequiredPlatforms ?? []).filter(
@@ -2657,6 +2662,7 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                     commit: dependency.commit,
                     branch: dependency.branch,
                     url: dependency.url,
+                    excludeDeleteDirs: dependency.excludeDeleteDirs,
                     sourceKind: 'download',
                     allowLegacyIntegrityUpgrade,
                     replaceIntegrityTargets: repairRequiredPlatforms.filter(

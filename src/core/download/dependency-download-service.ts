@@ -14,6 +14,7 @@ export interface DependencyDownloadOptions {
   libName: string;
   platforms: string[];
   sparse?: object | string;
+  excludeDeleteDirs?: string[];
   vars?: Record<string, string>;
   useGitLightweightDownload?: boolean;
   fullGit?: boolean;
@@ -106,7 +107,7 @@ export async function downloadDependency(options: DependencyDownloadOptions): Pr
     observe('onTempDirCreated', options.onTempDirCreated, tempDir, libDir);
     const config: Record<string, unknown> = {
       version: '1.0.0',
-      repos: { common: [{ url: options.url, commit: options.commit, branch: options.branch, dir: options.libName, ...(options.sparse && !behavior.disableSparse ? { sparse: options.sparse } : {}) }] },
+      repos: { common: [{ url: options.url, commit: options.commit, branch: options.branch, dir: options.libName, ...(options.excludeDeleteDirs?.length ? { exclude_delete_dir: options.excludeDeleteDirs } : {}), ...(options.sparse && !behavior.disableSparse ? { sparse: options.sparse } : {}) }] },
       ...(options.vars && Object.keys(options.vars).length > 0 ? { vars: options.vars } : {}),
     };
     await fs.writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');

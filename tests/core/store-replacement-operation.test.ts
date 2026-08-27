@@ -21,6 +21,34 @@ import type {
 } from './store-import-test-fixture.js';
 
 describe('StoreReplacementOperation', () => {
+  it('shared 替换时保留缺失的 exclude_delete_dir，并更新其他内容', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'general', 'old-shared');
+    await upgradeSeedToV2(context, 'general');
+    const oldDependencies = path.join(context.storePath, 'libA', 'commitA', '_shared', 'dependencies');
+    await fs.mkdir(oldDependencies, { recursive: true });
+    await fs.writeFile(path.join(oldDependencies, 'nested.json'), 'keep-old');
+    await fs.writeFile(path.join(oldDependencies, 'local-only.json'), 'keep-local');
+    await fs.mkdir(path.join(context.sourcePath, 'dependencies'), { recursive: true });
+    await fs.writeFile(path.join(context.sourcePath, 'dependencies', 'nested.json'), 'new-managed');
+    await fs.writeFile(path.join(context.sourcePath, 'new.txt'), 'new-content');
+
+    await context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'download',
+      excludeDeleteDirs: ['dependencies'],
+      replaceIntegrityTargets: ['general'],
+    });
+
+    const sharedPath = path.join(context.storePath, 'libA', 'commitA', '_shared');
+    await expect(fs.readFile(path.join(sharedPath, 'dependencies', 'nested.json'), 'utf8')).resolves.toBe('new-managed');
+    await expect(fs.readFile(path.join(sharedPath, 'dependencies', 'local-only.json'), 'utf8')).resolves.toBe('keep-local');
+    await expect(fs.readFile(path.join(sharedPath, 'new.txt'), 'utf8')).resolves.toBe('new-content');
+    await expect(fs.readFile(path.join(sharedPath, 'old.txt'), 'utf8')).rejects.toThrow();
+  });
+
   it('按使用替换当前平台并保留其他平台与登记元数据', async () => {
     const context = await createContext();
     await seedLegacyEntry(context, 'macOS', 'old-mac');
@@ -52,6 +80,26 @@ describe('StoreReplacementOperation', () => {
       context.registry.stores.get('libA:commitA:macOS')!.size +
       context.registry.stores.get('libA:commitA:iOS')!.size
     );
+  });
+
+  it('排除目录指向 Store 外部符号链接时拒绝替换', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'general', 'old-shared');
+    const outside = path.join(context.root, 'outside-dependencies');
+    await fs.mkdir(outside, { recursive: true });
+    const oldDependencies = path.join(context.storePath, 'libA', 'commitA', '_shared', 'dependencies');
+    await fs.symlink(outside, oldDependencies);
+    await upgradeSeedToV2(context, 'general');
+    await fs.writeFile(path.join(context.sourcePath, 'new.txt'), 'new-content');
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'download',
+      excludeDeleteDirs: ['dependencies'],
+      replaceIntegrityTargets: ['general'],
+    })).rejects.toThrow('符号链接越出 Store shared 目录');
   });
 
   it('无引用旧条目缺少 unlinkedAt 时日志快照与最终登记使用同一值', async () => {

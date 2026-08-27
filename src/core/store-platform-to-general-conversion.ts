@@ -24,6 +24,7 @@ import {
   assertSafeImportRequest,
   assertSafeWritablePath,
   copyStoreSourceWithVerification,
+  mergeExcludedDirectory,
   directoryHasVisibleContent,
   directoryIntegrityMatches,
   isPathInside,
@@ -114,6 +115,30 @@ export class StorePlatformToGeneralConversion {
     try {
       await assertSafeWritablePath(root, data.stagingPath, true, 'layout-conversion-staging');
       await copyStoreSourceWithVerification(sourcePath, data.stagingPath);
+      const oldSharedTarget = data.targets.find((target) => target.platform === SHARED_PLATFORM);
+      if (oldSharedTarget && options.excludeDeleteDirs?.length) {
+        const previousRoot = await fs.realpath(oldSharedTarget.targetPath);
+        for (const relativePath of [...new Set(options.excludeDeleteDirs)]) {
+          const normalized = path.normalize(relativePath);
+          if (!normalized || normalized === '.' || normalized === '..' || path.isAbsolute(normalized) || normalized.startsWith(`..${path.sep}`)) {
+            throw new Error(`exclude_delete_dir 包含非法相对目录: lib=${options.libName}, directory=${relativePath}`);
+          }
+          try {
+            await mergeExcludedDirectory(
+              path.join(oldSharedTarget.targetPath, normalized),
+              path.join(data.stagingPath, normalized),
+              previousRoot
+            );
+            debug(
+              `[store-layout-conversion] 保留排除目录: transaction=${data.id}, ` +
+                `direction=platform-to-general, directory=${relativePath}, ` +
+                `source=${path.join(oldSharedTarget.targetPath, normalized)}, target=${path.join(data.stagingPath, normalized)}`
+            );
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
+        }
+      }
       const newIntegrity = await getDirectoryIntegrity(data.stagingPath);
       const now = new Date().toISOString();
       const newEntry: StoreEntry = {
