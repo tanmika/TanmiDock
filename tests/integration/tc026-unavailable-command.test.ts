@@ -293,6 +293,156 @@ describe('TC-026: unavailable 命令测试', () => {
     expect(dependencies.some((item) => item.libName === 'libDisabledChild')).toBe(false);
   });
 
+  it('should continue collecting child actions after an explicitly empty targetdir', async () => {
+    env = await createTestEnv();
+
+    const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+    const firstConfigDir = path.join(thirdPartyDir, 'GraphLevelOneCfg');
+    const firstTargetDir = path.join(thirdPartyDir, 'GraphGeneratedRoot');
+    const secondConfigDir = path.join(firstTargetDir, 'GraphLevelTwoCfg');
+    await fs.mkdir(firstConfigDir, { recursive: true });
+    await fs.mkdir(secondConfigDir, { recursive: true });
+    await fs.writeFile(
+      path.join(thirdPartyDir, 'codepac-dep.json'),
+      JSON.stringify({
+        version: '2.0.56',
+        repos: {},
+        actions: {
+          common: [{
+            command: 'codepac install libGraphLevelOne --configdir GraphLevelOneCfg --targetdir GraphGeneratedRoot',
+          }],
+        },
+      }, null, 2),
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(firstConfigDir, 'codepac-dep.json'),
+      JSON.stringify({
+        version: '2.0.56',
+        repos: {
+          common: [{
+            url: 'https://github.com/test/libGraphLevelOne.git',
+            commit: 'graphlevelone123',
+            branch: 'main',
+            dir: 'libGraphLevelOne',
+          }],
+        },
+        actions: {
+          common: [{
+            command: 'codepac install libGraphLevelTwo --configdir GraphLevelTwoCfg --targetdir ',
+          }],
+        },
+      }, null, 2),
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(secondConfigDir, 'codepac-dep.json'),
+      JSON.stringify({
+        version: '2.0.56',
+        repos: {
+          common: [{
+            url: 'https://github.com/test/libGraphLevelTwo.git',
+            commit: 'graphleveltwo123',
+            branch: 'main',
+            dir: 'libGraphLevelTwo',
+          }],
+        },
+      }, null, 2),
+      'utf-8'
+    );
+
+    const dependencies = await resolveAllProjectDependencies(env);
+
+    expect(dependencies.map((item) => item.libName)).toEqual(
+      expect.arrayContaining(['libGraphLevelOne', 'libGraphLevelTwo'])
+    );
+  });
+
+  it('should visit the same nested config independently for different target directories', async () => {
+    env = await createTestEnv();
+
+    const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+    const sharedConfigDir = path.join(thirdPartyDir, 'SharedGraphCfg');
+    await fs.mkdir(sharedConfigDir, { recursive: true });
+    await fs.mkdir(path.join(thirdPartyDir, 'GraphTargetA', 'ChildCfg'), { recursive: true });
+    await fs.mkdir(path.join(thirdPartyDir, 'GraphTargetB', 'ChildCfg'), { recursive: true });
+    await fs.writeFile(
+      path.join(thirdPartyDir, 'codepac-dep.json'),
+      JSON.stringify({
+        version: '2.0.56',
+        repos: {
+          common: [{
+            url: 'https://github.com/test/libSharedGraphParent.git',
+            commit: 'sharedgraphparent123',
+            branch: 'main',
+            dir: 'libSharedGraphParent',
+          }],
+        },
+        actions: {
+          common: [
+            { command: 'codepac install --configdir SharedGraphCfg --targetdir GraphTargetA' },
+            { command: 'codepac install --configdir SharedGraphCfg --targetdir GraphTargetB' },
+          ],
+        },
+      }, null, 2),
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(sharedConfigDir, 'codepac-dep.json'),
+      JSON.stringify({
+        version: '2.0.56',
+        repos: {
+          common: [{
+            url: 'https://github.com/test/libSharedGraphIntermediate.git',
+            commit: 'sharedgraphintermediate123',
+            branch: 'main',
+            dir: 'libSharedGraphIntermediate',
+          }],
+        },
+        actions: {
+          common: [{ command: 'codepac install --configdir ChildCfg --targetdir ' }],
+        },
+      }, null, 2),
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(thirdPartyDir, 'GraphTargetA', 'ChildCfg', 'codepac-dep.json'),
+      JSON.stringify({
+        version: '2.0.56',
+        repos: {
+          common: [{
+            url: 'https://github.com/test/libGraphTargetA.git',
+            commit: 'graphtargeta123',
+            branch: 'main',
+            dir: 'libGraphTargetA',
+          }],
+        },
+      }, null, 2),
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(thirdPartyDir, 'GraphTargetB', 'ChildCfg', 'codepac-dep.json'),
+      JSON.stringify({
+        version: '2.0.56',
+        repos: {
+          common: [{
+            url: 'https://github.com/test/libGraphTargetB.git',
+            commit: 'graphtargetb123',
+            branch: 'main',
+            dir: 'libGraphTargetB',
+          }],
+        },
+      }, null, 2),
+      'utf-8'
+    );
+
+    const dependencies = await resolveAllProjectDependencies(env);
+
+    expect(dependencies.map((item) => item.libName)).toEqual(
+      expect.arrayContaining(['libGraphTargetA', 'libGraphTargetB'])
+    );
+  });
+
   it('should remove a manual unavailable rule', async () => {
     env = await createTestEnv();
     await createProjectWithNestedDependencies(env);
