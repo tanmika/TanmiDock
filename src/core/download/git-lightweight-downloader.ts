@@ -12,7 +12,7 @@ import {
 } from '../platform.js';
 import { inspectDownloadedArtifact } from './downloaded-artifact-analyzer.js';
 import { getProxyEnvironmentSnapshot } from './proxy-environment.js';
-import { processRunner, sanitizeProcessLogText } from './process-runner.js';
+import { DOWNLOAD_PROCESS_TIMEOUT_MS, ProcessExecutionError, processRunner, sanitizeProcessLogText } from './process-runner.js';
 
 export interface GitLightweightDownloadOptions {
   url: string;
@@ -46,16 +46,13 @@ export async function tryDownloadWithGit(
   await runGit(['--version'], tempDir, onProgress, onHeartbeat);
   await runGit(['lfs', 'version'], tempDir, onProgress, onHeartbeat);
 
+  // 只保留浅克隆和稀疏检出。blob:none 会让 checkout 按文件逐个向远端请求 Blob，
+  // 在包含大量 Git 普通文件的仓库中容易出现长时间无输出和重复网络往返。
+  // GIT_LFS_SKIP_SMUDGE 仍然保留，二进制体积由后续按平台的 LFS 拉取控制。
   await runGit([
-    'clone', '--filter=blob:none', '--depth', '1', '--single-branch', '--no-checkout',
+    'clone', '--depth', '1', '--single-branch', '--no-checkout',
     '--branch', branch, url, libDir,
   ], tempDir, onProgress, onHeartbeat, { GIT_LFS_SKIP_SMUDGE: '1' });
-
-  const partialCloneFilter = await runGit(
-    ['-C', libDir, 'config', '--get', 'remote.origin.partialclonefilter'],
-    tempDir, undefined, onHeartbeat, undefined, false,
-  );
-  if (partialCloneFilter.stdout.trim() !== 'blob:none') throw new Error('远端未启用 blob:none 轻量克隆');
 
   const sparseCheckoutPaths = sparseConfig
     ? buildSparseCheckoutPaths(platforms, sparseConfig)
@@ -66,7 +63,14 @@ export async function tryDownloadWithGit(
 
   try {
     await checkoutGitCommit(libDir, commit, tempDir, onProgress, onHeartbeat);
-  } catch {
+  } catch (error) {
+    if (error instanceof ProcessExecutionError && (!error.result.started || error.result.signal || error.result.timedOut)) {
+      logger.warn(
+        `[git-lightweight] checkout 不可重试: commit=${commit}, started=${error.result.started}, ` +
+          `signal=${error.result.signal ?? 'none'}, timedOut=${error.result.timedOut ?? false}`
+      );
+      throw error;
+    }
     logger.debug(`[git-lightweight] checkout 失败，补拉提交: commit=${commit}`);
     await runGit(['-C', libDir, 'fetch', '--depth', '1', 'origin', commit], tempDir, onProgress, onHeartbeat, { GIT_LFS_SKIP_SMUDGE: '1' });
     await checkoutGitCommit(libDir, commit, tempDir, onProgress, onHeartbeat);
@@ -297,9 +301,20 @@ async function readSmallTextFile(filePath: string): Promise<string | null> {
 }
 
 async function runGit(args: string[], cwd: string, onProgress?: (msg: string) => void, onHeartbeat?: (msg: string) => void, extraEnv?: NodeJS.ProcessEnv, forwardStdout = true): Promise<CommandResult> {
-  const result = await processRunner.run({ command: 'git', args, cwd, mode: 'argv', env: { ...getProxyEnvironmentSnapshot(), ...extraEnv }, onProgress: forwardStdout ? onProgress : undefined, onHeartbeat });
-  if (!result.started) throw new Error(`无法执行 git 命令: ${result.startError?.message ?? '启动失败'}`);
-  if (result.exitCode !== 0) throw new Error(result.stderrTail.trim() || `git 命令执行失败，退出码: ${result.exitCode ?? '未知'}`);
+  const result = await processRunner.run({
+    command: 'git',
+    args,
+    cwd,
+    mode: 'argv',
+    env: { ...getProxyEnvironmentSnapshot(), ...extraEnv },
+    timeoutMs: DOWNLOAD_PROCESS_TIMEOUT_MS,
+    onProgress: forwardStdout ? onProgress : undefined,
+    onHeartbeat,
+  });
+  if (!result.started) throw new ProcessExecutionError(`无法执行 git 命令: ${result.startError?.message ?? '启动失败'}`, result);
+  if (result.timedOut) throw new ProcessExecutionError(`git 命令超时（${DOWNLOAD_PROCESS_TIMEOUT_MS}ms）`, result);
+  if (result.signal) throw new ProcessExecutionError(`git 命令被信号终止: ${result.signal}`, result);
+  if (result.exitCode !== 0) throw new ProcessExecutionError(result.stderrTail.trim() || `git 命令执行失败，退出码: ${result.exitCode ?? '未知'}`, result);
   return { stdout: result.stdoutTail, stderr: result.stderrTail };
 }
 
@@ -311,11 +326,14 @@ async function runGitLines(args: string[], cwd: string, onHeartbeat?: (msg: stri
     cwd,
     mode: 'argv',
     env: getProxyEnvironmentSnapshot(),
+    timeoutMs: DOWNLOAD_PROCESS_TIMEOUT_MS,
     onHeartbeat,
     onStdoutLine: (line) => lines.push(line),
   });
-  if (!result.started) throw new Error(`无法执行 git 命令: ${result.startError?.message ?? '启动失败'}`);
-  if (result.exitCode !== 0) throw new Error(result.stderrTail.trim() || `git 命令执行失败，退出码: ${result.exitCode ?? '未知'}`);
+  if (!result.started) throw new ProcessExecutionError(`无法执行 git 命令: ${result.startError?.message ?? '启动失败'}`, result);
+  if (result.timedOut) throw new ProcessExecutionError(`git 命令超时（${DOWNLOAD_PROCESS_TIMEOUT_MS}ms）`, result);
+  if (result.signal) throw new ProcessExecutionError(`git 命令被信号终止: ${result.signal}`, result);
+  if (result.exitCode !== 0) throw new ProcessExecutionError(result.stderrTail.trim() || `git 命令执行失败，退出码: ${result.exitCode ?? '未知'}`, result);
   // 兼容只返回尾部输出的测试替身；真实 ProcessRunner 会通过逐行回调提供完整结果。
   if (lines.length === 0 && result.stdoutTail) return result.stdoutTail.split(/\r?\n/).filter(Boolean);
   return lines;

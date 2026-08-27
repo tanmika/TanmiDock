@@ -465,6 +465,9 @@ export class LinkPlatformSupplementCoordinator {
         commit: dependency.commit,
         error: supplementError,
       });
+      // 普通补平台下载异常无法证明项目满足请求平台，必须由上层回滚本次链接。
+      // 成功下载后返回不可用平台仍由上面的评估流程处理，不会进入此分支。
+      throw supplementError;
     }
 
       return result;

@@ -2,6 +2,7 @@ import path from 'path';
 import fs from 'fs/promises';
 import {
   GENERAL_PLATFORM,
+  KNOWN_PLATFORM_VALUES,
   SHARED_PLATFORM,
   getRequestedPlatformTargets,
   isSparseOnlyCommon,
@@ -37,6 +38,24 @@ import type {
   PlatformSupplementGeneralCompatibility,
 } from './platform-supplement-coordinator.js';
 import type { RequestedPlatformStoreState } from './dependency-classifier.js';
+
+/**
+ * 受管平台布局的项目目录本身是普通目录，平台子目录则指向 Store。
+ * 这类目录在缺失新平台时不能作为普通本地目录吸收为 General，
+ * 否则会把已有平台布局误送入 General 转换事务。
+ */
+async function hasManagedPlatformChildren(localPath: string): Promise<boolean> {
+  let entries: import('fs').Dirent[];
+  try {
+    entries = await fs.readdir(localPath, { withFileTypes: true });
+  } catch (err) {
+    if (isPathMissingError(err)) return false;
+    throw err;
+  }
+  return entries.some(
+    (entry) => entry.isSymbolicLink() && KNOWN_PLATFORM_VALUES.includes(entry.name)
+  );
+}
 
 export interface NestedDependencyOperations {
   filesystem: {
@@ -577,11 +596,15 @@ async function linkNestedDependencies(
     // 检查本地状态
     let localExists = false;
     let localIsSymlink = false;
+    let managedPlatformChildren = false;
     let replaceAbsorbedGeneralDirectory = false;
     try {
       const stat = await fs.lstat(localPath);
       localExists = true;
       localIsSymlink = stat.isSymbolicLink();
+      if (!localIsSymlink) {
+        managedPlatformChildren = await hasManagedPlatformChildren(localPath);
+      }
     } catch (err) {
       if (!isPathMissingError(err)) {
         options.presentation.present({
@@ -707,8 +730,17 @@ async function linkNestedDependencies(
       continue;
     }
 
-    // Store 没有，但本地是目录时，验证 commit 并尝试 absorb
-    const localAbsorbCandidate = !storeHas && !isGeneral && localExists && !localIsSymlink;
+    // Store 没有，但本地是目录时，验证 commit 并尝试 absorb。
+    // 已有平台子目录符号链接表示受管平台布局，不能把整个目录吸收为 General。
+    if (managedPlatformChildren) {
+      debug(
+        `[link-nested] 本地目录包含受管平台子链接，禁止 General 吸收: ` +
+        `lib=${dep.libName}, commit=${dep.commit}, local=${localPath}, ` +
+        `requested=${availablePlatforms.join(',') || 'none'}, action=keep-platform-layout`
+      );
+    }
+    const localAbsorbCandidate = !storeHas && !isGeneral && localExists &&
+      !localIsSymlink && !managedPlatformChildren;
     const skipLocalAbsorb = localAbsorbCandidate && options.operations.store.requiresDownloadedStoreRepair(
       registry,
       dep,
@@ -861,11 +893,13 @@ async function linkNestedDependencies(
               }
             } catch (err) {
               if (platformDownload) throw err;
-              // 下载失败，保持 General 分类
+              // 普通补平台下载失败无法证明依赖满足请求平台，必须中止当前链接。
+              // 事务回滚后仍保留原有 General Store 内容，避免提交不完整的嵌套登记。
               options.presentation.present({
                 kind: 'nested-action', action: 'platform-download-failed',
                 libName: dep.libName, commit: dep.commit, indent, error: err,
               });
+              throw err;
             } finally {
               if (
                 platformDownload &&
@@ -1521,6 +1555,9 @@ async function linkNestedDependencies(
             kind: 'nested-action', action: 'download-failed',
             libName: dep.libName, commit: dep.commit, indent, error: err,
           });
+          // 普通下载异常意味着嵌套 action 的结果无法确认，必须中止整个链接。
+          // 成功下载但没有可用平台不会进入此分支，--no-download 也不会发起下载。
+          throw err;
         }
       } finally {
         const tempDir = downloadResult?.tempDir ?? downloadTempDir;

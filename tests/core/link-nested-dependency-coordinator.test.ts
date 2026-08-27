@@ -359,4 +359,310 @@ describe('NestedDependencyCoordinator', () => {
       libName: dependency.libName,
     }));
   });
+
+  it('嵌套普通下载失败时传播异常并阻止继续登记', async () => {
+    const dependency = {
+      libName: 'nested-download-failure',
+      commit: 'nested-download-failure-commit',
+      branch: 'main',
+      url: 'https://example.invalid/nested-download-failure.git',
+    };
+    const targetDir = '/project/3rdparty/nested-download-failure';
+    const configPath = `${targetDir}/codepac-dep.json`;
+    const node: ProjectDependencyNode = {
+      dependency,
+      source: 'action',
+      configPath,
+      targetDir,
+      linkedPath: '3rdparty/nested-download-failure/nested-download-failure',
+      effectiveCodepacPlatforms: ['mac'],
+      effectiveLinkPlatforms: ['macOS'],
+      effectiveVars: {},
+    };
+    const expandAction = vi.fn().mockResolvedValue({
+      status: 'resolved',
+      plan: {
+        actionName: 'nested-download-failure',
+        command: 'codepac install nested-download-failure',
+        parsed: {
+          libraries: ['nested-download-failure'],
+          configDir: '.',
+          targetDir: '.',
+          disableAction: false,
+          hasExplicitPlatform: false,
+          platforms: [],
+          hasExplicitFullGit: false,
+          hasExplicitUnshallow: false,
+          hasExplicitDisableSparse: false,
+        },
+        configDir: '.',
+        targetDir: '.',
+        nestedConfigPath: configPath,
+        nestedTargetDir: targetDir,
+        inheritedPlatforms: ['mac'],
+        effectiveCodepacPlatforms: ['mac'],
+        libraries: ['nested-download-failure'],
+      },
+      nodes: [node],
+      actions: [],
+      vars: {},
+      effectiveLinkPlatforms: ['macOS'],
+      ancestry: new Set(),
+      diagnostics: [],
+    });
+    const events: LinkScopePresentationEvent[] = [];
+    const failure = new Error('nested network failure');
+    const operations = createOperations({
+      prepareWritableDirectory: vi.fn(async (requestedPath) => ({
+        requestedPath,
+        status: 'safe' as const,
+        materializedPaths: [],
+      })),
+      assertPathOutsideStore: vi.fn(),
+      implicitReferenceOwner: vi.fn(() => ({
+        libName: dependency.libName,
+        commit: dependency.commit,
+        linkedPath: node.linkedPath,
+      })),
+      assertNoUnknownIntegrityVersionsBeforeRepair: vi.fn(),
+      getBlockedRequestedPlatforms: vi.fn(() => []),
+      resolveRequestedStoreState: vi.fn(async () => ({
+        actualExisting: [],
+        registeredMissing: [],
+        satisfiedRequested: [],
+        missingRequested: ['macOS'],
+        physicalPlatforms: [],
+        hasSharedDirectory: false,
+        hasSharedContent: false,
+        layout: 'empty' as const,
+      })),
+      resolveLibraryGeneralState: vi.fn(async () => false),
+      requiresDownloadedStoreRepair: vi.fn(() => false),
+    });
+    const request = createRequest([actionCandidate('nested-download-failure')], expandAction, events, {
+      download: true,
+      progress: {
+        createDownloadProgress: vi.fn(() => ({
+          start: vi.fn(),
+          stop: vi.fn(),
+          heartbeat: vi.fn(),
+        })),
+      } as unknown as NestedDependencyCoordinatorRequest['progress'],
+      downloadCoordinator: {
+        download: vi.fn(async () => { throw failure; }),
+      } as unknown as NestedDependencyCoordinatorRequest['downloadCoordinator'],
+    });
+
+    await expect(new NestedDependencyCoordinator(operations).execute(request))
+      .rejects.toBe(failure);
+    expect(events).toContainEqual(expect.objectContaining({
+      kind: 'nested-action', action: 'download-failed',
+      libName: dependency.libName, error: failure,
+    }));
+    expect(request.projectCoordinator.apply).not.toHaveBeenCalled();
+  });
+
+  it('嵌套 General 补平台下载失败时传播异常并阻止继续登记', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tanmi-dock-nested-general-supplement-'));
+    tempDirs.push(tempRoot);
+    const projectRoot = path.join(tempRoot, 'project');
+    const targetDir = path.join(projectRoot, '3rdparty', 'nested-general-supplement');
+    await fs.mkdir(targetDir, { recursive: true });
+    // 提供一个未登记的本地库目录，使流程先按 General 吸收，再进入补平台下载分支。
+    await fs.mkdir(path.join(targetDir, 'nested-general-supplement', '_shared'), { recursive: true });
+    const dependency = {
+      libName: 'nested-general-supplement',
+      commit: 'nested-general-supplement-commit',
+      branch: 'main',
+      url: 'https://example.invalid/nested-general-supplement.git',
+      sparse: { macOS: ['macOS'], common: ['resources'] },
+    };
+    const configPath = path.join(targetDir, 'codepac-dep.json');
+    const node: ProjectDependencyNode = {
+      dependency,
+      source: 'action',
+      configPath,
+      targetDir,
+      linkedPath: path.relative(projectRoot, path.join(targetDir, dependency.libName)),
+      effectiveCodepacPlatforms: ['mac'],
+      effectiveLinkPlatforms: ['macOS'],
+      effectiveVars: {},
+    };
+    const expandAction = vi.fn().mockResolvedValue({
+      status: 'resolved',
+      plan: {
+        actionName: 'nested-general-supplement',
+        command: 'codepac install nested-general-supplement',
+        parsed: {
+          libraries: [dependency.libName],
+          configDir: '.',
+          targetDir: '.',
+          disableAction: false,
+          hasExplicitPlatform: false,
+          platforms: [],
+          hasExplicitFullGit: false,
+          hasExplicitUnshallow: false,
+          hasExplicitDisableSparse: false,
+        },
+        configDir: '.',
+        targetDir: '.',
+        nestedConfigPath: configPath,
+        nestedTargetDir: targetDir,
+        inheritedPlatforms: ['mac'],
+        effectiveCodepacPlatforms: ['mac'],
+        libraries: [dependency.libName],
+      },
+      nodes: [node],
+      actions: [],
+      vars: {},
+      effectiveLinkPlatforms: ['macOS'],
+      ancestry: new Set(),
+      diagnostics: [],
+    });
+    const events: LinkScopePresentationEvent[] = [];
+    const failure = new Error('nested General supplement network failure');
+    const operations = createOperations({
+      prepareWritableDirectory: vi.fn(async (requestedPath) => ({
+        requestedPath,
+        status: 'safe' as const,
+        materializedPaths: [],
+      })),
+      assertPathOutsideStore: vi.fn(),
+      implicitReferenceOwner: vi.fn(() => ({
+        libName: dependency.libName,
+        commit: dependency.commit,
+        linkedPath: node.linkedPath,
+      })),
+      verifyLocalCommit: vi.fn(async () => ({ reason: 'no_git' as const })),
+      assertNoUnknownIntegrityVersionsBeforeRepair: vi.fn(),
+      getBlockedRequestedPlatforms: vi.fn(() => []),
+      resolveRequestedStoreState: vi.fn(async () => ({
+        actualExisting: [],
+        registeredMissing: [],
+        satisfiedRequested: [],
+        missingRequested: ['macOS'],
+        physicalPlatforms: [],
+        hasSharedDirectory: false,
+        hasSharedContent: false,
+        layout: 'empty' as const,
+      })),
+      resolveLibraryGeneralState: vi.fn(async () => false),
+      requiresDownloadedStoreRepair: vi.fn(() => false),
+    });
+    const request = createRequest([actionCandidate('nested-general-supplement')], expandAction, events, {
+      projectRoot,
+      storePath: path.join(tempRoot, 'store'),
+      download: true,
+      unverifiedLocalStrategy: 'absorb',
+      progress: {
+        createDownloadProgress: vi.fn(() => ({
+          start: vi.fn(),
+          stop: vi.fn(),
+          heartbeat: vi.fn(),
+        })),
+      } as unknown as NestedDependencyCoordinatorRequest['progress'],
+      storeCoordinator: {
+        ...createRequest([], vi.fn(), []).storeCoordinator,
+        apply: vi.fn(async () => ({ platforms: [], isGeneral: true, nestedLibraries: [] })),
+        assertRegistered: vi.fn(),
+        verifyPlatforms: vi.fn(async () => ({ valid: [], corrupted: [], repairRequired: [], legacy: [] })),
+        backfill: vi.fn(),
+      } as unknown as NestedDependencyCoordinatorRequest['storeCoordinator'],
+      downloadCoordinator: {
+        download: vi.fn(async () => { throw failure; }),
+      } as unknown as NestedDependencyCoordinatorRequest['downloadCoordinator'],
+    });
+
+    await expect(new NestedDependencyCoordinator(operations).execute(request))
+      .rejects.toBe(failure);
+    expect(events).toContainEqual(expect.objectContaining({
+      kind: 'nested-action', action: 'platform-download-failed',
+      libName: dependency.libName, error: failure,
+    }));
+    expect(request.projectCoordinator.apply).not.toHaveBeenCalled();
+  });
+
+  it('已有平台子链接且缺失请求平台时不误吸收为 General', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tanmi-dock-nested-platform-layout-'));
+    tempDirs.push(tempRoot);
+    const projectRoot = path.join(tempRoot, 'project');
+    const targetDir = path.join(projectRoot, '3rdparty');
+    const localPath = path.join(targetDir, 'libpng');
+    const storePlatform = path.join(tempRoot, 'store', 'libpng', 'commit', 'macOS');
+    await fs.mkdir(storePlatform, { recursive: true });
+    await fs.mkdir(localPath, { recursive: true });
+    await fs.symlink(storePlatform, path.join(localPath, 'macOS'));
+
+    const dependency = {
+      libName: 'libpng',
+      commit: 'commit',
+      branch: 'develop',
+      url: 'https://example.invalid/libpng.git',
+      sparse: { macOS: ['macOS'], android: ['android'] },
+    };
+    const node: ProjectDependencyNode = {
+      dependency,
+      source: 'action',
+      configPath: path.join(targetDir, 'libImageCodec', 'codepac-dep.json'),
+      targetDir,
+      linkedPath: path.relative(projectRoot, localPath),
+      effectiveCodepacPlatforms: ['android'],
+      effectiveLinkPlatforms: ['android'],
+      effectiveVars: {},
+    };
+    const expandAction = vi.fn().mockResolvedValue({
+      status: 'resolved',
+      plan: {
+        actionName: undefined,
+        command: 'codepac install libpng',
+        parsed: {
+          libraries: ['libpng'], configDir: '.', targetDir: '.', disableAction: false,
+          hasExplicitPlatform: false, platforms: [], hasExplicitFullGit: false,
+          hasExplicitUnshallow: false, hasExplicitDisableSparse: false,
+        },
+        configDir: '.', targetDir: '.', nestedConfigPath: node.configPath,
+        nestedTargetDir: targetDir, inheritedPlatforms: ['android'],
+        effectiveCodepacPlatforms: ['android'], libraries: ['libpng'],
+      },
+      nodes: [node], actions: [], vars: {}, effectiveLinkPlatforms: ['android'],
+      ancestry: new Set(), diagnostics: [],
+    });
+    const events: LinkScopePresentationEvent[] = [];
+    const operations = createOperations({
+      prepareWritableDirectory: vi.fn(async (requestedPath) => ({ requestedPath, status: 'safe' as const, materializedPaths: [] })),
+      assertPathOutsideStore: vi.fn(),
+      syncCodepacCache: vi.fn(async () => ({
+        cachePath: path.join(targetDir, '.cache', 'codepac-dep.json'),
+        directoryPreparation: {
+          requestedPath: targetDir,
+          status: 'safe' as const,
+          materializedPaths: [],
+        },
+      })),
+      implicitReferenceOwner: vi.fn(() => ({ libName: dependency.libName, commit: dependency.commit, linkedPath: node.linkedPath })),
+      assertNoUnknownIntegrityVersionsBeforeRepair: vi.fn(),
+      getBlockedRequestedPlatforms: vi.fn(() => []),
+      resolveRequestedStoreState: vi.fn(async () => ({
+        actualExisting: [], registeredMissing: [], satisfiedRequested: [], missingRequested: ['android'],
+        physicalPlatforms: ['macOS'], hasSharedDirectory: true, hasSharedContent: true,
+        layout: 'platforms' as const,
+      })),
+      resolveLibraryGeneralState: vi.fn(async () => false),
+      requiresDownloadedStoreRepair: vi.fn(() => false),
+    });
+    const request = createRequest([actionCandidate('platform-layout')], expandAction, events, {
+      projectRoot,
+      storePath: path.join(tempRoot, 'store'),
+      download: false,
+      context: {
+        depth: 0, platforms: ['android'], codepacPlatforms: ['android'], vars: {},
+      },
+    });
+
+    await expect(new NestedDependencyCoordinator(operations).execute(request)).resolves.toEqual([]);
+    expect(operations.identity.verifyLocalCommit).not.toHaveBeenCalled();
+    expect(request.projectCoordinator.removeProjectPath).not.toHaveBeenCalled();
+    expect(request.projectCoordinator.apply).not.toHaveBeenCalled();
+    expect(events).not.toContainEqual(expect.objectContaining({ action: 'download-failed' }));
+  });
 });

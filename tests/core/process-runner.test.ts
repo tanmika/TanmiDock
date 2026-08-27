@@ -48,6 +48,36 @@ describe('ProcessRunner', () => {
     expect(signalled.signal).toBe('SIGTERM');
   });
 
+  it('terminates a timed-out external process and reports the timeout', async () => {
+    const result = await processRunner.run({
+      command: process.execPath,
+      args: ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"],
+      cwd: process.cwd(),
+      mode: 'argv',
+      timeoutMs: 50,
+    });
+
+    expect(result.started).toBe(true);
+    expect(result.timedOut).toBe(true);
+    expect(result.signal === 'SIGTERM' || result.signal === 'SIGKILL').toBe(true);
+  });
+
+  it('主进程中断时终止活动进程并等待其退出', async () => {
+    const pending = processRunner.run({
+      command: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 1000)'],
+      cwd: process.cwd(),
+      mode: 'argv',
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await processRunner.shutdown('SIGINT');
+    const result = await pending;
+
+    expect(result.started).toBe(true);
+    expect(result.timedOut).toBe(false);
+    expect(result.signal).toBe('SIGINT');
+  });
+
   it('keeps only a bounded output tail', async () => {
     const result = await processRunner.run({
       command: process.execPath,

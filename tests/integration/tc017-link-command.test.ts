@@ -5053,6 +5053,31 @@ describe('TC-017: link 命令测试', () => {
   });
 
   describe('Store 导入事务集成', () => {
+    it('普通依赖下载失败时终止链接并回滚项目登记', async () => {
+      env = await createTestEnv();
+      const libName = 'libNormalDownloadFailure';
+      const commit = 'normaldownloadfailure123456789012345678';
+      await createTestProject(env, [{ libName, commit, createLocal: false }]);
+      const failure = new Error('simulated network failure');
+      vi.spyOn(codepac, 'downloadToTemp').mockRejectedValueOnce(failure);
+
+      await expect(
+        runCommand(
+          'link',
+          { platform: ['macOS'], yes: true, download: true },
+          env,
+          env.projectDir
+        )
+      ).rejects.toBeInstanceOf(CommandFailure);
+
+      const registryData = await loadRegistry(env);
+      expect(registryData.projects).toEqual({});
+      expect(registryData.libraries[`${libName}:${commit}`]).toBeUndefined();
+      await expect(
+        fs.access(path.join(env.projectDir, '3rdparty', libName))
+      ).rejects.toThrow();
+    });
+
     it('本地导入失败时停止已启动的进度显示', async () => {
       env = await createTestEnv();
       const libName = 'libImportProgressFailure';

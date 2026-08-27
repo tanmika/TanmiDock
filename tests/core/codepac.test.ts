@@ -50,6 +50,11 @@ vi.mock('child_process', () => ({
     }
     return Promise.resolve(resolveExecMock(command));
   }),
+  execFile: vi.fn((_cmd: string, _args: string[], _opts?: unknown, callback?: (...args: unknown[]) => void) => {
+    const actualCallback = typeof _opts === 'function' ? _opts as (...args: unknown[]) => void : callback;
+    actualCallback?.(null, '', '');
+    return { stdout: '', stderr: '' };
+  }),
   spawn: (...args: unknown[]) => mockSpawn(...args),
 }));
 
@@ -740,9 +745,6 @@ describe('codepac', () => {
         if (command === 'git' && args.includes('rev-parse')) {
           return createMockProcess(0, '', `${fullCommit}\n`);
         }
-        if (command === 'git' && args.includes('config')) {
-          return createMockProcess(0, '', 'blob:none\n');
-        }
         if (command === 'git' && args.includes('ls-tree')) {
           return createMockProcess(0, '', 'macOS\nWin\ninclude\n');
         }
@@ -764,7 +766,6 @@ describe('codepac', () => {
         'git',
         expect.arrayContaining([
           'clone',
-          '--filter=blob:none',
           '--depth',
           '1',
           '--single-branch',

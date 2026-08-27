@@ -125,7 +125,7 @@ flowchart TD
     E --> F["失败时回退 CodePac"]
 
     A2["CodePac minisize"] --> B2["git init + remote add"]
-    B2 --> C2["git fetch --filter=blob:none --depth 1"]
+    B2 --> C2["git fetch --depth 1"]
     C2 --> D2["git checkout FETCH_HEAD"]
     D2 --> E2["git lfs pull include"]
     E2 --> F2["git submodule update --init --recursive"]

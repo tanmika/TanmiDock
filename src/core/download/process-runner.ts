@@ -1,11 +1,16 @@
-import { exec, spawn } from 'child_process';
+import { exec, execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import * as logger from '../../utils/logger.js';
 import { getProxyEnvironmentSnapshot, isProxyConfigured } from './proxy-environment.js';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 const OUTPUT_TAIL_LIMIT = 64 * 1024;
 const HEARTBEAT_INTERVAL_MS = 10_000;
+const TERMINATION_GRACE_INTERVAL_MS = 2_000;
+const SHUTDOWN_WAIT_TIMEOUT_MS = 5_000;
+/** Git 和 CodePac 下载命令共享的总时限，避免外部传输异常造成无限等待。 */
+export const DOWNLOAD_PROCESS_TIMEOUT_MS = 10 * 60 * 1000;
 
 export interface ProcessRequest {
   command: string;
@@ -14,6 +19,8 @@ export interface ProcessRequest {
   env?: NodeJS.ProcessEnv;
   mode: 'argv' | 'shell-probe';
   stdio?: 'pipe' | 'ignore';
+  /** 外部下载命令的总执行时限；未设置时表示由调用方决定。 */
+  timeoutMs?: number;
   onProgress?: (message: string) => void;
   onHeartbeat?: (message: string) => void;
   onStdoutLine?: (line: string) => void;
@@ -26,7 +33,21 @@ export interface ProcessResult {
   durationMs: number;
   stdoutTail: string;
   stderrTail: string;
+  timedOut?: boolean;
   startError?: Error;
+}
+
+interface ActiveProcess {
+  pid: number | undefined;
+  stop: (signal: NodeJS.Signals) => void;
+  completion: Promise<void>;
+}
+
+export class ProcessExecutionError extends Error {
+  constructor(message: string, public readonly result: ProcessResult) {
+    super(message);
+    this.name = 'ProcessExecutionError';
+  }
 }
 
 function tailAppend(current: string, chunk: string): string {
@@ -77,48 +98,99 @@ function invokeCallback(callback: (() => void) | undefined, label: string): void
 }
 
 export class ProcessRunner {
+  private readonly activeProcesses = new Set<ActiveProcess>();
+
+  /** 主进程退出前终止所有外部命令，防止 detached 子进程继续修改临时目录或 Store。 */
+  async shutdown(signal: NodeJS.Signals = 'SIGTERM'): Promise<void> {
+    const active = [...this.activeProcesses];
+    if (active.length === 0) return;
+    logger.warn(`[process-runner] 收到主进程终止请求: signal=${signal}, active=${active.length}`);
+    for (const process of active) process.stop(signal);
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled(active.map((process) => process.completion)),
+      new Promise<void>((resolve) => {
+        timeoutHandle = setTimeout(() => {
+          const remaining = [...this.activeProcesses].map((process) => process.pid ?? 'unknown');
+          logger.error(`[process-runner] 主进程终止清理达到等待上限: timeoutMs=${SHUTDOWN_WAIT_TIMEOUT_MS}, remainingPids=${remaining.join(',') || 'none'}`);
+          resolve();
+        }, SHUTDOWN_WAIT_TIMEOUT_MS);
+      }),
+    ]);
+    if (timeoutHandle) clearTimeout(timeoutHandle);
+    logger.debug(`[process-runner] 主进程终止清理完成: signal=${signal}, active=${this.activeProcesses.size}`);
+  }
+
   async run(request: ProcessRequest): Promise<ProcessResult> {
     const label = commandLabel(request);
     const env = getProxyEnvironmentSnapshot(request.env);
-    logger.debug(`[process-runner] 开始: mode=${request.mode}, command="${label}", cwd="${request.cwd}", proxy=${isProxyConfigured()}`);
+    logger.debug(`[process-runner] 开始: mode=${request.mode}, command="${label}", cwd="${request.cwd}", proxy=${isProxyConfigured()}, timeoutMs=${request.timeoutMs ?? 'none'}`);
 
     const result = request.mode === 'shell-probe'
       ? await this.runShell(request, env)
-      : await this.runArgv(request, env);
-    logger.debug(`[process-runner] 结束: command="${label}", started=${result.started}, exitCode=${result.exitCode ?? 'null'}, signal=${result.signal ?? 'null'}, durationMs=${result.durationMs}, stderr="${summarize(result.stderrTail)}", error="${sanitizeProcessLogText(result.startError?.message ?? '')}"`);
+      : await this.runArgv(request, env, label);
+    logger.debug(`[process-runner] 结束: command="${label}", started=${result.started}, exitCode=${result.exitCode ?? 'null'}, signal=${result.signal ?? 'null'}, timedOut=${result.timedOut ?? false}, durationMs=${result.durationMs}, stderr="${summarize(result.stderrTail)}", error="${sanitizeProcessLogText(result.startError?.message ?? '')}"`);
     return result;
   }
 
   private async runShell(request: ProcessRequest, env: NodeJS.ProcessEnv): Promise<ProcessResult> {
     const startedAt = Date.now();
     try {
-      const output = await execAsync(request.command, { cwd: request.cwd, env, encoding: 'utf8' });
+      const output = await execAsync(request.command, {
+        cwd: request.cwd,
+        env,
+        encoding: 'utf8',
+        ...(request.timeoutMs ? { timeout: request.timeoutMs, killSignal: 'SIGTERM' as const } : {}),
+      });
       const value = output as unknown as { stdout?: unknown; stderr?: unknown } | string;
       const stdout = typeof value === 'string' ? value : typeof value.stdout === 'string' ? value.stdout : '';
       const stderr = typeof value === 'string' ? '' : typeof value.stderr === 'string' ? value.stderr : '';
       this.emitOutput(request, stdout);
-      return { started: true, exitCode: 0, signal: null, durationMs: Date.now() - startedAt, stdoutTail: stdout.slice(-OUTPUT_TAIL_LIMIT), stderrTail: stderr.slice(-OUTPUT_TAIL_LIMIT) };
+      return { started: true, exitCode: 0, signal: null, durationMs: Date.now() - startedAt, stdoutTail: stdout.slice(-OUTPUT_TAIL_LIMIT), stderrTail: stderr.slice(-OUTPUT_TAIL_LIMIT), timedOut: false };
     } catch (error) {
-      const value = error as Error & { stdout?: unknown; stderr?: unknown; code?: unknown; signal?: NodeJS.Signals };
+      const value = error as Error & { stdout?: unknown; stderr?: unknown; code?: unknown; signal?: NodeJS.Signals; killed?: boolean };
       const stdout = typeof value.stdout === 'string' ? value.stdout : '';
       const stderr = typeof value.stderr === 'string' ? value.stderr : '';
       this.emitOutput(request, stdout);
-      return { started: true, exitCode: typeof value.code === 'number' ? value.code : 1, signal: value.signal ?? null, durationMs: Date.now() - startedAt, stdoutTail: stdout.slice(-OUTPUT_TAIL_LIMIT), stderrTail: stderr.slice(-OUTPUT_TAIL_LIMIT), startError: value.code === 'ENOENT' ? value : undefined };
+      const timedOut = Boolean(request.timeoutMs && (value.killed || value.signal === 'SIGTERM') && Date.now() - startedAt >= request.timeoutMs);
+      return { started: true, exitCode: typeof value.code === 'number' ? value.code : 1, signal: value.signal ?? null, durationMs: Date.now() - startedAt, stdoutTail: stdout.slice(-OUTPUT_TAIL_LIMIT), stderrTail: stderr.slice(-OUTPUT_TAIL_LIMIT), timedOut, startError: value.code === 'ENOENT' ? value : undefined };
     }
   }
 
-  private runArgv(request: ProcessRequest, env: NodeJS.ProcessEnv): Promise<ProcessResult> {
+  private runArgv(request: ProcessRequest, env: NodeJS.ProcessEnv, label: string): Promise<ProcessResult> {
     return new Promise((resolve) => {
       const startedAt = Date.now();
       let stdoutTail = '';
       let stderrTail = '';
       let stdoutLineBuffer = '';
       let heartbeat: ReturnType<typeof setTimeout> | undefined;
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      let terminationRequested = false;
+      let terminationReason: 'timeout' | 'shutdown' | undefined;
       let settled = false;
       let proc: ReturnType<typeof spawn>;
+      let resolveCompletion: () => void = () => undefined;
+      let requestTermination: (reason: 'timeout' | 'shutdown', signal?: NodeJS.Signals) => void = () => undefined;
+      const completion = new Promise<void>((resolve) => { resolveCompletion = resolve; });
+      const activeProcess: ActiveProcess = {
+        pid: undefined,
+        stop: (signal) => requestTermination('shutdown', signal),
+        completion,
+      };
+      this.activeProcesses.add(activeProcess);
       try {
-        proc = spawn(request.command, request.args, { cwd: request.cwd, env, stdio: request.stdio ?? 'pipe' });
+        proc = spawn(request.command, request.args, {
+          cwd: request.cwd,
+          env,
+          stdio: request.stdio ?? 'pipe',
+          detached: process.platform !== 'win32',
+        });
+        activeProcess.pid = proc.pid;
       } catch (error) {
+        this.activeProcesses.delete(activeProcess);
+        resolveCompletion();
         resolve({
           started: false,
           exitCode: null,
@@ -149,14 +221,58 @@ export class ProcessRunner {
           resetHeartbeat();
         }, HEARTBEAT_INTERVAL_MS);
       };
-      const finish = (result: Omit<ProcessResult, 'durationMs' | 'stdoutTail' | 'stderrTail'>): void => {
+      const terminateProcessTree = (signal: NodeJS.Signals): void => {
+        if (!proc.pid) return;
+        try {
+          if (process.platform !== 'win32') {
+            process.kill(-proc.pid, signal);
+          } else {
+            proc.kill(signal);
+            if (signal === 'SIGKILL') {
+              void execFileAsync('taskkill', ['/pid', String(proc.pid), '/T', '/F']).catch(() => undefined);
+            }
+          }
+        } catch (error) {
+          logger.debug(`[process-runner] 终止子进程失败: command="${label}", pid=${proc.pid}, signal=${signal}, message="${sanitizeProcessLogText(error instanceof Error ? error.message : String(error))}"`);
+          try { proc.kill(signal); } catch { /* 进程可能已退出 */ }
+        }
+      };
+      requestTermination = (reason: 'timeout' | 'shutdown', signal: NodeJS.Signals = 'SIGTERM'): void => {
+        if (settled || terminationRequested) return;
+        terminationRequested = true;
+        terminationReason = reason;
+        timedOut = reason === 'timeout';
+        if (reason === 'timeout') {
+          logger.warn(`[process-runner] 外部命令超时，开始终止进程树: command="${label}", timeoutMs=${request.timeoutMs}, pid=${proc.pid ?? 'unknown'}`);
+          invokeCallback(() => request.onProgress?.(`外部命令超过 ${request.timeoutMs}ms 未完成，正在终止当前命令`), '超时通知');
+        } else {
+          logger.warn(`[process-runner] 主进程中断，开始终止进程树: command="${label}", signal=${signal}, pid=${proc.pid ?? 'unknown'}`);
+        }
+        terminateProcessTree(signal);
+        forceKillTimer = setTimeout(() => {
+          if (!settled) {
+            logger.warn(`[process-runner] 终止宽限期结束，强制结束进程树: command="${label}", pid=${proc.pid ?? 'unknown'}`);
+            terminateProcessTree('SIGKILL');
+          }
+        }, TERMINATION_GRACE_INTERVAL_MS);
+      };
+      const finish = (result: Omit<ProcessResult, 'durationMs' | 'stdoutTail' | 'stderrTail' | 'timedOut'>): void => {
         if (settled) return;
         settled = true;
         emitStdoutLines(true);
         if (heartbeat) clearTimeout(heartbeat);
-        resolve({ ...result, durationMs: Date.now() - startedAt, stdoutTail, stderrTail });
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (forceKillTimer) clearTimeout(forceKillTimer);
+        this.activeProcesses.delete(activeProcess);
+        resolveCompletion();
+        logger.debug(`[process-runner] 进程结果已确定: command="${label}", terminationReason=${terminationReason ?? 'none'}`);
+        resolve({ ...result, timedOut, durationMs: Date.now() - startedAt, stdoutTail, stderrTail });
       };
       try {
+        const timeoutMs = typeof request.timeoutMs === 'number' && Number.isFinite(request.timeoutMs) && request.timeoutMs > 0
+          ? request.timeoutMs
+          : undefined;
+        if (timeoutMs !== undefined) timeoutTimer = setTimeout(() => requestTermination('timeout'), timeoutMs);
         resetHeartbeat();
         proc.stdout?.on('data', (data: Buffer) => {
           resetHeartbeat();

@@ -2804,6 +2804,10 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                 success: false,
                 name: dependency.libName,
                 error: (err as Error).message,
+                // 请求了下载但下载阶段未返回结果时，项目状态无法证明完整。
+                // 将该结果标记为致命，阻止空依赖登记提交；显式 --no-download
+                // 不会进入此批次，成功下载但没有请求平台产物仍按既有不可用语义处理。
+                fatal: !downloadCompleted,
                 repairFailure,
               };
             }

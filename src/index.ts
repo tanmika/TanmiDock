@@ -15,6 +15,7 @@ import { createUnavailableCommand } from './commands/unavailable.js';
 import { createCalibrateCommand } from './commands/calibrate.js';
 import { showDashboard } from './commands/dashboard.js';
 import { releaseGlobalLock } from './utils/global-lock.js';
+import { processRunner } from './core/download/process-runner.js';
 
 // 读取 package.json 版本
 const require = createRequire(import.meta.url);
@@ -28,7 +29,9 @@ async function gracefulShutdown(signal: string, exitCode: number): Promise<void>
   isShuttingDown = true;
 
   console.log(`\n[info] 收到 ${signal} 信号，正在停止当前命令...`);
-  console.log('[info] 当前事务日志将保留，由下一次取得全局锁的命令安全恢复');
+  console.log('[info] 正在终止外部下载进程，随后保留事务日志供下一次命令恢复');
+
+  await processRunner.shutdown(signal === 'SIGINT' ? 'SIGINT' : 'SIGTERM');
 
   // 释放全局锁
   await releaseGlobalLock();

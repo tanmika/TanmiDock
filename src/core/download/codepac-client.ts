@@ -1,7 +1,7 @@
 import path from 'path';
 import fs from 'fs/promises';
 import os from 'os';
-import { processRunner, sanitizeProcessLogText } from './process-runner.js';
+import { DOWNLOAD_PROCESS_TIMEOUT_MS, processRunner, sanitizeProcessLogText } from './process-runner.js';
 import { isCodepacInstalled } from './codepac-environment.js';
 import * as logger from '../../utils/logger.js';
 
@@ -55,22 +55,24 @@ async function runCodepacCommand(options: CodepacCommandOptions): Promise<void> 
     cwd: options.cwd,
     mode: 'argv',
     stdio: options.silent ? 'ignore' : 'pipe',
+    timeoutMs: DOWNLOAD_PROCESS_TIMEOUT_MS,
     onProgress: options.silent ? undefined : options.onProgress,
     onHeartbeat: options.onHeartbeat,
   });
 
   logger.debug(
-    `[codepac-client] 命令完成: cwd=${options.cwd}, args=${options.args.join(' ')}, ` +
-      `started=${result.started}, exitCode=${result.exitCode ?? 'null'}, signal=${result.signal ?? 'null'}`
+    `[codepac-client] 命令完成: cwd=${options.cwd}, args=${sanitizeProcessLogText(options.args.join(' '))}, ` +
+      `started=${result.started}, exitCode=${result.exitCode ?? 'null'}, signal=${result.signal ?? 'null'}, ` +
+      `timedOut=${result.timedOut ?? false}, durationMs=${result.durationMs}`
   );
 
   if (!result.started) {
     const message = result.startError?.message ?? '未知启动错误';
     throw new Error(`无法执行 codepac 命令: ${message}`);
   }
-  if (result.exitCode !== 0 || result.signal) {
+  if (result.timedOut || result.exitCode !== 0 || result.signal) {
     const detail = result.stderrTail.trim()
-      || (result.signal ? `终止信号: ${result.signal}` : `退出码: ${result.exitCode ?? 'null'}`);
+      || (result.timedOut ? `执行超过 ${DOWNLOAD_PROCESS_TIMEOUT_MS}ms` : result.signal ? `终止信号: ${result.signal}` : `退出码: ${result.exitCode ?? 'null'}`);
     throw new Error(`${options.failurePrefix}: ${sanitizeProcessLogText(detail)}`);
   }
 }

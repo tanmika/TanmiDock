@@ -45,7 +45,6 @@ describe('GitLightweightDownloader', () => {
         await fs.mkdir(path.join(libDir, 'macOS'), { recursive: true });
         await fs.mkdir(path.join(libDir, '.git', 'objects'), { recursive: true });
       }
-      if (args.includes('config')) return success('blob:none\n');
       if (args.includes('ls-tree')) return success('macOS\ninclude\n');
       if (args.includes('ls-files')) return success('macOS/bin/demo\n');
       if (args.includes('rev-parse')) return success('abcdef1234567890\n');
@@ -60,7 +59,7 @@ describe('GitLightweightDownloader', () => {
     }, root, libDir)).resolves.toBe(true);
 
     const commands = run.mock.calls.map(([request]) => (request as { args: string[] }).args);
-    expect(commands.some((args) => args[0] === 'clone' && args.includes('--filter=blob:none'))).toBe(true);
+    expect(commands.some((args) => args[0] === 'clone' && !args.includes('--filter=blob:none') && args.includes('--depth'))).toBe(true);
     expect(commands.some((args) => args.includes('submodule') && args.includes('--recursive'))).toBe(true);
     expect(commands.some((args) => args.includes('lfs') && args.includes('pull'))).toBe(true);
     expect(progress.some((message) => message.includes('minisize 收尾完成'))).toBe(true);
@@ -74,7 +73,6 @@ describe('GitLightweightDownloader', () => {
     run.mockImplementation(async (request: { args: string[] }) => {
       const args = request.args;
       if (args[0] === 'clone') await fs.mkdir(path.join(libDir, 'macOS'), { recursive: true });
-      if (args.includes('config')) return success('blob:none\n');
       if (args.includes('ls-tree')) return success('macOS\n');
       if (args.includes('checkout') && checkoutCount++ === 0) return { ...success(''), exitCode: 1, stderrTail: 'missing commit' };
       if (args.includes('ls-files')) return success('');
@@ -89,13 +87,50 @@ describe('GitLightweightDownloader', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
+  it('checkout 被信号中断时立即失败，不继续 fetch 重试', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tanmi-dock-git-interrupted-'));
+    const libDir = path.join(root, 'libDemo');
+    run.mockImplementation(async (request: { args: string[] }) => {
+      const args = request.args;
+      if (args[0] === 'clone') await fs.mkdir(path.join(libDir, 'macOS'), { recursive: true });
+      if (args.includes('ls-tree')) return success('macOS\n');
+      if (args.includes('checkout')) return { ...success(), exitCode: null, signal: 'SIGINT' as const };
+      return success();
+    });
+
+    await expect(tryDownloadWithGit({
+      url: 'https://example.invalid/demo.git', commit: 'abcdef1', branch: 'main', platforms: ['macOS'],
+    }, root, libDir)).rejects.toThrow('信号终止');
+    const commands = run.mock.calls.map(([request]) => (request as { args: string[] }).args);
+    expect(commands.some((args) => args.includes('fetch'))).toBe(false);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('checkout 超时即使退出码为零也立即失败，不继续 fetch 重试', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tanmi-dock-git-timeout-'));
+    const libDir = path.join(root, 'libDemo');
+    run.mockImplementation(async (request: { args: string[] }) => {
+      const args = request.args;
+      if (args[0] === 'clone') await fs.mkdir(path.join(libDir, 'macOS'), { recursive: true });
+      if (args.includes('ls-tree')) return success('macOS\n');
+      if (args.includes('checkout')) return { ...success(), timedOut: true };
+      return success();
+    });
+
+    await expect(tryDownloadWithGit({
+      url: 'https://example.invalid/demo.git', commit: 'abcdef1', branch: 'main', platforms: ['macOS'],
+    }, root, libDir)).rejects.toThrow('超时');
+    const commands = run.mock.calls.map(([request]) => (request as { args: string[] }).args);
+    expect(commands.some((args) => args.includes('fetch'))).toBe(false);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
   it('调试日志净化带凭据的仓库地址', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tanmi-dock-git-log-'));
     const libDir = path.join(root, 'libDemo');
     run.mockImplementation(async (request: { args: string[] }) => {
       const args = request.args;
       if (args[0] === 'clone') await fs.mkdir(path.join(libDir, 'macOS'), { recursive: true });
-      if (args.includes('config')) return success('blob:none\n');
       if (args.includes('ls-tree')) return success('macOS\n');
       if (args.includes('ls-files')) return success('');
       if (args.includes('rev-parse')) return success('abcdef1234567890\n');

@@ -1398,7 +1398,7 @@ sequenceDiagram
 
 #### Git 轻量下载完整行为
 
-- 保持 `clone --filter=blob:none`、浅拉取、指定分支、关闭自动 LFS、远端过滤能力核验。
+- 使用浅克隆、指定分支、关闭自动 LFS和稀疏检出；不使用 `blob:none`，避免 checkout 阶段逐文件向远端请求普通 Blob。
 - 保持目标提交直接检出失败后按提交浅拉取并重试。
 - 保持按 sparse 和请求平台选择主仓库 LFS 内容，未解析 LFS 指针触发 CodePac 切换。
 - 补齐 `git submodule update --init --recursive`。主仓库继续按请求平台和 sparse 选择 LFS；各递归子模块没有独立平台映射，按 CodePac 的递归 submodule 行为拉取该子模块全部 LFS，并验证子模块已经初始化且工作区内没有未解析 LFS 指针。

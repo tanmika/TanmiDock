@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { run } = vi.hoisted(() => ({ run: vi.fn() }));
 vi.mock('../../src/core/download/process-runner.js', () => ({
   processRunner: { run },
+  DOWNLOAD_PROCESS_TIMEOUT_MS: 600_000,
   sanitizeProcessLogText: (value: string) => value,
 }));
 vi.mock('../../src/core/download/codepac-environment.js', () => ({
@@ -46,6 +47,7 @@ describe('CodepacClient', () => {
       cwd: '/tmp/config',
       mode: 'argv',
       stdio: 'pipe',
+      timeoutMs: expect.any(Number),
       onProgress: progress,
     }));
   });
@@ -108,6 +110,10 @@ describe('CodepacClient', () => {
     run.mockResolvedValueOnce({ ...successfulResult(), exitCode: null, signal: 'SIGTERM' });
     await expect(install({ configPath: '/tmp/config.json', targetDir: '/tmp/output' }))
       .rejects.toThrow('SIGTERM');
+
+    run.mockResolvedValueOnce({ ...successfulResult(), timedOut: true });
+    await expect(install({ configPath: '/tmp/config.json', targetDir: '/tmp/output' }))
+      .rejects.toThrow('执行超过');
   });
 
   it('单库安装写入临时配置并在完成后删除', async () => {

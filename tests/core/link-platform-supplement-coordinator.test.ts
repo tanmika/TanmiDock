@@ -213,18 +213,16 @@ describe('LinkPlatformSupplementCoordinator', () => {
     }));
   });
 
-  it('普通下载失败形成展示结果并保持调用方可继续处理其他依赖', async () => {
+  it('普通下载失败形成展示结果并传播异常以回滚调用方事务', async () => {
     const events: LinkScopePresentationEvent[] = [];
     const failure = new Error('download failed');
     const operations = createOperations({
       download: vi.fn(async () => { throw failure; }),
     });
 
-    const result = await new LinkPlatformSupplementCoordinator(operations).execute(
+    await expect(new LinkPlatformSupplementCoordinator(operations).execute(
       createRequest(events)
-    );
-
-    expect(result.downloaded).toEqual([]);
+    )).rejects.toBe(failure);
     expect(events).toContainEqual(expect.objectContaining({
       kind: 'dependency', action: 'download-failed', error: failure,
     }));
