@@ -415,7 +415,7 @@ describe('Store action write protection', () => {
     ).resolves.toEqual({ state: 'managed-platform-container' });
   });
 
-  it('preserves a platform container that contains locally changed shared content', async () => {
+  it('recognizes locally changed shared content as a stale managed view', async () => {
     const commitPath = path.join(storePath, 'libPlatform', 'platformCommit');
     const platformPath = path.join(commitPath, 'macOS');
     const sharedPath = path.join(commitPath, '_shared');
@@ -430,7 +430,7 @@ describe('Store action write protection', () => {
     await expect(
       inspectPlatformProjectDirectory(projectPath, commitPath, ['macOS'])
     ).resolves.toEqual({
-      state: 'physical-directory',
+      state: 'managed-platform-container-stale',
       reason: '共享项内容不匹配: config.cmake',
     });
     await expect(fs.readFile(path.join(projectPath, 'config.cmake'), 'utf-8')).resolves.toBe(
@@ -453,6 +453,26 @@ describe('Store action write protection', () => {
       state: 'physical-directory',
       reason: '共享项无法对应 Store: generated.txt',
     });
+  });
+
+  it('recognizes an action output directory by managed descendant links', async () => {
+    const commitPath = path.join(storePath, 'libAction', 'actionCommit');
+    const platformPath = path.join(commitPath, 'wasm');
+    const sharedPath = path.join(commitPath, '_shared', 'dependencies');
+    const projectPath = path.join(projectRoot, 'libAction');
+    const actionOutput = path.join(projectPath, 'dependencies');
+    const nestedOutput = path.join(actionOutput, 'libNested');
+    await fs.mkdir(platformPath, { recursive: true });
+    await fs.mkdir(sharedPath, { recursive: true });
+    await fs.writeFile(path.join(sharedPath, 'codepac-dep.json'), '{}', 'utf-8');
+    await fs.mkdir(nestedOutput, { recursive: true });
+    await fs.symlink(platformPath, path.join(nestedOutput, 'wasm'), 'dir');
+    await fs.mkdir(projectPath, { recursive: true });
+    await fs.symlink(platformPath, path.join(projectPath, 'wasm'), 'dir');
+
+    await expect(
+      inspectPlatformProjectDirectory(projectPath, commitPath, ['wasm'])
+    ).resolves.toEqual({ state: 'managed-platform-container' });
   });
 
   it('recognizes a managed marker for reset after the Store source disappears', async () => {

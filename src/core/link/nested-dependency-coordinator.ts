@@ -108,7 +108,7 @@ export interface NestedDependencyOperations {
       registry: RegistryManager,
       storePath: string,
       dependency: Pick<ParsedDependency, 'libName' | 'commit' | 'sparse'>,
-      requestedPlatforms: string[],
+      requestedPlatforms: string[] | undefined,
       stage: LinkStoreStage,
       vars?: Record<string, string>
     ): Promise<RequestedPlatformStoreState>;
@@ -624,6 +624,11 @@ async function linkNestedDependencies(
     // 过滤掉已知不可用的平台
     const availablePlatforms = platforms.filter(p => !unavailablePlatforms.includes(p));
     const knownUnavailable = platforms.filter(p => unavailablePlatforms.includes(p));
+    debug(
+      `[link-nested] 请求平台过滤完成: lib=${dep.libName}, commit=${dep.commit}, ` +
+      `requested=${platforms.join(',') || 'none'}, blocked=${knownUnavailable.join(',') || 'none'}, ` +
+      `effective=${availablePlatforms.join(',') || 'none'}, stage=nested-existing`
+    );
 
     let storeHas = false;
     let existingPlatforms: string[] = [];
@@ -725,6 +730,12 @@ async function linkNestedDependencies(
 
     // 如果所有平台都已知不可用，跳过
     if (availablePlatforms.length === 0 && knownUnavailable.length > 0 && !isGeneral) {
+      debug(
+        `[link-nested] 全部请求平台不可用: lib=${dep.libName}, commit=${dep.commit}, ` +
+        `requested=${platforms.join(',') || 'none'}, blocked=${knownUnavailable.join(',')}, ` +
+        `layout=${initialStoreState.layout}, general=${isGeneral}, ` +
+        'decision=skip-unavailable, projectState=unchanged, registryState=unchanged'
+      );
       options.presentation.present({
         kind: 'nested-action', action: 'platforms-skipped',
         libName: dep.libName, commit: dep.commit,
@@ -1496,6 +1507,7 @@ async function linkNestedDependencies(
             layout: 'platform',
             storeCommitPath,
             platforms: assessment.downloadedRequested,
+            refreshSharedContent: repairRequiredPlatforms.includes(SHARED_PLATFORM),
           });
           downloadedLibs.push(dep.libName);
           await options.operations.registry.recordLinkedDependency(
@@ -1518,9 +1530,14 @@ async function linkNestedDependencies(
             });
           }
 
-          const repaired = assessment.downloadedRequested.filter((platform) =>
-            repairRequiredPlatforms.includes(platform)
-          );
+          const repaired = [
+            ...assessment.downloadedRequested.filter((platform) =>
+              repairRequiredPlatforms.includes(platform)
+            ),
+            ...(repairRequiredPlatforms.includes(SHARED_PLATFORM)
+              ? [SHARED_PLATFORM]
+              : []),
+          ];
           if (repaired.length > 0) {
             options.presentation.present({
               kind: 'nested-action', action: 'integrity-repaired',

@@ -24,6 +24,8 @@ export interface ProcessRequest {
   onProgress?: (message: string) => void;
   onHeartbeat?: (message: string) => void;
   onStdoutLine?: (line: string) => void;
+  /** 保留二进制分隔输出，例如 `git ls-files -z`；回调异常不会改变命令结果。 */
+  onStdoutChunk?: (chunk: string) => void;
 }
 
 export interface ProcessResult {
@@ -278,6 +280,7 @@ export class ProcessRunner {
           resetHeartbeat();
           const chunk = data.toString();
           stdoutTail = tailAppend(stdoutTail, chunk);
+          invokeCallback(() => request.onStdoutChunk?.(chunk), '标准输出数据块');
           if (chunk.trim()) invokeCallback(() => request.onProgress?.(chunk.trim()), '进度');
           stdoutLineBuffer += chunk;
           emitStdoutLines(false);
@@ -293,6 +296,7 @@ export class ProcessRunner {
 
   private emitOutput(request: ProcessRequest, stdout: string): void {
     if (stdout.trim()) invokeCallback(() => request.onProgress?.(stdout.trim()), '进度');
+    if (stdout) invokeCallback(() => request.onStdoutChunk?.(stdout), '标准输出数据块');
     for (const line of stdout.split(/\r?\n/).filter(Boolean)) invokeCallback(() => request.onStdoutLine?.(line), '标准输出逐行');
   }
 }

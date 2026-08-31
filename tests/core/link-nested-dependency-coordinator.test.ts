@@ -15,6 +15,7 @@ import {
 } from '../../src/core/link/nested-dependency-coordinator.js';
 import { CommandFailure, EXIT_CODES } from '../../src/utils/exit-codes.js';
 import type { LinkScopePresentationEvent } from '../../src/core/link/types.js';
+import * as logger from '../../src/utils/logger.js';
 
 function actionCandidate(name: string): DependencyScopeAction {
   return {
@@ -460,6 +461,123 @@ describe('NestedDependencyCoordinator', () => {
       libName: dependency.libName, error: failure,
     }));
     expect(request.projectCoordinator.apply).not.toHaveBeenCalled();
+  });
+
+  it('请求平台全部不可用时忽略其他平台历史缓存并继续外层事务', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tanmi-dock-nested-unavailable-'));
+    tempDirs.push(tempRoot);
+    const projectRoot = path.join(tempRoot, 'project');
+    const targetDir = path.join(projectRoot, '3rdparty', 'libPixCook', 'dependencies');
+    const configPath = path.join(targetDir, 'codepac-dep.json');
+    const storePath = path.join(tempRoot, 'store');
+    await fs.mkdir(targetDir, { recursive: true });
+    await fs.mkdir(storePath, { recursive: true });
+
+    const dependency = {
+      libName: 'vmprotect',
+      commit: '7a96a8e4451c239869becea4acd85b14da5f82bd',
+      branch: 'master',
+      url: 'https://example.invalid/vmprotect.git',
+      sparse: { wasm: ['wasm'], mac: ['macOS'] },
+    };
+    const node: ProjectDependencyNode = {
+      dependency,
+      source: 'action',
+      configPath,
+      targetDir,
+      linkedPath: path.relative(projectRoot, path.join(targetDir, dependency.libName)),
+      effectiveCodepacPlatforms: ['wasm'],
+      effectiveLinkPlatforms: ['wasm'],
+      effectiveVars: {},
+    };
+    const expandAction = vi.fn().mockResolvedValue({
+      status: 'resolved',
+      plan: {
+        actionName: 'install-pixcook-dependencies',
+        command: 'codepac install --configdir libPixCook/dependencies',
+        parsed: {
+          libraries: [], configDir: 'libPixCook/dependencies', targetDir: '',
+          disableAction: false, hasExplicitPlatform: false, platforms: [],
+          hasExplicitFullGit: false, hasExplicitUnshallow: false,
+          hasExplicitDisableSparse: false,
+        },
+        configDir: 'libPixCook/dependencies', targetDir: '', nestedConfigPath: configPath,
+        nestedTargetDir: targetDir, inheritedPlatforms: ['wasm'],
+        effectiveCodepacPlatforms: ['wasm'], libraries: [],
+      },
+      nodes: [node], actions: [], vars: {}, effectiveLinkPlatforms: ['wasm'],
+      ancestry: new Set(), diagnostics: [],
+    });
+    const events: LinkScopePresentationEvent[] = [];
+    const resolveRequestedStoreState = vi.fn(async () => ({
+      actualExisting: [], registeredMissing: [], satisfiedRequested: [], missingRequested: [],
+      physicalPlatforms: ['macOS'], hasSharedDirectory: true, hasSharedContent: false,
+      layout: 'platforms' as const,
+    }));
+    const backfill = vi.fn();
+    const assertRegistered = vi.fn();
+    const download = vi.fn();
+    const apply = vi.fn();
+    const debugSpy = vi.spyOn(logger, 'debug');
+    const operations = createOperations({
+      prepareWritableDirectory: vi.fn(async (requestedPath) => ({
+        requestedPath, status: 'safe' as const, materializedPaths: [],
+      })),
+      syncCodepacCache: vi.fn(async () => ({
+        cachePath: path.join(targetDir, '.cache', 'codepac-dep.json'),
+        directoryPreparation: {
+          requestedPath: targetDir, status: 'safe' as const, materializedPaths: [],
+        },
+      })),
+      assertPathOutsideStore: vi.fn(),
+      implicitReferenceOwner: vi.fn(() => ({
+        libName: dependency.libName, commit: dependency.commit, linkedPath: node.linkedPath,
+      })),
+      assertNoUnknownIntegrityVersionsBeforeRepair: vi.fn(),
+      getBlockedRequestedPlatforms: vi.fn(() => ['wasm']),
+      resolveRequestedStoreState,
+      resolveLibraryGeneralState: vi.fn(async () => false),
+    });
+    const request = createRequest(
+      [actionCandidate('install-pixcook-dependencies')],
+      expandAction,
+      events,
+      {
+        projectRoot,
+        storePath,
+        context: { depth: 0, platforms: ['wasm'], codepacPlatforms: ['wasm'], vars: {} },
+        storeCoordinator: {
+          ...createRequest([], vi.fn(), []).storeCoordinator,
+          backfill,
+          assertRegistered,
+        } as unknown as NestedDependencyCoordinatorRequest['storeCoordinator'],
+        downloadCoordinator: { download } as unknown as NestedDependencyCoordinatorRequest['downloadCoordinator'],
+        projectCoordinator: {
+          apply, cleanupExtraPlatforms: vi.fn(), removeProjectPath: vi.fn(),
+        } as unknown as NestedDependencyCoordinatorRequest['projectCoordinator'],
+      }
+    );
+
+    await expect(new NestedDependencyCoordinator(operations).execute(request)).resolves.toEqual([]);
+    expect(resolveRequestedStoreState).toHaveBeenCalledWith(
+      request.registry,
+      storePath,
+      dependency,
+      [],
+      'nested-existing',
+      {}
+    );
+    expect(backfill).not.toHaveBeenCalled();
+    expect(assertRegistered).not.toHaveBeenCalled();
+    expect(download).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+    expect(events).toContainEqual(expect.objectContaining({
+      kind: 'nested-action', action: 'platforms-skipped',
+      libName: dependency.libName, platforms: ['wasm'],
+    }));
+    expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining(
+      'decision=skip-unavailable, projectState=unchanged, registryState=unchanged'
+    ));
   });
 
   it('嵌套 General 补平台下载失败时传播异常并阻止继续登记', async () => {

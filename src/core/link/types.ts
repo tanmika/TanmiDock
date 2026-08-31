@@ -546,7 +546,7 @@ export interface LinkStoreAutoApplyResult extends AbsorbLocalResult {
 /** 项目目录协调只依赖事务的目录保护能力，不负责事务开始、提交或恢复。 */
 export type LinkProjectTransaction = Pick<
   Transaction,
-  'id' | 'allowProjectRoots' | 'preparePathReplacement'
+  'id' | 'allowProjectRoots' | 'preparePathReplacement' | 'getActiveArtifactPaths'
 >;
 
 export interface LinkedPlatformResolutionInput {
@@ -573,6 +573,8 @@ export interface LinkPlatformProjectApplyRequest extends LinkProjectApplyBase {
   layout: 'platform';
   storeCommitPath: string;
   platforms: string[];
+  /** Store `_shared` 已在本次事务中替换，需要重建项目中的共享文件视图。 */
+  refreshSharedContent?: boolean;
 }
 
 export interface LinkGeneralProjectApplyRequest extends LinkProjectApplyBase {

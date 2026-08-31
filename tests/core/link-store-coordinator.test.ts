@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import type RegistryManager from '../../src/core/registry.js';
 import { deriveLibraryInfoFromStores } from '../../src/core/registry.js';
 import type { StoreImportService } from '../../src/core/store-import.js';
@@ -14,6 +16,8 @@ import { getDirectoryIntegrity } from '../../src/utils/fs-utils.js';
 import * as fsUtils from '../../src/utils/fs-utils.js';
 import * as logger from '../../src/utils/logger.js';
 import type { LibraryInfo, StoreEntry } from '../../src/types/index.js';
+
+const execFileAsync = promisify(execFile);
 
 class MemoryRegistry {
   stores = new Map<string, StoreEntry>();
@@ -127,6 +131,44 @@ describe('LinkStoreCoordinator', () => {
     expect(result.missingRequested).toEqual(['android']);
     expect(result.missingStorePlatforms).toEqual(['macOS', 'android']);
     expect(result.repairRequiredPlatforms).toContain('macOS');
+  });
+
+  it('区分显式空请求与历史发现，并且不会自动发现 shared 伪平台', async () => {
+    const root = await createRoot();
+    await writeContent(path.join(root, 'demo', 'abc', 'macOS'));
+    await writeContent(path.join(root, 'demo', 'abc', '_shared'), '.git');
+    const registry = new MemoryRegistry();
+    await register(registry, root, 'macOS');
+    await register(registry, root, '_shared');
+    const debugSpy = vi.spyOn(logger, 'debug');
+    const coordinator = new LinkStoreCoordinator(
+      registry as unknown as RegistryManager,
+      root
+    );
+
+    const explicitEmpty = await coordinator.inspect({
+      stage: 'nested-existing', libName: 'demo', commit: 'abc',
+      requestedPlatforms: [],
+    });
+    expect(explicitEmpty.physicalPlatforms).toEqual(['macOS']);
+    expect(explicitEmpty.hasSharedDirectory).toBe(true);
+    expect(explicitEmpty.actualExisting).toEqual([]);
+    expect(explicitEmpty.registeredMissing).toEqual([]);
+    expect(explicitEmpty.satisfiedRequested).toEqual([]);
+    expect(explicitEmpty.missingRequested).toEqual([]);
+
+    const discovery = await coordinator.inspect({
+      stage: 'nested-existing', libName: 'demo', commit: 'abc',
+    });
+    expect(discovery.actualExisting).toEqual(['macOS']);
+    expect(discovery.actualExisting).not.toContain('_shared');
+    expect(discovery.missingLibraryPlatforms).toEqual([]);
+    expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining(
+      'requestMode=requested, requested=none'
+    ));
+    expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining(
+      'requestMode=discovery, requested=none'
+    ));
   });
 
   it('为平台转 General 保留已登记自定义平台的物理状态', async () => {
@@ -321,6 +363,7 @@ describe('LinkStoreCoordinator', () => {
     expect(inspection.layout).toBe('empty');
     expect(inspection.actualExisting).toEqual(['_shared']);
     expect(inspection.validPlatforms).toEqual(['_shared']);
+    expect(inspection.missingLibraryPlatforms).toEqual([]);
   });
 
   it('历史平台补登记保留仅含隐藏元数据的非空 shared 目录', async () => {
@@ -670,6 +713,98 @@ describe('LinkStoreCoordinator', () => {
     expect(service.importLocalLibrary).toHaveBeenCalledTimes(1);
     expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining(
       'mode=general, platforms=general'
+    ));
+  });
+
+  it('Store 导入成功后重新检查共享根文件，不复用修复前状态', async () => {
+    const root = await createRoot();
+    const sharedPath = path.join(root, 'demo', 'abc', '_shared');
+    await fs.mkdir(sharedPath, { recursive: true });
+    await execFileAsync('git', ['init'], { cwd: sharedPath });
+    await fs.writeFile(path.join(sharedPath, 'codepac-dep.json'), '{}');
+    await execFileAsync('git', ['add', 'codepac-dep.json'], { cwd: sharedPath });
+    await fs.rm(path.join(sharedPath, 'codepac-dep.json'));
+    await writeContent(path.join(root, 'demo', 'abc', 'macOS'));
+    const registry = new MemoryRegistry();
+    await register(registry, root, 'macOS');
+    const service = {
+      importLibrary: vi.fn(async () => {
+        await fs.writeFile(path.join(sharedPath, 'codepac-dep.json'), '{}');
+        return {
+          platformPaths: { macOS: path.join(root, 'demo', 'abc', 'macOS') },
+          sharedPath,
+          skippedPlatforms: [],
+          nestedLibraries: [],
+        };
+      }),
+    };
+    const coordinator = new LinkStoreCoordinator(
+      registry as unknown as RegistryManager,
+      root,
+      { importService: service as unknown as StoreImportService }
+    );
+
+    await expect(coordinator.inspectSharedRoot({
+      stage: 'top-level-existing', libName: 'demo', commit: 'abc',
+    })).resolves.toMatchObject({
+      status: 'repair-required', missingFiles: ['codepac-dep.json'],
+    });
+
+    await coordinator.apply({
+      stage: 'missing-batch', mode: 'platforms', libDir: '/source',
+      libName: 'demo', commit: 'abc', sourceKind: 'download', platforms: ['macOS'],
+    });
+
+    await expect(coordinator.inspectSharedRoot({
+      stage: 'nested-existing', libName: 'demo', commit: 'abc',
+    })).resolves.toMatchObject({ status: 'healthy', missingFiles: [] });
+  });
+
+  it('下载来源仍缺少 Git 索引登记根文件时在 Store 写入前停止', async () => {
+    const root = await createRoot();
+    const commitPath = path.join(root, 'demo', 'abc');
+    const sharedPath = path.join(commitPath, '_shared');
+    const platformPath = path.join(commitPath, 'macOS');
+    const sourcePath = path.join(root, 'download', 'demo');
+    await fs.mkdir(sharedPath, { recursive: true });
+    await execFileAsync('git', ['init'], { cwd: sharedPath });
+    await fs.writeFile(path.join(sharedPath, 'codepac-dep.json'), '{}');
+    await execFileAsync('git', ['add', 'codepac-dep.json'], { cwd: sharedPath });
+    await fs.rm(path.join(sharedPath, 'codepac-dep.json'));
+    await writeContent(platformPath, 'lib.a', 'original platform');
+    await writeContent(path.join(sourcePath, 'macOS'), 'lib.a', 'downloaded platform');
+    const registry = new MemoryRegistry();
+    await register(registry, root, 'macOS');
+    const registryStoresBefore = [...registry.stores.entries()];
+    const importLibrary = vi.fn();
+    const errorSpy = vi.spyOn(logger, 'error');
+    const coordinator = new LinkStoreCoordinator(
+      registry as unknown as RegistryManager,
+      root,
+      {
+        importService: { importLibrary } as unknown as StoreImportService,
+      }
+    );
+
+    await expect(coordinator.apply({
+      requestId: 'incomplete-shared-source',
+      stage: 'missing-batch',
+      mode: 'platforms',
+      libDir: sourcePath,
+      libName: 'demo',
+      commit: 'abc',
+      sourceKind: 'download',
+      platforms: ['macOS'],
+      replaceIntegrityTargets: ['_shared'],
+    })).rejects.toThrow('下载内容仍缺少 CodePac 根文件');
+
+    expect(importLibrary).not.toHaveBeenCalled();
+    expect([...registry.stores.entries()]).toEqual(registryStoresBefore);
+    await expect(fs.readFile(path.join(platformPath, 'lib.a'), 'utf-8'))
+      .resolves.toBe('original platform');
+    await expect(fs.access(path.join(sharedPath, 'codepac-dep.json'))).rejects.toThrow();
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(
+      'storeWrite=not-started, action=stop-before-store-write'
     ));
   });
 

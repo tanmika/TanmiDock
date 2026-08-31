@@ -816,6 +816,23 @@ export class Transaction {
     );
   }
 
+  /**
+   * 返回活动事务在指定目录内保留的备份和临时产物。业务模块在事务提交前核对目录时，
+   * 通过此接口排除事务自身条目，避免复制事务文件命名规则或把备份误判为用户内容。
+   */
+  getActiveArtifactPaths(directoryPath: string): string[] {
+    if (this.log.status !== 'pending') return [];
+    const directory = path.resolve(directoryPath);
+    return [...new Set(this.log.operations.flatMap((operation) =>
+      [operation.backup, operation.temp]
+        .filter((artifact): artifact is string =>
+          typeof artifact === 'string' &&
+          transactionPathsEqual(path.dirname(artifact), directory)
+        )
+        .map((artifact) => path.resolve(artifact))
+    ))];
+  }
+
   /** 在写入 Registry 等关键文件前备份原文件，使文件与项目目录共用同一事务。 */
   async prepareFileReplacement(target: string, source?: string): Promise<void> {
     await this.runMutation('prepareFileReplacement', () =>

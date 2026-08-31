@@ -24,6 +24,7 @@ import { isSymlink } from '../../src/core/linker.js';
 import { Transaction } from '../../src/core/transaction.js';
 import { journalFileRepository } from '../../src/core/journal-file-repository.js';
 import * as logger from '../../src/utils/logger.js';
+import { LinkProjectCoordinator } from '../../src/core/link/project-coordinator.js';
 
 /**
  * 创建项目配置文件
@@ -613,6 +614,81 @@ describe('TC-024: 事务回滚测试', () => {
       await expect(recovered?.rollback()).resolves.toEqual([]);
       await expect(fs.readFile(path.join(firstTarget, 'sentinel.txt'), 'utf8')).resolves.toBe('first');
       await expect(fs.readFile(path.join(secondTarget, 'sentinel.txt'), 'utf8')).resolves.toBe('second');
+    });
+
+    it('Store 共享修复后项目事务失败时回滚项目并由下一次链接自行刷新', async () => {
+      env = await createTestEnv();
+      const libName = 'libSharedRepairRetry';
+      const commit = 'sharedrepairretry123456789012345678901';
+      const commitPath = path.join(env.storeDir, libName, commit);
+      const targetPath = path.join(env.projectDir, '3rdparty', libName);
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['wasm'],
+        referencedBy: [],
+      });
+
+      const initialTransaction = await Transaction.start(env.projectDir, env.storeDir);
+      await new LinkProjectCoordinator(initialTransaction).apply({
+        requestId: 'shared-repair-initial',
+        stage: 'link-new',
+        libName,
+        commit,
+        projectRoot: env.projectDir,
+        targetPath,
+        layout: 'platform',
+        storeCommitPath: commitPath,
+        platforms: ['wasm'],
+      });
+      await initialTransaction.commit();
+
+      const repairedRootFile = path.join(commitPath, '_shared', 'FindRetry.cmake');
+      await fs.writeFile(repairedRootFile, 'set(RETRY 1)');
+      const repairedExistingFile = path.join(commitPath, '_shared', 'common.h');
+      await fs.writeFile(repairedExistingFile, '// repaired common content');
+      const failedProjectTransaction = await Transaction.start(env.projectDir, env.storeDir);
+      await new LinkProjectCoordinator(failedProjectTransaction).apply({
+        requestId: 'shared-repair-project-failure',
+        stage: 'missing-batch',
+        libName,
+        commit,
+        projectRoot: env.projectDir,
+        targetPath,
+        layout: 'platform',
+        storeCommitPath: commitPath,
+        platforms: ['wasm'],
+        refreshSharedContent: true,
+      });
+      expect(failedProjectTransaction.getActiveArtifactPaths(targetPath).length)
+        .toBeGreaterThan(0);
+      await failedProjectTransaction.rollback();
+
+      await expect(fs.readFile(repairedRootFile, 'utf8')).resolves.toBe('set(RETRY 1)');
+      await expect(fs.access(path.join(targetPath, 'FindRetry.cmake'))).rejects.toThrow();
+      await expect(fs.readFile(path.join(targetPath, 'common.h'), 'utf8'))
+        .resolves.toContain(`// Common header for ${libName}`);
+
+      const retryTransaction = await Transaction.start(env.projectDir, env.storeDir);
+      const retryResult = await new LinkProjectCoordinator(retryTransaction).apply({
+        requestId: 'shared-repair-project-retry',
+        stage: 'top-level-existing',
+        libName,
+        commit,
+        projectRoot: env.projectDir,
+        targetPath,
+        layout: 'platform',
+        storeCommitPath: commitPath,
+        platforms: ['wasm'],
+      });
+      await retryTransaction.commit();
+
+      expect(retryResult).toMatchObject({ previousState: 'relink', changed: true });
+      await expect(fs.readFile(path.join(targetPath, 'FindRetry.cmake'), 'utf8'))
+        .resolves.toBe('set(RETRY 1)');
+      await expect(fs.readFile(path.join(targetPath, 'common.h'), 'utf8'))
+        .resolves.toBe('// repaired common content');
+      expect(await isSymlink(path.join(targetPath, 'wasm'))).toBe(true);
     });
 
     it('文件快照仍在复制时拒绝回滚并在完成后恢复原文件', async () => {

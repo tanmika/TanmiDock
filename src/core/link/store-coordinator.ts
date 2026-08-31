@@ -4,6 +4,11 @@ import type { Dirent } from 'node:fs';
 import type RegistryManager from '../registry.js';
 import * as store from '../store.js';
 import { StoreImportService } from '../store-import.js';
+import {
+  inspectRootArtifactPresence,
+  inspectSharedRootArtifacts,
+  type SharedRootArtifactInspection,
+} from '../store-shared-root-inspector.js';
 import { classifyIntegrityVersion } from '../store-integrity.js';
 import {
   GENERAL_PLATFORM,
@@ -25,6 +30,7 @@ import type {
   LinkStoreInspection,
   LinkStorePlatformApplyRequest,
   LinkStorePlatformApplyResult,
+  LinkStoreStage,
   LinkStoreVerification,
 } from './types.js';
 
@@ -61,6 +67,7 @@ function fileSystemErrorCode(cause: unknown): string {
  */
 export class LinkStoreCoordinator {
   private readonly importService: StoreImportService;
+  private readonly sharedRootInspections = new Map<string, Promise<SharedRootArtifactInspection>>();
 
   constructor(
     private readonly registry: RegistryManager,
@@ -70,13 +77,99 @@ export class LinkStoreCoordinator {
     this.importService = options.importService ?? new StoreImportService(registry, storePath);
   }
 
+  inspectSharedRoot(identity: {
+    stage: LinkStoreStage;
+    libName: string;
+    commit: string;
+  }): Promise<SharedRootArtifactInspection> {
+    const key = `${identity.libName}\0${identity.commit}`;
+    const existing = this.sharedRootInspections.get(key);
+    if (existing) {
+      debug(
+        `[link-store] 共享根文件检查复用: stage=${identity.stage}, lib=${identity.libName}, ` +
+        `commit=${identity.commit}, source=command-cache`
+      );
+      return existing;
+    }
+    const inspection = inspectSharedRootArtifacts(this.storePath, identity);
+    this.sharedRootInspections.set(key, inspection);
+    return inspection;
+  }
+
+  private invalidateSharedRootInspection(identity: {
+    libName: string;
+    commit: string;
+  }): void {
+    const key = `${identity.libName}\0${identity.commit}`;
+    const removed = this.sharedRootInspections.delete(key);
+    debug(
+      `[link-store] 共享根文件检查失效: lib=${identity.libName}, commit=${identity.commit}, ` +
+      `cached=${removed}, reason=store-content-updated, action=inspect-on-next-request`
+    );
+  }
+
+  private async validateSharedRootRepairSource(request: LinkStoreApplyRequest): Promise<void> {
+    if (!request.replaceIntegrityTargets?.includes(SHARED_PLATFORM)) return;
+    const storeInspection = await this.inspectSharedRoot({
+      stage: request.stage,
+      libName: request.libName,
+      commit: request.commit,
+    });
+    if (storeInspection.expectedFiles.length === 0) {
+      debug(
+        `[link-store] 共享根文件来源验证跳过: requestId=${linkStoreRequestId(request)}, ` +
+          `stage=${request.stage}, lib=${request.libName}, commit=${request.commit}, ` +
+          `source=${request.libDir}, reason=${storeInspection.reason ?? 'no-index-root-files'}, ` +
+          'action=continue-with-integrity-replacement'
+      );
+      return;
+    }
+
+    const wrappedSharedPath = path.join(request.libDir, SHARED_PLATFORM);
+    let sourceRoot = request.libDir;
+    try {
+      if ((await fs.lstat(wrappedSharedPath)).isDirectory()) sourceRoot = wrappedSharedPath;
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
+    }
+    const sourceInspection = await inspectRootArtifactPresence(
+      sourceRoot,
+      storeInspection.expectedFiles
+    );
+    debug(
+      `[link-store] 共享根文件来源验证完成: requestId=${linkStoreRequestId(request)}, ` +
+        `stage=${request.stage}, lib=${request.libName}, commit=${request.commit}, ` +
+        `source=${sourceRoot}, expected=${sourceInspection.expectedFiles.join(',') || 'none'}, ` +
+        `missing=${sourceInspection.missingFiles.join(',') || 'none'}, ` +
+        `result=${sourceInspection.missingFiles.length === 0 ? 'complete' : 'incomplete'}, ` +
+        `action=${sourceInspection.missingFiles.length === 0 ? 'continue-store-replacement' : 'stop-before-store-write'}`
+    );
+    if (sourceInspection.missingFiles.length > 0) {
+      error(
+        `[link-store] 共享根文件来源验证失败: requestId=${linkStoreRequestId(request)}, ` +
+          `stage=${request.stage}, lib=${request.libName}, commit=${request.commit}, ` +
+          `source=${sourceRoot}, expected=${sourceInspection.expectedFiles.join(',') || 'none'}, ` +
+          `missing=${sourceInspection.missingFiles.join(',')}, ` +
+          'storeWrite=not-started, action=stop-before-store-write'
+      );
+      throw new Error(
+        `下载内容仍缺少 CodePac 根文件，已停止替换 Store: ` +
+          `${request.libName}@${request.commit}; ` +
+          `missing=${sourceInspection.missingFiles.join(',')}`
+      );
+    }
+  }
+
   async inspect(identity: LinkStoreIdentity): Promise<LinkStoreInspection> {
     assertNoUnknownLinkStoreIntegrity(this.registry, identity);
     const requestId = linkStoreRequestId(identity);
     const commitPath = path.join(this.storePath, identity.libName, identity.commit);
+    const requestMode = identity.requestedPlatforms === undefined ? 'discovery' : 'requested';
+    const requestedPlatforms = identity.requestedPlatforms ?? [];
     debug(
       `[link-store] 状态检查开始: requestId=${requestId}, stage=${identity.stage}, lib=${identity.libName}, ` +
-      `commit=${identity.commit}, source=store, path=${commitPath}`
+      `commit=${identity.commit}, source=store, path=${commitPath}, requestMode=${requestMode}, ` +
+      `requested=${requestedPlatforms.join(',') || 'none'}`
     );
     let entries: Dirent<string>[] = [];
     try {
@@ -118,7 +211,6 @@ export class LinkStoreCoordinator {
       SHARED_PLATFORM,
       'inspect-shared-directory'
     );
-    const requestedPlatforms = identity.requestedPlatforms ?? [];
     const library = this.registry.getLibrary(
       this.registry.getLibraryKey(identity.libName, identity.commit)
     );
@@ -134,7 +226,9 @@ export class LinkStoreCoordinator {
       : hasGeneralRegistration && hasSharedContent
         ? 'general'
         : hasSharedContent ? 'shared-only' : 'empty';
-    const candidatePlatforms = requestedPlatforms.length > 0
+    // 未提供 requestedPlatforms 表示发现历史 Store；显式空数组表示本次没有目标平台。
+    // `_shared` 只通过显式请求参与完整性检查，不属于自动发现的可链接平台。
+    const candidatePlatforms = identity.requestedPlatforms !== undefined
       ? [...new Set(requestedPlatforms.flatMap((platform) =>
           getRequestedPlatformTargets(platform, identity.sparse, identity.vars)
         ))]
@@ -142,8 +236,12 @@ export class LinkStoreCoordinator {
         ? [GENERAL_PLATFORM]
         : [...new Set([
             ...physicalPlatforms,
-            ...registeredPlatforms.filter((platform) => platform !== GENERAL_PLATFORM),
-            ...(library?.platforms.filter((platform) => platform !== GENERAL_PLATFORM) ?? []),
+            ...registeredPlatforms.filter(
+              (platform) => platform !== GENERAL_PLATFORM && platform !== SHARED_PLATFORM
+            ),
+            ...(library?.platforms.filter(
+              (platform) => platform !== GENERAL_PLATFORM && platform !== SHARED_PLATFORM
+            ) ?? []),
           ])];
     const missingStorePlatforms = candidatePlatforms.filter(
       (platform) => this.registry.getStore(
@@ -151,7 +249,7 @@ export class LinkStoreCoordinator {
       ) === undefined
     );
     const missingLibraryPlatforms = candidatePlatforms.filter(
-      (platform) => !library?.platforms.includes(platform)
+      (platform) => platform !== SHARED_PLATFORM && !library?.platforms.includes(platform)
     );
     const integrityStates: Record<string, LinkStoreInspection['integrityStates'][string]> = {};
     const repairTargets: string[] = [];
@@ -222,6 +320,7 @@ export class LinkStoreCoordinator {
     debug(
       `[link-store] 状态检查完成: requestId=${requestId}, stage=${identity.stage}, lib=${identity.libName}, ` +
       `commit=${identity.commit}, layout=${layout}, physical=${physicalPlatforms.join(',') || 'none'}, ` +
+      `requestMode=${requestMode}, requested=${requestedPlatforms.join(',') || 'none'}, ` +
       `sharedDirectory=${hasSharedDirectory}, sharedContent=${hasSharedContent}, ` +
       `registered=${registeredPlatforms.join(',') || 'none'}, ` +
       `missingStores=${missingStorePlatforms.join(',') || 'none'}, ` +
@@ -357,6 +456,7 @@ export class LinkStoreCoordinator {
       `mode=${request.mode}, platforms=${request.mode === 'platforms' ? request.platforms.join(',') : request.mode}, ` +
       `replaceTargets=${request.replaceIntegrityTargets?.join(',') || 'none'}`
     );
+    await this.validateSharedRootRepairSource(request);
     const importOptions = {
       libDir: request.libDir,
       libName: request.libName,
@@ -374,6 +474,7 @@ export class LinkStoreCoordinator {
       if (request.mode === 'general') {
         debug(`[link-store] 调用 Store 导入: requestId=${requestId}, stage=${request.stage}, interface=importGeneral, lib=${request.libName}, commit=${request.commit}`);
         const result = await this.importService.importGeneral(importOptions);
+        this.invalidateSharedRootInspection(request);
         const inspection = await this.inspect({
           ...request,
           requestedPlatforms: [GENERAL_PLATFORM],
@@ -394,6 +495,7 @@ export class LinkStoreCoordinator {
           ...importOptions,
           platforms: request.platforms,
         });
+        this.invalidateSharedRootInspection(request);
         const confirmedPlatforms = [
           ...new Set([...Object.keys(result.platformPaths), ...result.skippedPlatforms]),
         ];
@@ -419,6 +521,7 @@ export class LinkStoreCoordinator {
       }
       debug(`[link-store] 调用 Store 导入: requestId=${requestId}, stage=${request.stage}, interface=importLocalLibrary, lib=${request.libName}, commit=${request.commit}`);
       const result = await this.importService.importLocalLibrary(importOptions);
+      this.invalidateSharedRootInspection(request);
       if (!result.isGeneral && result.platforms.length === 0) {
         throw new Error(
           `Store 自动导入未返回可链接平台: ${request.libName}@${request.commit}`

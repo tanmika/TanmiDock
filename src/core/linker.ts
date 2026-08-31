@@ -5,6 +5,7 @@
  */
 import fs from 'fs/promises';
 import path from 'path';
+import type { Dirent } from 'fs';
 import {
   GENERAL_PLATFORM,
   SHARED_PLATFORM,
@@ -17,9 +18,9 @@ import { copyDir, isPathMissingError } from '../utils/fs-utils.js';
 import * as logger from '../utils/logger.js';
 import * as config from './config.js';
 import { createManagedGeneralProjectDirectory } from './store-write-protection.js';
+import { isManagedActionOutputDirectory } from './store-write-protection.js';
 import type { Transaction } from './transaction.js';
-
-const PROJECT_MUTABLE_SHARED_DIRECTORIES = new Set(['.cache']);
+import { PROJECT_MUTABLE_SHARED_DIRECTORIES } from './project-shared-content.js';
 
 /**
  * 创建符号链接
@@ -264,6 +265,159 @@ export async function restoreMultiPlatform(localPath: string): Promise<void> {
     }
     // 非符号链接的文件/目录保持不变（如 _shared 复制过来的文件）
   }
+}
+
+async function materializePlatformSharedEntry(
+  sourcePath: string,
+  destPath: string,
+  entry: Dirent,
+  sharedSymlinkFolders: boolean,
+  preserveMutableProjectDirectory: boolean
+): Promise<void> {
+  const libName = path.basename(path.dirname(destPath));
+  if (PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name)) {
+    if (preserveMutableProjectDirectory) {
+      try {
+        const existing = await fs.lstat(destPath);
+        if (!existing.isDirectory()) {
+          throw new Error(`${libName}: 项目可变共享项不是目录: ${destPath}`);
+        }
+        logger.debug(
+          `[link-lib] 保留项目可变共享目录: source=${sourcePath}, destination=${destPath}`
+        );
+        return;
+      } catch (err) {
+        if (!isPathMissingError(err)) throw err;
+      }
+    }
+    let isDirectory = entry.isDirectory();
+    if (entry.isSymbolicLink()) {
+      const targetStat = await fs.stat(sourcePath);
+      isDirectory = targetStat.isDirectory();
+    }
+    if (!isDirectory) {
+      throw new Error(`${libName}: 项目可变共享项必须是目录: ${sourcePath}`);
+    }
+    await copyDir(sourcePath, destPath, { preserveSymlinks: false });
+    logger.debug(
+      `[link-lib] 已复制项目可变共享目录: source=${sourcePath}, destination=${destPath}`
+    );
+    return;
+  }
+
+  const type = isWindows() ? 'junction' : 'dir';
+  if (entry.name === '.git') {
+    if (entry.isDirectory()) {
+      await fs.symlink(sourcePath, destPath, type);
+    } else if (entry.isFile()) {
+      logger.warn(
+        `${libName}: .git 是文件（可能是 worktree/submodule），git 验证可能失败`
+      );
+      await fs.copyFile(sourcePath, destPath);
+    } else if (entry.isSymbolicLink()) {
+      logger.debug(`${libName}: .git 是符号链接，已跳过`);
+    }
+  } else if (entry.isDirectory()) {
+    if (sharedSymlinkFolders) {
+      await trySymlinkOrCopy(sourcePath, destPath, true, libName, entry.name);
+    } else {
+      await copyDir(sourcePath, destPath, { preserveSymlinks: true });
+    }
+  } else if (entry.isSymbolicLink()) {
+    await fs.symlink(await fs.readlink(sourcePath), destPath);
+  } else {
+    await fs.copyFile(sourcePath, destPath);
+  }
+}
+
+/**
+ * 只刷新平台容器中的共享视图。平台链接和项目可变目录保持原位；每个被替换或新增
+ * 的共享条目都先进入项目事务，后续 action 失败时能够恢复刷新前状态。
+ */
+export async function refreshPlatformSharedContent(
+  localPath: string,
+  storeCommitPath: string,
+  transaction: Pick<Transaction, 'preparePathReplacement' | 'getActiveArtifactPaths'>
+): Promise<void> {
+  const sharedPath = path.join(storeCommitPath, SHARED_PLATFORM);
+  const sharedSymlinkFolders = (await config.get('sharedSymlinkFolders')) ?? true;
+  const [localEntries, sharedEntries] = await Promise.all([
+    fs.readdir(localPath, { withFileTypes: true }),
+    fs.readdir(sharedPath, { withFileTypes: true }).catch(
+      (err: NodeJS.ErrnoException) => {
+        if (isPathMissingError(err)) return [];
+        throw err;
+      }
+    ),
+  ]);
+  const localNames = new Set(localEntries.map((entry) => entry.name));
+  const reservedArtifacts = new Set(transaction.getActiveArtifactPaths(localPath));
+  const prepared = new Set<string>();
+
+  logger.debug(
+    `[link-lib] 共享视图刷新开始: local=${localPath}, store=${storeCommitPath}, ` +
+      `localEntries=${localEntries.length}, sharedEntries=${sharedEntries.length}, ` +
+      `mutable=${[...PROJECT_MUTABLE_SHARED_DIRECTORIES].join(',')}`
+  );
+
+  for (const entry of localEntries) {
+    if (reservedArtifacts.has(path.resolve(localPath, entry.name))) continue;
+    if (isPlatformDir(entry.name) || PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name)) {
+      continue;
+    }
+    if (
+      entry.isDirectory() &&
+      await isManagedActionOutputDirectory(path.join(localPath, entry.name), storeCommitPath)
+    ) {
+      logger.debug(
+        `[link-lib] 保留 action 物化目录: local=${path.join(localPath, entry.name)}, ` +
+          `store=${storeCommitPath}, reason=managed-platform-descendant`
+      );
+      continue;
+    }
+    const targetPath = path.join(localPath, entry.name);
+    const sourcePath = path.join(sharedPath, entry.name);
+    await transaction.preparePathReplacement(targetPath, sourcePath);
+    prepared.add(entry.name);
+  }
+
+  for (const entry of sharedEntries) {
+    const sourcePath = path.join(sharedPath, entry.name);
+    const destPath = path.join(localPath, entry.name);
+    if (
+      !prepared.has(entry.name) &&
+      localNames.has(entry.name) &&
+      entry.isDirectory() &&
+      await isManagedActionOutputDirectory(destPath, storeCommitPath)
+    ) {
+      logger.debug(
+        `[link-lib] 保留 action 物化目录: local=${destPath}, store=${storeCommitPath}, ` +
+          `reason=shared-entry-collision`
+      );
+      continue;
+    }
+    if (!prepared.has(entry.name) && !localNames.has(entry.name)) {
+      await transaction.preparePathReplacement(destPath, sourcePath);
+      prepared.add(entry.name);
+    }
+    await materializePlatformSharedEntry(
+      sourcePath,
+      destPath,
+      entry,
+      sharedSymlinkFolders,
+      true
+    );
+  }
+
+  logger.debug(
+    `[link-lib] 共享视图刷新完成: local=${localPath}, store=${storeCommitPath}, ` +
+      `replaced=${[...prepared].join(',') || 'none'}, ` +
+      `transactionArtifacts=${transaction.getActiveArtifactPaths(localPath).length}, ` +
+      `preservedMutable=${localEntries
+        .filter((entry) => PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name))
+        .map((entry) => entry.name)
+        .join(',') || 'none'}, output=managed-platform-container`
+  );
 }
 
 export interface ProjectLinkRestorationPlan {
@@ -857,64 +1011,17 @@ export async function linkLib(
 
     if (sharedExists) {
       const sharedEntries = await fs.readdir(sharedPath, { withFileTypes: true });
-      const type = isWindows() ? 'junction' : 'dir';
 
       for (const entry of sharedEntries) {
         const sourcePath = path.join(sharedPath, entry.name);
         const destPath = path.join(localPath, entry.name);
-
-        if (PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name)) {
-          let isDirectory = entry.isDirectory();
-          if (entry.isSymbolicLink()) {
-            const targetStat = await fs.stat(sourcePath);
-            isDirectory = targetStat.isDirectory();
-          }
-          if (!isDirectory) {
-            throw new Error(
-              `${path.basename(localPath)}: 项目可变共享项必须是目录: ${sourcePath}`
-            );
-          }
-          // `.cache` 会被 CodePac 及构建脚本更新，必须从首次链接开始就是项目物理目录。
-          // 复制时展开内部链接，避免项目中的缓存继续间接指向 Store。
-          await copyDir(sourcePath, destPath, { preserveSymlinks: false });
-          logger.debug(
-            `[link-lib] 已复制项目可变共享目录: source=${sourcePath}, destination=${destPath}`
-          );
-        } else if (entry.name === '.git') {
-          if (entry.isDirectory()) {
-            // .git 目录：创建符号链接
-            await fs.symlink(sourcePath, destPath, type);
-          } else if (entry.isFile()) {
-            // .git 是文件（worktree/submodule 场景）：复制并警告
-            logger.warn(
-              `${path.basename(localPath)}: .git 是文件（可能是 worktree/submodule），git 验证可能失败`
-            );
-            await fs.copyFile(sourcePath, destPath);
-          } else if (entry.isSymbolicLink()) {
-            // .git 是符号链接（异常情况）：记录并跳过
-            logger.debug(`${path.basename(localPath)}: .git 是符号链接，已跳过`);
-          }
-        } else if (entry.isDirectory()) {
-          // 其他目录：根据配置选择符号链接或复制
-          if (sharedSymlinkFolders) {
-            await trySymlinkOrCopy(
-              sourcePath,
-              destPath,
-              true,
-              path.basename(localPath),
-              entry.name
-            );
-          } else {
-            await copyDir(sourcePath, destPath, { preserveSymlinks: true });
-          }
-        } else if (entry.isSymbolicLink()) {
-          // 符号链接：保留
-          const linkTarget = await fs.readlink(sourcePath);
-          await fs.symlink(linkTarget, destPath);
-        } else {
-          // 普通文件：复制
-          await fs.copyFile(sourcePath, destPath);
-        }
+        await materializePlatformSharedEntry(
+          sourcePath,
+          destPath,
+          entry,
+          sharedSymlinkFolders,
+          false
+        );
       }
     }
   } catch (err) {

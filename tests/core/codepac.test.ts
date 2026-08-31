@@ -1273,7 +1273,8 @@ describe('codepac', () => {
           return createMockProcess(0, '', 'blob:none\n');
         }
         if (command === 'git' && args.includes('ls-tree')) {
-          return createMockProcess(0, '', 'macOS\nWin\ninclude\nREADME.md\n');
+          expect(args).toContain('-d');
+          return createMockProcess(0, '', 'macOS\nWin\ninclude\n');
         }
         if (command === 'git' && args.includes('ls-files')) {
           return createMockProcess(0, '', 'macOS/libtsa.a\nWin/libtsa.lib\ninclude/header.h\n');
@@ -1297,10 +1298,11 @@ describe('codepac', () => {
       expect(sparseSetCall).toBeDefined();
 
       const args = sparseSetCall?.[1] as string[];
+      expect(args).toContain('--cone');
       expect(args).toContain('macOS');
-      expect(args).toContain('macOS/**');
       expect(args).toContain('include');
-      expect(args).toContain('README.md');
+      expect(args).not.toContain('macOS/**');
+      expect(args).not.toContain('README.md');
       expect(args).not.toContain('Win');
       expect(args).not.toContain('Win/**');
     });

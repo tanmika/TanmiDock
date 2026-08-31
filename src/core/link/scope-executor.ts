@@ -460,6 +460,15 @@ async function prepareSharedStoreRepair(
   // 没有物理目录也没有登记，表示该平台库本来就不含共享内容。
   if (!sharedExists && !sharedEntry) return [];
 
+  const sharedRoot = sharedExists
+    ? await storeCoordinator.inspectSharedRoot({
+        stage,
+        libName: dependency.libName,
+        commit: dependency.commit,
+      })
+    : undefined;
+  const sharedRootRepairRequired = sharedRoot?.status === 'repair-required';
+
   const result = {
     valid: inspection.validPlatforms.filter((platform) => platform === SHARED_PLATFORM),
     corrupted: inspection.corruptedPlatforms.filter((platform) => platform === SHARED_PLATFORM),
@@ -480,17 +489,20 @@ async function prepareSharedStoreRepair(
     result.valid.length > 0 &&
     result.corrupted.length === 0 &&
     result.repairRequired.length === 0 &&
-    result.legacy.length === 0
+    result.legacy.length === 0 &&
+    !sharedRootRepairRequired
   ) {
     return [];
   }
-  if (result.legacy.length > 0 && !upgradeLegacy && sharedExists) return [];
+  if (
+    result.legacy.length > 0 &&
+    !upgradeLegacy &&
+    sharedExists &&
+    !sharedRootRepairRequired
+  ) return [];
 
   const repairPlatforms: string[] = [];
   for (const platform of requestedPlatforms) {
-    if (!repairRequiredPlatforms.includes(platform)) {
-      repairRequiredPlatforms.push(platform);
-    }
     repairPlatforms.push(platform);
   }
   if (!repairRequiredPlatforms.includes(SHARED_PLATFORM)) {
@@ -502,6 +514,8 @@ async function prepareSharedStoreRepair(
     `lib=${dependency.libName}, commit=${dependency.commit}, ` +
     `requested=${requestedPlatforms.join(',') || 'none'}, sharedExists=${sharedExists}, ` +
     `registeredVersion=${sharedEntry?.integrityVersion ?? 'missing'}, ` +
+    `rootStatus=${sharedRoot?.status ?? 'not-inspected'}, ` +
+    `missingRootFiles=${sharedRoot?.missingFiles.join(',') || 'none'}, ` +
     `mode=${sharedExists ? 'atomic-replacement' : 'missing-content-import'}, ` +
     'action=download-current-platform-and-shared'
   );
@@ -658,7 +672,7 @@ async function resolveRequestedStoreState(
   registry: RegistryManager,
   storePath: string,
   dependency: Pick<ParsedDependency, 'libName' | 'commit' | 'sparse'>,
-  requestedPlatforms: string[],
+  requestedPlatforms: string[] | undefined,
   stage: LinkStoreStage,
   vars?: Record<string, string>,
   storeCoordinator = new LinkStoreCoordinator(registry, storePath)
@@ -806,7 +820,7 @@ export async function resolveLibraryGeneralState(
     registry,
     storePath,
     dependency,
-    [],
+    undefined,
     stage,
     vars,
     storeCoordinator
@@ -2103,7 +2117,10 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                   implicitOwner,
                   'link-new'
                 );
-                const repaired = filteredDownloaded.filter((platform) => repairRequiredSet.has(platform));
+                const repaired = [
+                  ...filteredDownloaded.filter((platform) => repairRequiredSet.has(platform)),
+                  ...(repairRequiredSet.has(SHARED_PLATFORM) ? [SHARED_PLATFORM] : []),
+                ];
                 if (repaired.length > 0) {
                   presentation.present({ kind: 'dependency', action: 'integrity-repaired',
                     libName: dependency.libName, commit: dependency.commit, platforms: repaired });
@@ -2330,8 +2347,22 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                 'missing-batch',
                 configVars
               );
-              const existing = requestedState.actualExisting.filter(
-                (platform) => !repairRequiredSet.has(platform)
+              const sharedRepairRequired = repairRequiredSet.has(SHARED_PLATFORM);
+              // `_shared` 修复需要重新下载当前平台以取得同一提交的完整根内容。
+              // 平台目录本身继续保留，下载产物只授权替换 `_shared`。
+              const existing = sharedRepairRequired
+                ? []
+                : requestedState.actualExisting.filter(
+                    (platform) => !repairRequiredSet.has(platform)
+                  );
+              debug(
+                `[link] 批量 Store 修复状态: lib=${dependency.libName}, ` +
+                  `commit=${dependency.commit}, requested=${requestedPlatforms.join(',') || 'none'}, ` +
+                  `physical=${requestedState.actualExisting.join(',') || 'none'}, ` +
+                  `repairTargets=${[...repairRequiredSet].join(',') || 'none'}, ` +
+                  `sharedRepair=${sharedRepairRequired}, ` +
+                  `linkableBeforeDownload=${existing.join(',') || 'none'}, ` +
+                  `decision=${sharedRepairRequired ? 'download-for-shared-replacement' : 'use-platform-state'}`
               );
               if (existing.length > 0) {
                 await backfillStoreState(
@@ -2733,6 +2764,7 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                   layout: 'platform',
                   storeCommitPath,
                   platforms: linkPlatforms,
+                  refreshSharedContent: repairRequiredSet.has(SHARED_PLATFORM),
                 });
 
                 const notLinkedPlatforms = resolveRequestedPlatformsByActual(
@@ -2741,7 +2773,10 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                   linkPlatforms,
                   configVars
                 ).missingRequested;
-                const repaired = filteredDownloaded.filter((platform) => repairRequiredSet.has(platform));
+                const repaired = [
+                  ...filteredDownloaded.filter((platform) => repairRequiredSet.has(platform)),
+                  ...(repairRequiredSet.has(SHARED_PLATFORM) ? [SHARED_PLATFORM] : []),
+                ];
                 if (repaired.length > 0) {
                   parallelPresentation.present({
                     kind: 'dependency', action: 'integrity-repaired',
@@ -2786,7 +2821,10 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                 };
               }
               const repairTargets = repairRequiredPlatforms.filter(
-                (platform) => platforms.includes(platform) || platform === GENERAL_PLATFORM
+                (platform) =>
+                  platforms.includes(platform) ||
+                  platform === GENERAL_PLATFORM ||
+                  platform === SHARED_PLATFORM
               );
               const repairFailure = repairTargets.length > 0;
               if (repairTargets.length > 0) {

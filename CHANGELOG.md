@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-beta3] - 2026-08-31
+
+### Fixed
+
+- 修复 Store 共享内容刷新、平台补充导入和事务回滚之间的状态不一致。
+- 修复嵌套 action 的 `configdir`、`targetdir` 多层解析，以及共享视图刷新时的平台链接和可变目录保护。
+- 修复版本切换时新旧平台链接与共享内容混合的问题，并补充 CodePac cone 下载语义校验。
+- 补充 Store 导入、项目刷新、外部命令和异常恢复的诊断日志与回归测试。
+
 ## [1.1.0-beta2] - 2026-08-26
 
 ### Changed

@@ -49,6 +49,10 @@ class RecordingTransaction implements LinkProjectTransaction {
       this.activePreparations--;
     }
   }
+
+  getActiveArtifactPaths(): string[] {
+    return [];
+  }
 }
 
 describe('LinkProjectCoordinator', () => {
@@ -729,5 +733,99 @@ describe('LinkProjectCoordinator', () => {
     expect(await classifyLinkStatus(
       generalTarget, path.dirname(generalShared), true, ['general']
     )).toBe('linked');
+  });
+
+  it('Store 共享内容替换后只刷新共享视图并保留项目可变缓存', async () => {
+    const commitPath = await createPlatformStore('shared-refresh', 'commit-o');
+    const targetPath = path.join(projectRoot, '3rdparty', 'shared-refresh');
+    await fs.mkdir(path.join(commitPath, '_shared', '.cache'), { recursive: true });
+    await fs.writeFile(path.join(commitPath, '_shared', '.cache', 'store.cache'), 'store');
+    await coordinator.apply({
+      requestId: 'shared-refresh-initial', stage: 'link-new',
+      libName: 'shared-refresh', commit: 'commit-o', projectRoot, targetPath,
+      layout: 'platform', storeCommitPath: commitPath, platforms: ['macOS'],
+    });
+    expect(await fs.readFile(path.join(targetPath, 'config.h'), 'utf-8')).toBe('commit-o');
+    const platformTargetBefore = await fs.readlink(path.join(targetPath, 'macOS'));
+    await fs.writeFile(path.join(targetPath, '.cache', 'project.cache'), 'project');
+
+    await fs.writeFile(path.join(commitPath, '_shared', 'config.h'), 'commit-o-repaired');
+    const result = await coordinator.apply({
+      requestId: 'shared-refresh-repair', stage: 'missing-batch',
+      libName: 'shared-refresh', commit: 'commit-o', projectRoot, targetPath,
+      layout: 'platform', storeCommitPath: commitPath, platforms: ['macOS'],
+      refreshSharedContent: true,
+    });
+
+    expect(result.changed).toBe(true);
+    expect(result.previousState).toBe('relink');
+    expect(await fs.readFile(path.join(targetPath, 'config.h'), 'utf-8'))
+      .toBe('commit-o-repaired');
+    expect(await fs.readFile(path.join(targetPath, '.cache', 'project.cache'), 'utf-8'))
+      .toBe('project');
+    expect(await fs.readlink(path.join(targetPath, 'macOS'))).toBe(platformTargetBefore);
+    expect(transaction.prepared.map((item) => item.target)).toEqual([
+      targetPath,
+      path.join(targetPath, 'config.h'),
+    ]);
+  });
+
+  it('项目共享视图缺少 Store 条目时后续链接自行刷新且重复执行保持不变', async () => {
+    const commitPath = await createPlatformStore('shared-stale', 'commit-p');
+    const targetPath = path.join(projectRoot, '3rdparty', 'shared-stale');
+    await coordinator.apply({
+      requestId: 'shared-stale-initial', stage: 'link-new',
+      libName: 'shared-stale', commit: 'commit-p', projectRoot, targetPath,
+      layout: 'platform', storeCommitPath: commitPath, platforms: ['macOS'],
+    });
+
+    await fs.writeFile(
+      path.join(commitPath, '_shared', 'codepac-dep.json'),
+      '{"dependencies":[]}'
+    );
+    const refreshed = await coordinator.apply({
+      requestId: 'shared-stale-retry', stage: 'top-level-existing',
+      libName: 'shared-stale', commit: 'commit-p', projectRoot, targetPath,
+      layout: 'platform', storeCommitPath: commitPath, platforms: ['macOS'],
+    });
+    const retained = await coordinator.apply({
+      requestId: 'shared-stale-repeat', stage: 'top-level-existing',
+      libName: 'shared-stale', commit: 'commit-p', projectRoot, targetPath,
+      layout: 'platform', storeCommitPath: commitPath, platforms: ['macOS'],
+    });
+
+    expect(refreshed).toMatchObject({ previousState: 'relink', changed: true });
+    expect(retained).toMatchObject({ previousState: 'linked', changed: false });
+    expect(await fs.readFile(path.join(targetPath, 'codepac-dep.json'), 'utf-8'))
+      .toBe('{"dependencies":[]}');
+    expect(transaction.prepared.map((item) => item.target)).toEqual([
+      targetPath,
+      path.join(targetPath, 'config.h'),
+      path.join(targetPath, 'codepac-dep.json'),
+    ]);
+  });
+
+  it('刷新共享视图时保留动态 action 输出目录及其嵌套平台链接', async () => {
+    const commitPath = await createPlatformStore('action-output-refresh', 'commit-q', ['wasm']);
+    const sharedDependencies = path.join(commitPath, '_shared', 'dependencies');
+    const targetPath = path.join(projectRoot, '3rdparty', 'action-output-refresh');
+    const actionOutput = path.join(targetPath, 'dependencies');
+    const nestedLibrary = path.join(actionOutput, 'libNested');
+    await fs.mkdir(sharedDependencies, { recursive: true });
+    await fs.writeFile(path.join(sharedDependencies, 'codepac-dep.json'), '{}');
+    await fs.mkdir(nestedLibrary, { recursive: true });
+    await fs.symlink(path.join(commitPath, 'wasm'), path.join(nestedLibrary, 'wasm'), 'dir');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.symlink(path.join(commitPath, 'wasm'), path.join(targetPath, 'wasm'), 'dir');
+    await fs.writeFile(path.join(targetPath, 'config.h'), 'config');
+    await fs.writeFile(path.join(actionOutput, 'generated.txt'), 'keep');
+
+    await linker.refreshPlatformSharedContent(targetPath, commitPath, transaction);
+
+    await expect(fs.readFile(path.join(actionOutput, 'generated.txt'), 'utf8')).resolves.toBe('keep');
+    await expect(fs.readlink(path.join(nestedLibrary, 'wasm'))).resolves.toBe(path.join(commitPath, 'wasm'));
+    expect(transaction.prepared.map((item) => item.target)).toEqual([
+      path.join(targetPath, 'config.h'),
+    ]);
   });
 });

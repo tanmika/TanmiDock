@@ -17,6 +17,8 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import path from 'path';
 import fs from 'fs/promises';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import * as codepac from '../../src/core/codepac.js';
 import * as logger from '../../src/utils/logger.js';
 import { getDirectoryIntegrity } from '../../src/utils/fs-utils.js';
@@ -51,6 +53,8 @@ import {
   isGlobalLocked,
   releaseGlobalLock,
 } from '../../src/utils/global-lock.js';
+
+const execFileAsync = promisify(execFile);
 
 /**
  * 创建测试项目结构
@@ -1069,6 +1073,32 @@ describe('TC-017: link 命令测试', () => {
       ).resolves.toContain(storeSharedPath);
     });
 
+    it('should keep General linking independent from an unavailable concrete platform record', async () => {
+      env = await createTestEnv();
+
+      const libName = 'libGeneralUnavailableWasm';
+      const commit = 'generalunavailablewasm';
+      await createMockGeneralStoreData(env, libName, commit, { registerInRegistry: true });
+      const registryBefore = await loadRegistry(env);
+      registryBefore.libraries[`${libName}:${commit}`].unavailablePlatforms = ['wasm'];
+      await saveRegistry(env, registryBefore);
+      await createTestProject(env, [{ libName, commit, createLocal: false }]);
+
+      await runCommand('link', { platform: ['wasm'], yes: true }, env, env.projectDir);
+
+      const localPath = path.join(env.projectDir, '3rdparty', libName);
+      const storeSharedPath = path.join(env.storeDir, libName, commit, '_shared');
+      expect(await isSymlink(localPath)).toBe(false);
+      await expect(
+        fs.readFile(path.join(localPath, '.tanmi-dock-materialized.json'), 'utf-8')
+      ).resolves.toContain(storeSharedPath);
+      const registryAfter = await loadRegistry(env);
+      const projectHash = hashPath(env.projectDir);
+      expect(registryAfter.projects[projectHash].dependencies).toContainEqual(
+        expect.objectContaining({ libName, commit, platform: 'general' })
+      );
+    });
+
     it('should backfill general library metadata and references from Store link', async () => {
       env = await createTestEnv();
 
@@ -1586,6 +1616,198 @@ describe('TC-017: link 命令测试', () => {
       // 验证文件内容
       const content = await fs.readFile(cmakePath, 'utf-8');
       expect(content).toBe('# CMake configuration');
+    });
+
+    it('历史 no-cone 缓存缺少根文件时只替换 shared 并继续嵌套 action', async () => {
+      env = await createTestEnv();
+      const parent = {
+        libName: 'libHistoricalSparseParent',
+        commit: '7978328a808286696dc9ee5ffc58468b4828e5a9',
+      };
+      const child = {
+        libName: 'libHistoricalSparseChild',
+        commit: '1234567890abcdef1234567890abcdef12345678',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const parentSharedPath = path.join(
+        env.storeDir,
+        parent.libName,
+        parent.commit,
+        '_shared'
+      );
+      const parentConfig = JSON.stringify({
+        version: '1.0.0',
+        vars: {},
+        repos: {
+          common: [{
+            url: `https://github.com/test/${child.libName}.git`,
+            commit: child.commit,
+            branch: 'main',
+            dir: child.libName,
+          }],
+        },
+      }, null, 2);
+
+      await createMockStoreDataV2(env, {
+        ...parent,
+        platforms: ['wasm'],
+        sharedFiles: {
+          'codepac-dep.json': parentConfig,
+          'FindHistoricalSparseParent.cmake': 'set(HISTORICAL_PARENT 1)',
+        },
+        referencedBy: [],
+      });
+      await createMockStoreDataV2(env, {
+        ...child,
+        platforms: ['wasm'],
+        referencedBy: [],
+      });
+      await execFileAsync('git', ['init'], { cwd: parentSharedPath });
+      await execFileAsync('git', ['add', '.'], { cwd: parentSharedPath });
+      await fs.writeFile(
+        path.join(parentSharedPath, '.git', 'commit_hash'),
+        parent.commit
+      );
+
+      await fs.mkdir(thirdPartyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: {
+            common: [{
+              url: `https://github.com/test/${parent.libName}.git`,
+              commit: parent.commit,
+              branch: 'main',
+              dir: parent.libName,
+              sparse: { wasm: ['wasm'] },
+            }],
+          },
+          actions: {
+            common: [{
+              name: 'installHistoricalSparseChild',
+              command:
+                `codepac install ${child.libName} ` +
+                `--configdir ${parent.libName} ` +
+                `--targetdir ${parent.libName}/dependencies`,
+            }],
+          },
+        }, null, 2)
+      );
+      const registryBeforeInitialLink = await loadRegistry(env);
+      registryBeforeInitialLink.stores[`${parent.libName}:${parent.commit}:_shared`] = {
+        ...registryBeforeInitialLink.stores[`${parent.libName}:${parent.commit}:_shared`],
+        ...(await getDirectoryIntegrity(parentSharedPath)),
+      };
+      await saveRegistry(env, registryBeforeInitialLink);
+
+      await runCommand(
+        'link',
+        { platform: ['wasm'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      const parentProjectPath = path.join(thirdPartyDir, parent.libName);
+      const childProjectPath = path.join(
+        parentProjectPath,
+        'dependencies',
+        child.libName
+      );
+      await verifySymlink(
+        path.join(childProjectPath, 'wasm'),
+        path.join(env.storeDir, child.libName, child.commit, 'wasm')
+      );
+
+      const missingRootFiles = [
+        'codepac-dep.json',
+        'FindHistoricalSparseParent.cmake',
+      ];
+      for (const fileName of missingRootFiles) {
+        await fs.rm(path.join(parentSharedPath, fileName));
+        await fs.rm(path.join(parentProjectPath, fileName));
+      }
+      const parentPlatformPath = path.join(
+        env.storeDir,
+        parent.libName,
+        parent.commit,
+        'wasm'
+      );
+      const parentPlatformIntegrity = await getDirectoryIntegrity(parentPlatformPath);
+      const registryBeforeRepair = await loadRegistry(env);
+      registryBeforeRepair.stores[`${parent.libName}:${parent.commit}:_shared`] = {
+        ...registryBeforeRepair.stores[`${parent.libName}:${parent.commit}:_shared`],
+        ...(await getDirectoryIntegrity(parentSharedPath)),
+      };
+      await saveRegistry(env, registryBeforeRepair);
+
+      const downloadSpy = vi.spyOn(codepac, 'downloadToTemp').mockImplementation(
+        async (options) => {
+          expect(options.libName).toBe(parent.libName);
+          expect(options.platforms).toContain('wasm');
+          const tempDir = await fs.mkdtemp(path.join(env!.tempDir, 'shared-root-repair-'));
+          const libDir = path.join(tempDir, parent.libName);
+          await fs.mkdir(path.join(libDir, 'wasm'), { recursive: true });
+          await fs.mkdir(path.join(libDir, '.git'), { recursive: true });
+          await fs.writeFile(path.join(libDir, 'wasm', 'lib.a'), 'downloaded wasm');
+          await fs.writeFile(path.join(libDir, 'codepac-dep.json'), parentConfig);
+          await fs.writeFile(
+            path.join(libDir, 'FindHistoricalSparseParent.cmake'),
+            'set(HISTORICAL_PARENT 1)'
+          );
+          await fs.writeFile(
+            path.join(libDir, 'common.h'),
+            `// Common header for ${parent.libName}`
+          );
+          await fs.writeFile(path.join(libDir, '.git', 'commit_hash'), parent.commit);
+          return {
+            tempDir,
+            libDir,
+            allPlatformDirs: ['wasm'],
+            platformDirs: ['wasm'],
+            sharedFiles: [
+              '.git',
+              'codepac-dep.json',
+              'FindHistoricalSparseParent.cmake',
+              'common.h',
+            ],
+            cleanedPlatforms: [],
+          };
+        }
+      );
+
+      await runCommand(
+        'link',
+        { platform: ['wasm'], yes: true, download: true },
+        env,
+        env.projectDir
+      );
+
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+      await expect(
+        fs.readFile(path.join(parentSharedPath, 'codepac-dep.json'), 'utf-8')
+      ).resolves.toBe(parentConfig);
+      await expect(
+        fs.readFile(path.join(parentProjectPath, 'codepac-dep.json'), 'utf-8')
+      ).resolves.toBe(parentConfig);
+      await verifySymlink(
+        path.join(parentProjectPath, 'wasm'),
+        parentPlatformPath
+      );
+      await verifySymlink(
+        path.join(childProjectPath, 'wasm'),
+        path.join(env.storeDir, child.libName, child.commit, 'wasm')
+      );
+      expect(await getDirectoryIntegrity(parentPlatformPath)).toEqual(parentPlatformIntegrity);
+
+      await runCommand(
+        'link',
+        { platform: ['wasm'], yes: true, download: true },
+        env,
+        env.projectDir
+      );
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -3438,6 +3660,171 @@ describe('TC-017: link 命令测试', () => {
       );
     });
 
+    it('外层版本切换遇到不可用嵌套平台时提交整个事务', async () => {
+      env = await createTestEnv();
+
+      const parentLibName = 'libPixCook';
+      const oldParentCommit = 'e6914e3400000000000000000000000000000000';
+      const newParentCommit = '7978328a808286696dc9ee5ffc58468b4828e5a9';
+      const nestedLib = {
+        libName: 'vmprotect',
+        commit: '7a96a8e4451c239869becea4acd85b14da5f82bd',
+      };
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      const projectHash = hashPath(env.projectDir);
+
+      await createMockStoreDataV2(env, {
+        libName: parentLibName,
+        commit: oldParentCommit,
+        platforms: ['wasm'],
+        referencedBy: [],
+      });
+      await createMockStoreDataV2(env, {
+        libName: parentLibName,
+        commit: newParentCommit,
+        platforms: ['wasm'],
+        referencedBy: [],
+      });
+      await createMockStoreDataV2(env, {
+        ...nestedLib,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+
+      await createTestProject(env, [{
+        libName: parentLibName,
+        commit: oldParentCommit,
+        createLocal: false,
+      }]);
+      await runCommand(
+        'link',
+        { platform: ['wasm'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      const newParentSharedDir = path.join(
+        env.storeDir,
+        parentLibName,
+        newParentCommit,
+        '_shared'
+      );
+      const nestedConfigDir = path.join(newParentSharedDir, 'dependencies');
+      await fs.mkdir(nestedConfigDir, { recursive: true });
+      await fs.writeFile(
+        path.join(nestedConfigDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: {
+            common: [{
+              url: `https://github.com/test/${nestedLib.libName}.git`,
+              commit: nestedLib.commit,
+              branch: 'main',
+              dir: nestedLib.libName,
+            }],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+
+      const parentSharedIntegrity = await getDirectoryIntegrity(newParentSharedDir);
+      const registryBeforeSwitch = await loadRegistry(env);
+      registryBeforeSwitch.stores[`${parentLibName}:${newParentCommit}:_shared`] = {
+        ...registryBeforeSwitch.stores[`${parentLibName}:${newParentCommit}:_shared`],
+        ...parentSharedIntegrity,
+      };
+      registryBeforeSwitch.libraries[`${nestedLib.libName}:${nestedLib.commit}`]
+        .unavailablePlatforms = ['wasm'];
+      await saveRegistry(env, registryBeforeSwitch);
+
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: {
+            common: [{
+              url: `https://github.com/test/${parentLibName}.git`,
+              commit: newParentCommit,
+              branch: 'main',
+              dir: parentLibName,
+            }],
+          },
+          actions: {
+            common: [{
+              name: 'installPixCookDependencies',
+              command:
+                `codepac install ${nestedLib.libName} ` +
+                `--configdir ${parentLibName}/dependencies ` +
+                `--targetdir ${parentLibName}/dependencies`,
+            }],
+          },
+        }, null, 2),
+        'utf-8'
+      );
+
+      const downloadSpy = vi.spyOn(codepac, 'downloadToTemp');
+      const warnSpy = vi.spyOn(logger, 'warn');
+      const debugSpy = vi.spyOn(logger, 'debug');
+
+      await runCommand(
+        'link',
+        { platform: ['wasm'], yes: true, download: true },
+        env,
+        env.projectDir
+      );
+
+      await verifySymlink(
+        path.join(thirdPartyDir, parentLibName, 'wasm'),
+        path.join(env.storeDir, parentLibName, newParentCommit, 'wasm')
+      );
+      await expect(
+        fs.access(path.join(thirdPartyDir, parentLibName, 'dependencies', nestedLib.libName))
+      ).rejects.toThrow();
+      expect(downloadSpy).not.toHaveBeenCalled();
+      expect(warnSpy.mock.calls.some(([message]) =>
+        String(message).includes('正在回滚事务')
+      )).toBe(false);
+      expect(debugSpy.mock.calls.some(([message]) =>
+        String(message).includes(`lib=${nestedLib.libName}`) &&
+        String(message).includes('decision=skip-unavailable')
+      )).toBe(true);
+
+      const registryAfter = await loadRegistry(env);
+      const projectDependencies = registryAfter.projects[projectHash].dependencies;
+      expect(projectDependencies).toContainEqual(expect.objectContaining({
+        libName: parentLibName,
+        commit: newParentCommit,
+        platform: 'wasm',
+      }));
+      expect(projectDependencies.some((dependency) =>
+        dependency.libName === parentLibName && dependency.commit === oldParentCommit
+      )).toBe(false);
+      expect(projectDependencies.some((dependency) =>
+        dependency.libName === nestedLib.libName
+      )).toBe(false);
+      expect(
+        registryAfter.stores[`${parentLibName}:${oldParentCommit}:wasm`].usedBy
+      ).not.toContain(projectHash);
+      expect(
+        registryAfter.stores[`${parentLibName}:${newParentCommit}:wasm`].usedBy
+      ).toContain(projectHash);
+      expect(
+        registryAfter.stores[`${nestedLib.libName}:${nestedLib.commit}:macOS`].usedBy
+      ).not.toContain(projectHash);
+      expect(
+        registryAfter.stores[`${nestedLib.libName}:${nestedLib.commit}:_shared`].usedBy
+      ).not.toContain(projectHash);
+      expect(
+        registryAfter.libraries[`${nestedLib.libName}:${nestedLib.commit}`]
+          .unavailablePlatforms
+      ).toEqual(['wasm']);
+
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      await expect(Transaction.getPendingTransactions()).resolves.toEqual([]);
+    });
+
     it('should remove stale nested action platforms when a later link narrows the selection', async () => {
       env = await createTestEnv();
 
@@ -4505,6 +4892,40 @@ describe('TC-017: link 命令测试', () => {
       expect(registryAfter.projects[projectHash]?.dependencies ?? []).toHaveLength(0);
       expect(registryAfter.libraries[`${libName}:${commit}`].platforms).toEqual([]);
       expect(registryAfter.libraries[`${libName}:${commit}`].unavailablePlatforms).toEqual(['android']);
+    });
+
+    it('should not treat another platform and shared history as linkable when requested platform is unavailable', async () => {
+      env = await createTestEnv();
+
+      const libName = 'vmprotect';
+      const commit = '7a96a8e4451c239869becea4acd85b14da5f82bd';
+      await createMockStoreDataV2(env, {
+        libName,
+        commit,
+        platforms: ['macOS'],
+        referencedBy: [],
+      });
+      const registryBefore = await loadRegistry(env);
+      registryBefore.libraries[`${libName}:${commit}`].unavailablePlatforms = ['wasm'];
+      await saveRegistry(env, registryBefore);
+      await createTestProject(env, [{ libName, commit, createLocal: false }]);
+
+      await runCommand(
+        'link',
+        { platform: ['wasm'], yes: true, download: true },
+        env,
+        env.projectDir
+      );
+
+      const localPath = path.join(env.projectDir, '3rdparty', libName);
+      await expect(fs.access(localPath)).rejects.toThrow();
+      const registryAfter = await loadRegistry(env);
+      const projectHash = hashPath(env.projectDir);
+      expect(registryAfter.projects[projectHash]?.dependencies ?? []).toHaveLength(0);
+      expect(registryAfter.libraries[`${libName}:${commit}`].platforms).toEqual(['macOS']);
+      expect(registryAfter.libraries[`${libName}:${commit}`].unavailablePlatforms).toEqual(['wasm']);
+      expect(registryAfter.stores[`${libName}:${commit}:_shared`]).toBeDefined();
+      expect(registryAfter.stores[`${libName}:${commit}:macOS`]).toBeDefined();
     });
 
     it('should remove stale empty local directory when unavailable platform is skipped', async () => {

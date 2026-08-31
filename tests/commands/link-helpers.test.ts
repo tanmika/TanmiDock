@@ -173,6 +173,9 @@ vi.mock('../../src/core/transaction.js', () => ({
 vi.mock('../../src/core/store-write-protection.js', () => ({
   assertPathOutsideStore: vi.fn(),
   inspectGeneralProjectDirectory: vi.fn(),
+  inspectPlatformProjectDirectory: vi.fn().mockResolvedValue({
+    state: 'managed-platform-container',
+  }),
   isMaterializedStoreDirectory: vi.fn(),
   prepareWritableDirectory: vi.fn(),
 }));

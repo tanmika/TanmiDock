@@ -3,6 +3,8 @@ import path from 'path';
 import { copyDir, getDirectoryContentIdentity } from '../utils/fs-utils.js';
 import { debug, error, info } from '../utils/logger.js';
 import type { Transaction } from './transaction.js';
+import { PROJECT_MUTABLE_SHARED_DIRECTORIES } from './project-shared-content.js';
+import { isPlatformDir } from './platform.js';
 
 const MATERIALIZATION_MARKER = '.tanmi-dock-materialized.json';
 
@@ -46,6 +48,7 @@ export type MaterializedStoreReferenceInspection =
 export type PlatformProjectDirectoryState =
   | 'missing'
   | 'managed-platform-container'
+  | 'managed-platform-container-stale'
   | 'store-platform-link'
   | 'foreign-link'
   | 'physical-directory'
@@ -202,13 +205,47 @@ async function sharedEntriesEqual(projectEntry: string, storeEntry: string): Pro
 }
 
 /**
+ * 判断目录是否已经承载 CodePac action 产生的平台链接。
+ * action 的 targetdir 可以任意嵌套，不能按固定目录名判断；只沿实体目录向下检查，
+ * 通过链接目标是否落在当前 Store 提交目录中确认这是受管输出。
+ */
+export async function isManagedActionOutputDirectory(
+  directoryPath: string,
+  storeCommitPath: string
+): Promise<boolean> {
+  const resolvedStoreCommitPath = await fs.realpath(storeCommitPath).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return path.resolve(storeCommitPath);
+    throw err;
+  });
+  let entries: import('fs').Dirent[];
+  try {
+    entries = await fs.readdir(directoryPath, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
+  for (const entry of entries) {
+    const entryPath = path.join(directoryPath, entry.name);
+    if (entry.isSymbolicLink() && isPlatformDir(entry.name)) {
+      const target = await resolveSymbolicLinkTarget(entryPath);
+      if (isPathInsideOrEqual(resolvedStoreCommitPath, target)) return true;
+    }
+    if (entry.isDirectory() && !entry.isSymbolicLink()) {
+      if (await isManagedActionOutputDirectory(entryPath, storeCommitPath)) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * 识别 TanmiDock 生成的平台链接容器。平台子目录必须准确指向当前 Store，根目录中的
  * 其它条目必须能与 `_shared` 中的同名内容对应；额外文件或已变化的项目副本会停止转换。
  */
 export async function inspectPlatformProjectDirectory(
   directoryPath: string,
   storeCommitPath: string,
-  expectedPlatforms: string[]
+  expectedPlatforms: string[],
+  ignoredEntryPaths: readonly string[] = []
 ): Promise<PlatformProjectDirectoryInspection> {
   let stat;
   try {
@@ -238,7 +275,10 @@ export async function inspectPlatformProjectDirectory(
   }
   if (!stat.isDirectory()) return { state: 'other-node' };
 
-  const entries = await fs.readdir(directoryPath, { withFileTypes: true });
+  const ignoredEntries = new Set(ignoredEntryPaths.map((entryPath) => path.resolve(entryPath)));
+  const entries = (await fs.readdir(directoryPath, { withFileTypes: true })).filter(
+    (entry) => !ignoredEntries.has(path.resolve(directoryPath, entry.name))
+  );
   const linkedPlatforms = new Set<string>();
   const sharedPath = path.join(storeCommitPath, '_shared');
   for (const entry of entries) {
@@ -265,10 +305,29 @@ export async function inspectPlatformProjectDirectory(
     }
 
     const storeEntry = path.join(sharedPath, entry.name);
-    try {
-      if (!(await sharedEntriesEqual(projectEntry, storeEntry))) {
+    if (PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name)) {
+      if (!entry.isDirectory()) {
         return {
           state: 'physical-directory',
+          reason: `项目可变共享项不是目录: ${entry.name}`,
+        };
+      }
+      continue;
+    }
+    try {
+      if (!(await sharedEntriesEqual(projectEntry, storeEntry))) {
+        if (
+          entry.isDirectory() &&
+          await isManagedActionOutputDirectory(projectEntry, storeCommitPath)
+        ) {
+          debug(
+            `[store-write-guard] 保留 action 物化目录: directory=${projectEntry}, ` +
+              `store=${storeCommitPath}, reason=managed-platform-descendant`
+          );
+          continue;
+        }
+        return {
+          state: 'managed-platform-container-stale',
           reason: `共享项内容不匹配: ${entry.name}`,
         };
       }
@@ -288,6 +347,22 @@ export async function inspectPlatformProjectDirectory(
     return {
       state: 'physical-directory',
       reason: `缺少平台链接: ${missingPlatforms.join(',')}`,
+    };
+  }
+  const sharedEntries = await fs.readdir(sharedPath, { withFileTypes: true }).catch(
+    (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return [];
+      throw err;
+    }
+  );
+  const projectEntryNames = new Set(entries.map((entry) => entry.name));
+  const missingSharedEntries = sharedEntries
+    .map((entry) => entry.name)
+    .filter((entryName) => !projectEntryNames.has(entryName));
+  if (missingSharedEntries.length > 0) {
+    return {
+      state: 'managed-platform-container-stale',
+      reason: `缺少 Store 共享项: ${missingSharedEntries.join(',')}`,
     };
   }
   return { state: 'managed-platform-container' };

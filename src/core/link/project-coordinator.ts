@@ -263,7 +263,22 @@ export async function classifyLinkStatus(
       if (status === 'wrong_link' || status === 'broken_link') hasBrokenOrWrong = true;
     }
   }
-  if (checkedCount > 0 && allLinked) return 'linked';
+  if (checkedCount > 0 && allLinked) {
+    const inspection = await inspectPlatformProjectDirectory(
+      localPath,
+      storeCommitPath,
+      existingPlatforms
+    );
+    if (inspection.state === 'managed-platform-container-stale') {
+      debug(
+        `[link-project] 平台共享视图陈旧: local=${localPath}, source=${storeCommitPath}, ` +
+          `platforms=${existingPlatforms.join(',')}, reason=${inspection.reason}, ` +
+          'classification=relink, action=refresh-shared-content'
+      );
+      return 'relink';
+    }
+    return 'linked';
+  }
   if (hasBrokenOrWrong) return 'relink';
   try {
     await fs.lstat(localPath);
@@ -315,6 +330,7 @@ export class LinkProjectCoordinator {
         `lib=${request.libName}, commit=${request.commit}, ` +
         `linkedPath=${request.linkedPath ?? 'none'}, layout=${request.layout}, ` +
         `replacementAuthorization=${request.layout === 'general' ? request.replacementAuthorization ?? 'none' : 'not-applicable'}, ` +
+        `refreshSharedContent=${request.layout === 'platform' ? request.refreshSharedContent ?? false : false}, ` +
         `local=${request.targetPath}, source=${sourcePath}, platforms=${requestedPlatforms}`
     );
     try {
@@ -396,7 +412,23 @@ export class LinkProjectCoordinator {
         false,
         request.platforms
       );
-      if (previousState === 'linked') {
+      const platformInspection = await inspectPlatformProjectDirectory(
+        request.targetPath,
+        request.storeCommitPath,
+        request.platforms
+      );
+      const platformLinksCurrent = (await Promise.all(
+        request.platforms.map((platform) => linker.getPathStatus(
+          path.join(request.targetPath, platform),
+          path.join(request.storeCommitPath, platform)
+        ))
+      )).every((status) => status === 'linked');
+      // 共享内容刷新只能作用于仍然指向当前 Store 提交的平台容器。
+      // 版本切换或错误平台链接必须走完整替换，不能把旧平台链接与新共享内容拼在一起。
+      const sharedRefreshRequired =
+        platformInspection.state === 'managed-platform-container-stale' ||
+        (request.refreshSharedContent === true && platformLinksCurrent);
+      if (previousState === 'linked' && !sharedRefreshRequired) {
         const linkedPlatforms = await resolveLinkedPlatforms({
           libName: request.libName,
           commit: request.commit,
@@ -416,6 +448,58 @@ export class LinkProjectCoordinator {
           linkedPlatforms,
           previousState,
           changed: false,
+        };
+      }
+      if (
+        sharedRefreshRequired &&
+        platformLinksCurrent &&
+        (previousState === 'linked' ||
+          platformInspection.state === 'managed-platform-container-stale')
+      ) {
+        debug(
+          `[link-project] 共享内容刷新: request=${request.requestId}, stage=${request.stage}, ` +
+            `lib=${request.libName}, commit=${request.commit}, local=${request.targetPath}, ` +
+            `source=${request.storeCommitPath}, state=${previousState}, ` +
+            `reason=${request.refreshSharedContent ? 'store-shared-content-replaced' : platformInspection.reason}, ` +
+            'action=refresh-managed-shared-view'
+        );
+        await linker.refreshPlatformSharedContent(
+          request.targetPath,
+          request.storeCommitPath,
+          this.transaction
+        );
+        const refreshedInspection = await inspectPlatformProjectDirectory(
+          request.targetPath,
+          request.storeCommitPath,
+          request.platforms,
+          this.transaction.getActiveArtifactPaths(request.targetPath)
+        );
+        if (refreshedInspection.state !== 'managed-platform-container') {
+          throw new Error(
+            `项目共享内容刷新后状态异常: ${request.targetPath}; ` +
+              `state=${refreshedInspection.state}; reason=${refreshedInspection.reason ?? 'unknown'}`
+          );
+        }
+        const linkedPlatforms = await resolveLinkedPlatforms({
+          libName: request.libName,
+          commit: request.commit,
+          localPath: request.targetPath,
+          storeCommitPath: request.storeCommitPath,
+        });
+        debug(
+          `[link-project] 共享内容刷新完成: request=${request.requestId}, stage=${request.stage}, ` +
+            `lib=${request.libName}, commit=${request.commit}, local=${request.targetPath}, ` +
+            `linkedPlatforms=${linkedPlatforms.join(',')}, state=${refreshedInspection.state}, ` +
+            'output=managed-platform-container'
+        );
+        return {
+          status: 'completed',
+          requestId: request.requestId,
+          layout: 'platform',
+          targetPath: request.targetPath,
+          linkedPlatforms,
+          previousState,
+          changed: true,
         };
       }
       await this.transaction.preparePathReplacement(
@@ -494,7 +578,10 @@ export class LinkProjectCoordinator {
               target.oldPlatforms
             );
             inputState = platformInspection.state;
-            if (platformInspection.state !== 'managed-platform-container') {
+            if (
+              platformInspection.state !== 'managed-platform-container' &&
+              platformInspection.state !== 'managed-platform-container-stale'
+            ) {
               throw new Error(
                 `项目依赖路径包含未受管内容，已保留并停止 Store 布局转换: ` +
                   `${target.targetPath}`

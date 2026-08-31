@@ -13,13 +13,13 @@
 | 项目 | 当前值 | 含义 |
 |---|---|---|
 | 仓库分支 | `develop` | 待验证源码所在分支 |
-| 当前提交 | `b0ca360` | 本轮下载中断、超时传播、轻量 Git 下载和嵌套平台布局修复已提交；首轮 `d95c13e`、替代候选 `7b7f2b0` 仅保留为历史证据 |
-| 仓库软件包版本 | `1.1.0-beta2` | 待验证软件包版本 |
+| 当前提交 | `ff67934` 加当前工作区修改 | `ff67934` 是本轮修改前的提交；当前工作区正在验证 CodePac cone 语义、历史共享根文件修复和项目共享视图刷新，尚未提交 |
+| 仓库软件包版本 | `1.1.0-beta3` | 待验证软件包版本 |
 | 配置文件格式版本 | `1.2.0` | `CURRENT_CONFIG_VERSION` |
 | 正式全局 `td` | `1.0.3` | 用户正式环境继续使用的版本 |
 | 正式 Store | `/Users/tanmika/PixCake/Dock` | 本轮仅进行只读核对 |
 | 正式配置目录 | `~/.tanmi-dock` | 本轮仅进行只读核对 |
-| 计划状态 | 阶段 1-5 已完成，阶段 6-8 已核查 | 首轮候选因 `--config` 帮助错误停止；`b0ca360` 已完成真实嵌套链接、平台切换、四平台编译条件核查和失败边界复核 |
+| 计划状态 | 阶段 1-8 已核查，新增问题复测进行中 | `ff67934` 之前的候选已完成原计划；当前工作区完成目标 WebAssembly 双次链接、嵌套展开和二进制编译条件核查 |
 
 执行开始前需要重新记录实际提交、软件包版本、配置文件格式版本、候选程序文件摘要和实际命令位置。如果源码提交发生变化，本文的候选源码身份和受影响用例需要同步更新。
 
@@ -408,6 +408,17 @@
 - 修改后的专项复测和关联回归结果。
 - 当前测试空间和剩余可用空间。
 
+### 10.0.1 当前工作区修复后回归
+
+在共享内容刷新、平台补充导入、嵌套 action 路径解析和事务回滚修复完成后，使用当前工作区重新执行回归：
+
+- `npx vitest run --testTimeout=120000`：119 个测试文件通过，1934 项通过，2 项按设计跳过。
+- `npm run build`：通过。
+- `npm run lint`：通过。
+- `git diff --check`：通过。
+- 首轮全量测试中的轻量 Git 用例单独复测通过；首轮超时来自并行执行时的默认 60 秒上限。
+- 复核使用隔离测试目录；未写入正式项目、正式 Registry 或正式 Store。
+
 ### 10.1 首轮候选程序记录（已停止）
 
 | 项目 | 结果 |
@@ -649,6 +660,72 @@ iOS 和 Android 的正式构建入口同时包含拉取代码、清理目录、�
 同一类隔离项目曾使用候选 TanmiDock 1.1.0-beta2 复现该差异；本轮已完成修复。下载配置、普通 Store 替换、General 与具体平台布局转换，以及本地嵌套吸收均透传 `exclude_delete_dir`。受保护目录采用“新内容覆盖同名项、旧内容补回新内容缺失项”的合并规则，旧本地文件继续保留；外部符号链接和非法路径会在写入前拒绝。相关单元和转换测试已覆盖该行为。
 
 修复后的验证结果：`npm run build`、`npm run lint` 通过；隔离用户目录下的全量测试为 117 个测试文件通过、1902 项测试通过、2 项跳过。`exclude_delete_dir` 定向测试覆盖解析、临时配置、普通替换、General 与具体平台转换、嵌套本地吸收和外部符号链接拒绝。
+
+### 10.13 CodePac cone 语义、历史共享内容和目标 WebAssembly 复测
+
+#### CodePac 源码依据
+
+本轮直接核对 `/Users/tanmika/PixCake/codepac/src/dep/Config.js` 与 `src/dep/tasks/RepoTask.js`：
+
+- `Config.filterByPlatform` 将 `common` 与请求平台的 sparse 条目合并后交给仓库任务。
+- `RepoTask.setSparseCheckout` 启用 Git cone sparse；该模式会展示所选目录及后代、各级祖先的直属文件和仓库根直属文件。
+- 显式 sparse 的主仓库 LFS 只拉取声明条目及后代；没有显式 sparse 时，CodePac 执行完整 LFS 拉取。
+- 子模块 LFS 根据 sparse 与子模块目录的关系分为完整拉取、局部拉取和跳过三种行为。
+- Git cone 模式要求 sparse 条目是目录；文件型条目由 Git 拒绝，TanmiDock 保持相同行为。
+
+TanmiDock 当前实现分别对应以上规则：
+
+- Git 轻量下载使用 cone sparse，并把根直属文件和祖先直属文件纳入产物。
+- 显式 sparse、无显式 sparse 可见内容和子模块三种 LFS 范围分别计算，没有共用一个含义不清的目录集合。
+- 历史 Store 通过 `_shared/.git/index` 识别该提交应存在的全部根直属普通文件、可执行文件和符号链接，不依赖具体库名、平台名或配置文件名。
+- 下载内容仍缺少历史索引要求的根文件时，在 Store 写入前停止；修复时只替换 `_shared`，现有平台目录保持不变。
+- Store 共享内容已经健康而项目共享视图陈旧时，后续链接只刷新项目目录；项目 `.cache` 保持原内容，刷新纳入项目事务，后续失败可以恢复。
+- 自动平台发现排除 `_shared`；请求平台不可用时按平台不可用处理，不再把共享目录解释为可链接平台。
+
+#### 自动化验证
+
+当前工作区验证结果：
+
+- `npm run build` 通过。
+- `npm run lint` 通过。
+- `git diff --check` 通过。
+- 完整测试通过：119 个测试文件，1932 项通过，2 项按既定条件跳过。
+- 真实本地 Git LFS 仓库验证了根直属 LFS、目标平台 LFS 和未选平台排除。
+- 集成测试覆盖历史 no-cone Store 修复、下载来源仍缺根文件时停止、Store 修复后项目事务失败、下一次只刷新项目、项目 `.cache` 保留、平台目录保持以及嵌套 action 继续执行。
+
+#### 真实目标项目链接
+
+验证使用隔离目录 `/private/tmp/tanmi-dock-real-env-20260826-7b7f2b0/stage6-pixweb-target`、隔离配置和隔离 Store。入口配置来自：
+
+`/Users/tanmika/Truesight/evoto-online/remaining-gpu-capabilities/pixweb-graphicsmagick/3rdparty/codepac-dep.json`
+
+目标依赖为 `libPixCook-Web` 的 `7978328a808286696dc9ee5ffc58468b4828e5a9`，请求平台为 WebAssembly。首次链接结果：
+
+- `libPixCook` 完成下载，`vmprotect`、`pthreads` 等没有 WebAssembly 内容的依赖按规则记录为不可用并继续处理，外层事务没有回滚。
+- `libImageCodec` 根 `codepac-dep.json` 出现，action 命中 12 个依赖。
+- `libTSAI` 根 `codepac-dep.json` 出现，action 命中 `libMNN`、`libonnxruntime`、`libtsnet`、`libclipper2`。
+- `libonnxruntime` 根 `codepac-dep.json` 出现，action 命中 `libprotobuf` 与 `libabseil-cpp`。
+- 命令退出码为 0，共处理 82 个库，事务目录为空。
+
+同一配置第二次链接退出码为 0，没有下载行为；三个 action 再次完整展开，全部现有依赖直接复用，Store 容量保持约 10.7 GB。
+
+隔离 `td check --dry-run --json` 的环境错误、完整性问题、缺失依赖和引用问题均为 0。空间检查发现 2 项新下载目录的分配块变化，合计 40 KiB；文件内容和修改时间没有变化，校准计划能够重新测量该容量。本轮没有在隔离环境执行校准，以保留复测证据。
+
+#### 二进制编译核查
+
+隔离副本先继承了业务分支的本地 PixCook 源码联调设置。该模式会使用外部源码，无法证明本次 CodePac 链接有效，因此中止该次编译。随后只在隔离副本中关闭源码联调并清理隔离 CMake 缓存，重新执行：
+
+`./ts_build/wasm_build.sh --clean-cache ON --optimize-wasm OFF`
+
+CMake 使用本次链接的 `libPixCook` 及其嵌套目录，成功找到 `zlib`、`libDngSDK`、`libTSAI`、`libMNN`、`libonnxruntime`、`libImageCodec`、`libprotobuf`、`libabseil-cpp` 等依赖，证明链接目录和嵌套展开能够被实际构建系统读取。
+
+配置阶段随后停止在：
+
+`libPixCook/wasm/resources/effect_config/unified_editor_execution.json`
+
+该文件既不存在于隔离 Store，也不存在于正式 Store 中同一提交的内容。`_shared/.git/index` 记录的 723 个提交文件中也没有该文件；因此缺失发生在 `libPixCook@7978328a` CodePac 内容生成阶段，不是 TanmiDock 的 sparse、Store 导入或项目链接丢失。TanmiDock 不补造上游未提供的文件，本次编译据此记录为“依赖链接通过实际 CMake 解析，目标 CodePac 内容缺失阻止完整编译”。
+
+正式环境保护复核：正式配置摘要保持 `d8130e4c5f7b05658f742315b3398300c5dfd48d3829078f5de3fc9ed39f6a9a`，正式 Registry 摘要保持 `c843a3e043c4663b296454f9cdd2e743df0fdf9c80e559bffbb4ae48d4cb7a67`，原项目没有执行写入命令。
 
 ## 十一、失败处理规则
 

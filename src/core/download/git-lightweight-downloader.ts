@@ -54,12 +54,21 @@ export async function tryDownloadWithGit(
     '--branch', branch, url, libDir,
   ], tempDir, onProgress, onHeartbeat, { GIT_LFS_SKIP_SMUDGE: '1' });
 
-  const sparseCheckoutPaths = sparseConfig
+  const declaredSparsePaths = sparseConfig
     ? buildSparseCheckoutPaths(platforms, sparseConfig)
+    : undefined;
+  const sparseCheckoutPaths = declaredSparsePaths
+    ? declaredSparsePaths
     : await buildRepositorySparseCheckoutPaths(libDir, platforms, sparse, vars, tempDir, onHeartbeat);
   if (sparseCheckoutPaths.length === 0) throw new Error('无法推导 Git sparse checkout 路径');
-  await runGit(['-C', libDir, 'sparse-checkout', 'init', '--no-cone'], tempDir, onProgress, onHeartbeat);
-  await runGit(['-C', libDir, 'sparse-checkout', 'set', '--no-cone', ...sparseCheckoutPaths], tempDir, onProgress, onHeartbeat);
+  logger.debug(
+    `[git-lightweight] sparse 选择完成: libDir=${libDir}, mode=cone, ` +
+      `entries=${sparseCheckoutPaths.join(',')}, source=${sparseConfig ? 'declared-sparse' : 'repository-layout'}`
+  );
+  // CodePac 使用 cone sparse。它会同时保留仓库根文件和所选目录各级祖先的直属文件，
+  // 这些文件包含 codepac-dep.json、CMake 配置等 action 与构建所需内容。
+  await runGit(['-C', libDir, 'sparse-checkout', 'init', '--cone'], tempDir, onProgress, onHeartbeat);
+  await runGit(['-C', libDir, 'sparse-checkout', 'set', '--cone', ...sparseCheckoutPaths], tempDir, onProgress, onHeartbeat);
 
   try {
     await checkoutGitCommit(libDir, commit, tempDir, onProgress, onHeartbeat);
@@ -77,21 +86,56 @@ export async function tryDownloadWithGit(
   }
 
   const expectedLfsPaths = new Map<string, string[]>();
-  const includePaths = sparseConfig
-    ? buildSparseGitLfsIncludePaths(platforms, sparseConfig)
-    : await buildGitLfsIncludePathsFromRepository(libDir, platforms, sparse, vars, tempDir, onHeartbeat);
-  expectedLfsPaths.set(libDir, sparseConfig
-    ? await buildGitLfsFilePathsForIncludes(libDir, includePaths, tempDir, onHeartbeat)
-    : includePaths);
-  if (includePaths.length > 0) await pullGitLfs(libDir, includePaths, tempDir, onProgress, onHeartbeat);
+  const repositoryLfsPaths = await listGitLfsFilePaths(libDir, tempDir, onHeartbeat);
+  // CodePac 对显式 sparse 只拉取声明目录及后代；没有显式 sparse 时会拉取全部
+  // LFS。轻量下载仍限制普通平台目录，但必须覆盖 cone 实际展示的根直属文件。
+  const expectedRepositoryLfsPaths = declaredSparsePaths
+    ? selectPathsInsideSelections(repositoryLfsPaths, declaredSparsePaths)
+    : selectPathsVisibleInCone(repositoryLfsPaths, sparseCheckoutPaths);
+  expectedLfsPaths.set(libDir, expectedRepositoryLfsPaths);
+  const repositoryLfsIncludes = declaredSparsePaths
+    ? expandGitLfsIncludeRoots(declaredSparsePaths)
+    : expectedRepositoryLfsPaths;
+  logger.debug(
+    `[git-lightweight] 主仓库 LFS 选择: repo=${libDir}, ` +
+      `mode=${declaredSparsePaths ? 'sparse' : 'cone-worktree'}, ` +
+      `selections=${repositoryLfsIncludes.join(',') || 'none'}, ` +
+      `expectedFiles=${expectedRepositoryLfsPaths.join(',') || 'none'}`
+  );
+  if (repositoryLfsIncludes.length > 0) {
+    await pullGitLfs(libDir, repositoryLfsIncludes, tempDir, onProgress, onHeartbeat);
+  }
 
   await runGit(['-C', libDir, 'submodule', 'update', '--init', '--recursive'], tempDir, onProgress, onHeartbeat, { GIT_LFS_SKIP_SMUDGE: '1' });
   const submodulePaths = await collectGitSubmodulePaths(libDir);
   for (const submodulePath of submodulePaths) {
+    const selection = resolveSubmoduleLfsSelection(submodulePath, declaredSparsePaths);
+    if (selection.mode === 'skip') {
+      logger.debug(
+        `[git-lightweight] submodule LFS 选择: repo=${libDir}, submodule=${submodulePath}, ` +
+          'mode=skip, reason=no-matched-sparse-selection'
+      );
+      continue;
+    }
     const submoduleDir = path.join(libDir, submodulePath);
     const paths = await listGitLfsFilePaths(submoduleDir, tempDir, onHeartbeat);
-    expectedLfsPaths.set(submoduleDir, paths);
-    if (paths.length > 0) await pullGitLfs(submoduleDir, paths, tempDir, onProgress, onHeartbeat);
+    const selectedPaths = selection.mode === 'all'
+      ? paths
+      : selectPathsInsideSelections(paths, selection.paths);
+    expectedLfsPaths.set(submoduleDir, selectedPaths);
+    logger.debug(
+      `[git-lightweight] submodule LFS 选择: repo=${libDir}, submodule=${submodulePath}, ` +
+        `mode=${selection.mode}, selections=${selection.mode === 'sparse' ? selection.paths.join(',') || 'none' : 'all'}, ` +
+        `expectedFiles=${selectedPaths.join(',') || 'none'}`
+    );
+    if (selection.mode === 'all') {
+      await pullAllGitLfs(submoduleDir, tempDir, onProgress, onHeartbeat);
+    } else {
+      const includePaths = expandGitLfsIncludeRoots(selection.paths);
+      if (includePaths.length > 0) {
+        await pullGitLfs(submoduleDir, includePaths, tempDir, onProgress, onHeartbeat);
+      }
+    }
   }
 
   await verifyGitDownloadResult({ libDir, platforms, sparse, vars, expectedLfsPaths });
@@ -103,17 +147,16 @@ export async function tryDownloadWithGit(
 
 function isCommitHash(commit: string): boolean { return /^[0-9a-f]{7,40}$/i.test(commit); }
 
-function buildSparseGitLfsIncludePaths(platforms: string[], sparseConfig: Record<string, unknown[]>): string[] {
-  return expandGitLfsIncludeRoots(buildSparseCheckoutPaths(platforms, sparseConfig));
-}
-
 function buildSparseCheckoutPaths(platforms: string[], sparseConfig: Record<string, unknown[]>): string[] {
   const includeRoots: string[] = [];
+  const rejected: string[] = [];
   const append = (items: unknown[], source: string): void => {
     for (const item of items) {
-      if (typeof item !== 'string') continue;
-      const normalized = normalizeGitPath(item);
-      if (!normalized) throw new Error(`sparse 路径不安全: ${source}=${item}`);
+      const normalized = normalizeCodepacSparsePath(item);
+      if (!normalized) {
+        rejected.push(`${source}=${String(item)}`);
+        continue;
+      }
       includeRoots.push(normalized);
     }
   };
@@ -123,6 +166,12 @@ function buildSparseCheckoutPaths(platforms: string[], sparseConfig: Record<stri
     if (Array.isArray(rawItems)) append(rawItems, platform);
     else append(getRequestedPlatformTargets(platform, sparseConfig), platform);
   }
+  if (rejected.length > 0) {
+    logger.warn(
+      `[git-lightweight] 忽略无效 sparse 路径: entries=${rejected.join(',')}, ` +
+        `accepted=${[...new Set(includeRoots)].join(',') || 'none'}, source=codepac-path-rule`
+    );
+  }
   return [...new Set(includeRoots)];
 }
 
@@ -131,13 +180,21 @@ async function buildRepositorySparseCheckoutPaths(
   vars: Record<string, string> | undefined, cwd: string, onHeartbeat?: (msg: string) => void,
 ): Promise<string[]> {
   const requestedTargets = new Set(collectRequestedPlatformTargets(platforms, sparse, vars));
-  const result = await runGit(['-C', libDir, 'ls-tree', '--name-only', 'HEAD'], cwd, undefined, onHeartbeat, undefined, false);
+  const result = await runGit(
+    ['-C', libDir, 'ls-tree', '-d', '--name-only', 'HEAD'],
+    cwd,
+    undefined,
+    onHeartbeat,
+    undefined,
+    false
+  );
   const entries = result.stdout.split(/\r?\n/).map(normalizeGitPath).filter((item): item is string => Boolean(item));
   if (!entries.some((entry) => isPlatformDir(entry) && requestedTargets.has(normalizePlatformValue(entry)))) {
     throw new Error('仓库顶层目录未包含请求平台');
   }
-  return entries.filter((entry) => !isPlatformDir(entry) || requestedTargets.has(normalizePlatformValue(entry)))
-    .flatMap((entry) => [entry, `${entry}/**`]);
+  return entries.filter(
+    (entry) => !isPlatformDir(entry) || requestedTargets.has(normalizePlatformValue(entry))
+  );
 }
 
 function getSparseItemsForPlatform(platform: string, sparseConfig: Record<string, unknown[]>): unknown[] | undefined {
@@ -148,6 +205,75 @@ function getSparseItemsForPlatform(platform: string, sparseConfig: Record<string
 
 function expandGitLfsIncludeRoots(paths: string[]): string[] {
   return [...new Set(paths.flatMap((item) => { const normalized = normalizeGitPath(item); return normalized ? [normalized, `${normalized}/**`] : []; }))];
+}
+
+function selectPathsInsideSelections(filePaths: string[], selections: string[]): string[] {
+  const normalizedSelections = [...new Set(
+    selections.map(normalizeGitPath).filter((item): item is string => Boolean(item))
+  )];
+  return [...new Set(filePaths.filter((filePath) => {
+    const normalized = normalizeGitPath(filePath);
+    if (!normalized) return false;
+    return normalizedSelections.some(
+      (selection) => normalized === selection || normalized.startsWith(`${selection}/`)
+    );
+  }))];
+}
+
+function selectPathsVisibleInCone(filePaths: string[], selections: string[]): string[] {
+  const normalizedSelections = [...new Set(
+    selections.map(normalizeGitPath).filter((item): item is string => Boolean(item))
+  )];
+  return [...new Set(filePaths.filter((filePath) => {
+    const normalized = normalizeGitPath(filePath);
+    if (!normalized) return false;
+    const directory = path.posix.dirname(normalized);
+    if (directory === '.') return true;
+    return normalizedSelections.some(
+      (selection) =>
+        normalized === selection ||
+        normalized.startsWith(`${selection}/`) ||
+        selection.startsWith(`${directory}/`)
+    );
+  }))];
+}
+
+type SubmoduleLfsSelection =
+  | { mode: 'skip' }
+  | { mode: 'all' }
+  | { mode: 'sparse'; paths: string[] };
+
+function resolveSubmoduleLfsSelection(
+  submodulePath: string,
+  declaredSparsePaths: string[] | undefined
+): SubmoduleLfsSelection {
+  const normalizedSubmodule = normalizeGitPath(submodulePath);
+  if (!normalizedSubmodule) return { mode: 'skip' };
+  if (!declaredSparsePaths) return { mode: 'all' };
+
+  const relativePaths: string[] = [];
+  for (const sparsePath of declaredSparsePaths) {
+    const normalizedSparse = normalizeGitPath(sparsePath);
+    if (!normalizedSparse) continue;
+    if (
+      normalizedSparse === normalizedSubmodule ||
+      normalizedSubmodule.startsWith(`${normalizedSparse}/`)
+    ) {
+      return { mode: 'all' };
+    }
+    if (normalizedSparse.startsWith(`${normalizedSubmodule}/`)) {
+      relativePaths.push(normalizedSparse.slice(normalizedSubmodule.length + 1));
+    }
+  }
+  const paths = [...new Set(relativePaths)];
+  return paths.length > 0 ? { mode: 'sparse', paths } : { mode: 'skip' };
+}
+
+/** 与 CodePac normalizeGitPath 保持相同的 sparse 条目字符边界。 */
+function normalizeCodepacSparsePath(value: unknown): string | null {
+  const normalized = normalizeGitPath(String(value));
+  if (!normalized || !/^[A-Za-z0-9._/@+-]+$/.test(normalized)) return null;
+  return normalized;
 }
 
 function normalizeGitPath(value: string): string | null {
@@ -163,25 +289,6 @@ function normalizeGitPath(value: string): string | null {
   return normalized;
 }
 
-async function buildGitLfsIncludePathsFromRepository(
-  libDir: string, platforms: string[], sparse: object | string | undefined,
-  vars: Record<string, string> | undefined, cwd: string, onHeartbeat?: (msg: string) => void,
-): Promise<string[]> {
-  const requestedTargets = new Set(collectRequestedPlatformTargets(platforms, sparse, vars));
-  const lfsPaths = await listGitLfsFilePaths(libDir, cwd, onHeartbeat);
-  return [...new Set(lfsPaths.filter((line) => {
-    const [topLevel] = line.split('/');
-    return !topLevel || !isPlatformDir(topLevel) || requestedTargets.has(normalizePlatformValue(topLevel));
-  }))];
-}
-
-async function buildGitLfsFilePathsForIncludes(libDir: string, includePaths: string[], cwd: string, onHeartbeat?: (msg: string) => void): Promise<string[]> {
-  const roots = [...new Set(includePaths.map((item) => normalizeGitPath(item.replace(/\/\*\*$/g, ''))).filter((item): item is string => Boolean(item)))];
-  if (roots.length === 0) return [];
-  const lfsPaths = await listGitLfsFilePaths(libDir, cwd, onHeartbeat);
-  return lfsPaths.filter((item) => roots.some((root) => item === root || item.startsWith(`${root}/`)));
-}
-
 async function listGitLfsFilePaths(repoDir: string, cwd: string, onHeartbeat?: (msg: string) => void): Promise<string[]> {
   const lines = await runGitLines(
     ['-C', repoDir, 'lfs', 'ls-files', '--all', '--name-only'],
@@ -194,6 +301,11 @@ async function listGitLfsFilePaths(repoDir: string, cwd: string, onHeartbeat?: (
 async function pullGitLfs(repoDir: string, includePaths: string[], cwd: string, onProgress?: (msg: string) => void, onHeartbeat?: (msg: string) => void): Promise<void> {
   logger.debug(`[git-lightweight] LFS 拉取: repo=${repoDir}, include=${includePaths.length}`);
   await runGit(['-C', repoDir, 'lfs', 'pull', '--include', includePaths.join(','), '--exclude', ''], cwd, onProgress, onHeartbeat);
+}
+
+async function pullAllGitLfs(repoDir: string, cwd: string, onProgress?: (msg: string) => void, onHeartbeat?: (msg: string) => void): Promise<void> {
+  logger.debug(`[git-lightweight] LFS 拉取: repo=${repoDir}, include=all`);
+  await runGit(['-C', repoDir, 'lfs', 'pull'], cwd, onProgress, onHeartbeat);
 }
 
 async function checkoutGitCommit(libDir: string, commit: string, cwd: string, onProgress?: (msg: string) => void, onHeartbeat?: (msg: string) => void): Promise<void> {
@@ -345,7 +457,10 @@ export function generateTempDirName(): string {
 
 export const lightweightDownloaderInternals = {
   buildSparseCheckoutPaths,
-  buildSparseGitLfsIncludePaths,
+  selectPathsInsideSelections,
+  selectPathsVisibleInCone,
+  resolveSubmoduleLfsSelection,
+  normalizeCodepacSparsePath,
   normalizeGitPath,
   isCommitHash,
   collectGitSubmodulePaths,

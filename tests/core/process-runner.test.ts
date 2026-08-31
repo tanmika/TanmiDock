@@ -134,6 +134,7 @@ describe('ProcessRunner', () => {
       cwd: process.cwd(),
       mode: 'argv',
       onProgress: () => { throw new Error('observer failed'); },
+      onStdoutChunk: () => { throw new Error('binary observer failed'); },
     });
     expect(result.exitCode).toBe(0);
     debug.mockRestore();

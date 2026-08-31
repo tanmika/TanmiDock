@@ -46,7 +46,9 @@ describe('GitLightweightDownloader', () => {
         await fs.mkdir(path.join(libDir, '.git', 'objects'), { recursive: true });
       }
       if (args.includes('ls-tree')) return success('macOS\ninclude\n');
-      if (args.includes('ls-files')) return success('macOS/bin/demo\n');
+      if (args.includes('ls-files')) {
+        return success('root.bin\nmacOS/bin/demo\nWin/ignored.bin\n');
+      }
       if (args.includes('rev-parse')) return success('abcdef1234567890\n');
       if (args.includes('log')) return success('commit message\n');
       return success();
@@ -60,8 +62,15 @@ describe('GitLightweightDownloader', () => {
 
     const commands = run.mock.calls.map(([request]) => (request as { args: string[] }).args);
     expect(commands.some((args) => args[0] === 'clone' && !args.includes('--filter=blob:none') && args.includes('--depth'))).toBe(true);
+    expect(commands.some((args) =>
+      args.includes('sparse-checkout') && args.includes('init') && args.includes('--cone')
+    )).toBe(true);
+    expect(commands.some((args) => args.includes('--no-cone'))).toBe(false);
     expect(commands.some((args) => args.includes('submodule') && args.includes('--recursive'))).toBe(true);
     expect(commands.some((args) => args.includes('lfs') && args.includes('pull'))).toBe(true);
+    const lfsPull = commands.find((args) => args.includes('lfs') && args.includes('pull'));
+    expect(lfsPull).toContain('root.bin,macOS/bin/demo');
+    expect(lfsPull).not.toContain('Win/ignored.bin');
     expect(progress.some((message) => message.includes('minisize 收尾完成'))).toBe(true);
     await fs.rm(root, { recursive: true, force: true });
   });
@@ -158,5 +167,61 @@ describe('GitLightweightDownloader', () => {
     expect(lightweightDownloaderInternals.normalizeGitPath('--unsafe-option')).toBeNull();
     expect(lightweightDownloaderInternals.isCommitHash('main')).toBe(false);
     await expect(tryDownloadWithGit({ url: 'x', commit: 'main', branch: 'main', platforms: ['macOS'] }, '/tmp', '/tmp/lib')).resolves.toBe(false);
+  });
+
+  it('按 CodePac 字符规则过滤 sparse 条目并保留合法条目', () => {
+    expect(lightweightDownloaderInternals.normalizeCodepacSparsePath('wasm/resources')).toBe('wasm/resources');
+    expect(lightweightDownloaderInternals.normalizeCodepacSparsePath('wasm resources')).toBeNull();
+    expect(lightweightDownloaderInternals.normalizeCodepacSparsePath('wasm/**')).toBeNull();
+
+    expect(lightweightDownloaderInternals.buildSparseCheckoutPaths(
+      ['wasm'],
+      { common: ['include', 'bad path', 123], wasm: ['wasm', '../outside'] }
+    )).toEqual(['include', '123', 'wasm']);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('source=codepac-path-rule'));
+  });
+
+  it('LFS 范围保持 CodePac 的显式 sparse 条目边界', () => {
+    expect(lightweightDownloaderInternals.selectPathsInsideSelections(
+      [
+        'root.bin',
+        'wasm/ancestor.bin',
+        'wasm/nested/payload.bin',
+        'wasm/sibling/payload.bin',
+      ],
+      ['wasm/nested']
+    )).toEqual(['wasm/nested/payload.bin']);
+  });
+
+  it('无显式 sparse 时核验 cone 展示的根文件和选中目录 LFS', () => {
+    expect(lightweightDownloaderInternals.selectPathsVisibleInCone(
+      [
+        'root.bin',
+        'wasm/ancestor.bin',
+        'wasm/deep/payload.bin',
+        'wasm/sibling/ignored.bin',
+        'macOS/ignored.bin',
+      ],
+      ['wasm/deep']
+    )).toEqual(['root.bin', 'wasm/ancestor.bin', 'wasm/deep/payload.bin']);
+  });
+
+  it('按 CodePac 规则选择 submodule 的全部、部分或跳过 LFS', () => {
+    expect(lightweightDownloaderInternals.resolveSubmoduleLfsSelection(
+      'deps/libA',
+      undefined
+    )).toEqual({ mode: 'all' });
+    expect(lightweightDownloaderInternals.resolveSubmoduleLfsSelection(
+      'deps/libA',
+      ['deps']
+    )).toEqual({ mode: 'all' });
+    expect(lightweightDownloaderInternals.resolveSubmoduleLfsSelection(
+      'deps/libA',
+      ['deps/libA/resources', 'deps/libA/models']
+    )).toEqual({ mode: 'sparse', paths: ['resources', 'models'] });
+    expect(lightweightDownloaderInternals.resolveSubmoduleLfsSelection(
+      'deps/libA',
+      ['wasm']
+    )).toEqual({ mode: 'skip' });
   });
 });

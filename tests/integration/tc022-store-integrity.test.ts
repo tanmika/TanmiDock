@@ -421,7 +421,7 @@ describe('TC-022: Store 完整性校验', () => {
       // 4. 运行 link
       await runCommand('link', { platform: ['macOS'], download: true, yes: true }, env, env.projectDir);
       expect(downloadSpy).toHaveBeenCalled();
-      expect(warnSpy).toHaveBeenCalledWith('zlib macOS 本地缓存不完整，已重新下载');
+      expect(warnSpy).toHaveBeenCalledWith('zlib macOS, _shared 本地缓存不完整，已重新下载');
 
       // 5. 验证：link 成功（项目目录下有平台符号链接或根符号链接）
       const linkPath = path.join(env.projectDir, '3rdparty', 'zlib');
@@ -1082,7 +1082,7 @@ describe('TC-022: Store 完整性校验', () => {
       ).rejects.toThrow();
 
       expect(downloadSpy).toHaveBeenCalled();
-      expect(errorSpy).toHaveBeenCalledWith('protobuf macOS 本地缓存不完整，自动重新下载失败');
+      expect(errorSpy).toHaveBeenCalledWith('protobuf macOS, _shared 本地缓存不完整，自动重新下载失败');
       expect(hintSpy).toHaveBeenCalledWith('可运行 td reset protobuf 后重试');
     });
 
@@ -1734,7 +1734,7 @@ describe('TC-022: Store 完整性校验', () => {
       await runCommand('link', { platform: ['macOS'], download: true, yes: true }, env, env.projectDir);
 
       expect(downloadSpy).toHaveBeenCalled();
-      expect(warnSpy).toHaveBeenCalledWith('libSharedOld macOS 本地缓存不完整，已重新下载');
+      expect(warnSpy).toHaveBeenCalledWith('libSharedOld _shared 本地缓存不完整，已重新下载');
       await expect(
         fs.access(path.join(env.storeDir, 'libSharedOld', commit, '_shared', 'stale-shared.txt'))
       ).rejects.toThrow();

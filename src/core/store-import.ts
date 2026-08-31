@@ -219,6 +219,8 @@ export class StoreImportService {
     const replaceShared = allowLegacyIntegrityUpgrade && sharedEntry !== undefined &&
       sharedTargetExists &&
       (sharedIsLegacy || requestedReplacementTargets.has(SHARED_PLATFORM));
+    const importMissingShared = requestedReplacementTargets.has(SHARED_PLATFORM) &&
+      !sharedTargetExists;
     if (deferredLegacyPlatforms.length > 0 || deferShared) {
       debug(
         `[store-import] 历史内容更新延期: lib=${options.libName}, commit=${options.commit}, ` +
@@ -230,9 +232,11 @@ export class StoreImportService {
     const needsReplacement = replacementPlatforms.length > 0 || replaceShared;
     let replacementPlan: PlannedStoreImport | undefined;
     if (needsReplacement) {
+      // 下载请求可能携带已经存在且健康的平台，以便取得同一提交的共享根内容。
+      // 替换规划只检查真正授权修改的平台；缺失平台由下方新增事务独立导入。
       replacementPlan = await this.planner.plan(
         options,
-        normalizedPlatforms,
+        replacementPlatforms,
         true,
         true,
         rootRepositoryMetadataMode
@@ -258,11 +262,8 @@ export class StoreImportService {
       platformsToImport.push(platform);
     }
 
-    if (replacementPlan) {
+    if (replacementPlan || importMissingShared) {
       let skippedPlatforms: string[] = [];
-      const importMissingShared = !replaceShared &&
-        requestedReplacementTargets.has(SHARED_PLATFORM) &&
-        !sharedTargetExists;
       if (platformsToImport.length > 0 || importMissingShared) {
         const additionPlan = await this.planner.plan(
           options,
@@ -306,12 +307,14 @@ export class StoreImportService {
           'action=retain-existing-until-additions-committed'
         );
       }
-      await this.replacementOperation.execute({
-        options,
-        plan: replacementPlan,
-        platforms: replacementPlatforms,
-        sharedPlatform: replaceShared ? SHARED_PLATFORM : undefined,
-      });
+      if (replacementPlan) {
+        await this.replacementOperation.execute({
+          options,
+          plan: replacementPlan,
+          platforms: replacementPlatforms,
+          sharedPlatform: replaceShared ? SHARED_PLATFORM : undefined,
+        });
+      }
       return {
         platformPaths: Object.fromEntries(
           normalizedPlatforms.map((platform) => [
