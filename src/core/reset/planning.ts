@@ -126,7 +126,10 @@ async function collectTargetsFromConfigs(
     projectRoot,
     configPath,
     platforms: options.platforms,
-    selection: options.selection,
+    selection: {
+      ...options.selection,
+      nestedActionSelection: 'all',
+    },
   });
   if (hasGraphErrors(graph)) {
     const messages = graph.diagnostics

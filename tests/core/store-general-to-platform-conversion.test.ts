@@ -13,6 +13,7 @@ import {
   writeGeneralWithNestedPlatform,
   expectNestedImportAbsent,
   seedLegacyEntry,
+  seedExcludedDependency,
   upgradeSeedToV2,
   createLibrarySnapshot,
 } from './store-import-test-fixture.js';
@@ -105,6 +106,7 @@ describe('StoreGeneralToPlatformConversion', () => {
   it('将 General 布局转换为具体平台，并在外层事务提交前保留旧共享备份', async () => {
     const context = await createContext();
     await seedLegacyEntry(context, 'general', 'old-general', { usedBy: [] });
+    const nested = await seedExcludedDependency(context);
     await upgradeSeedToV2(context, 'general');
     const oldDependencies = path.join(context.storePath, 'libA', 'commitA', '_shared', 'dependencies');
     await fs.mkdir(oldDependencies, { recursive: true });
@@ -168,6 +170,8 @@ describe('StoreGeneralToPlatformConversion', () => {
     expect(
       (await fs.readdir(path.join(context.storePath, 'libA', 'commitA'))).sort()
     ).toEqual(['_shared', 'macOS']);
+    expect((await fs.lstat(nested.linkPath)).isSymbolicLink()).toBe(true);
+    expect(await fs.realpath(nested.linkPath)).toBe(await fs.realpath(nested.targetPath));
   });
 
   it('Registry 快照回调失败时保持旧 General 登记完整不变', async () => {

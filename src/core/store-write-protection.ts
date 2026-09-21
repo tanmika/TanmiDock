@@ -68,6 +68,8 @@ export interface PrepareWritableDirectoriesOptions {
   dryRun?: boolean;
   /** 项目副本中是否保留来源目录的链接；可变缓存需要展开链接以隔离 Store。 */
   preserveMaterializedSymlinks?: boolean;
+  /** Store 中的可变目录来源缺失时，允许创建空的项目副本。 */
+  allowMissingStoreSource?: boolean;
 }
 
 export interface WritablePreparationResult {
@@ -126,6 +128,27 @@ async function resolveThroughExistingAncestor(targetPath: string): Promise<strin
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return resolvedTarget;
     throw err;
+  }
+}
+
+/** 将缺失目标的路径解析到最近实体祖先，用于判断悬空链接是否仍属于 Store。 */
+async function resolvePathForContainment(targetPath: string): Promise<string> {
+  const missingSegments: string[] = [];
+  let current = path.resolve(targetPath);
+  while (true) {
+    try {
+      const realCurrent = await fs.realpath(current);
+      return path.resolve(realCurrent, ...missingSegments.reverse());
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT' &&
+          (err as NodeJS.ErrnoException).code !== 'ENOTDIR') {
+        throw err;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return path.resolve(targetPath);
+      missingSegments.push(path.basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -393,9 +416,9 @@ async function readMaterializationMarker(
   }
 }
 
-function isSharedMaterializationSource(storePath: string, targetPath: string): boolean {
+async function isSharedMaterializationSource(storePath: string, targetPath: string): Promise<boolean> {
   const resolvedStorePath = path.resolve(storePath);
-  const resolvedTargetPath = path.resolve(targetPath);
+  const resolvedTargetPath = await resolvePathForContainment(targetPath);
   const comparableStorePath =
     process.platform === 'win32' ? resolvedStorePath.toLowerCase() : resolvedStorePath;
   const comparableTargetPath =
@@ -699,7 +722,8 @@ async function findStoreBackedLink(
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
       throw err;
     }
-    if (isPathInsideOrEqual(resolvedStorePath, sourcePath)) {
+    const containmentSourcePath = await resolvePathForContainment(sourcePath);
+    if (isPathInsideOrEqual(resolvedStorePath, containmentSourcePath)) {
       return { linkPath: current, sourcePath };
     }
   }
@@ -713,7 +737,8 @@ async function materializeStoreLink(
   reason: string,
   transaction: Transaction,
   markSharedRoot: boolean,
-  preserveSymlinks: boolean
+  preserveSymlinks: boolean,
+  allowMissingSource: boolean
 ): Promise<void> {
   const parentDir = path.dirname(linkPath);
   const baseName = path.basename(linkPath);
@@ -738,7 +763,27 @@ async function materializeStoreLink(
   info(`正在创建嵌套 action 项目副本: ${linkPath}`);
 
   try {
-    await copyDir(sourcePath, tempPath, { preserveSymlinks });
+    let sourceAvailable = true;
+    let materializationMode: 'copy' | 'empty-copy' = 'copy';
+    try {
+      // 跟随来源本身的符号链接，只有目标实体不存在时才进入空副本流程。
+      await fs.stat(sourcePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT' && allowMissingSource) {
+        sourceAvailable = false;
+        materializationMode = 'empty-copy';
+        await fs.mkdir(tempPath, { recursive: true });
+        debug(
+          `[store-write-guard] Store 来源缺失，创建空项目副本: transaction=${transaction.id}, ` +
+            `operation=${operationIndex}, link=${linkPath}, source=${sourcePath}, state=empty-copy`
+        );
+      } else {
+        throw err;
+      }
+    }
+    if (sourceAvailable) {
+      await copyDir(sourcePath, tempPath, { preserveSymlinks });
+    }
     if (markSharedRoot) {
       const marker: MaterializationMarker = {
         version: 1,
@@ -755,7 +800,8 @@ async function materializeStoreLink(
       );
     }
     debug(
-      `[store-write-guard] 物化复制完成: transaction=${transaction.id}, operation=${operationIndex}, source=${sourcePath}, temp=${tempPath}, state=copied`
+      `[store-write-guard] 物化准备完成: transaction=${transaction.id}, operation=${operationIndex}, ` +
+        `source=${sourcePath}, temp=${tempPath}, mode=${materializationMode}, state=ready`
     );
     const currentStat = await fs.lstat(linkPath);
     const currentSource = await resolveSymbolicLinkTarget(linkPath);
@@ -843,7 +889,7 @@ export async function prepareWritableDirectory(
   if (options.dryRun) {
     const storeBackedLink = await findStoreBackedLink(requested, projectRoot, resolvedStorePath);
     if (storeBackedLink) {
-      if (!isSharedMaterializationSource(resolvedStorePath, resolvedRequestedPath)) {
+      if (!(await isSharedMaterializationSource(resolvedStorePath, storeBackedLink.sourcePath))) {
         const message = `拒绝物化非共享子目录链接: reason=${options.reason}, link=${storeBackedLink.linkPath}, source=${storeBackedLink.sourcePath}`;
         error(`[store-write-guard] ${message}`);
         throw new Error(message);
@@ -866,7 +912,7 @@ export async function prepareWritableDirectory(
   while (true) {
     const storeBackedLink = await findStoreBackedLink(requested, projectRoot, resolvedStorePath);
     if (!storeBackedLink) break;
-    if (!isSharedMaterializationSource(resolvedStorePath, storeBackedLink.sourcePath)) {
+    if (!(await isSharedMaterializationSource(resolvedStorePath, storeBackedLink.sourcePath))) {
       const message = `拒绝物化非共享子目录链接: reason=${options.reason}, link=${storeBackedLink.linkPath}, source=${storeBackedLink.sourcePath}`;
       error(`[store-write-guard] ${message}`);
       throw new Error(message);
@@ -881,7 +927,9 @@ export async function prepareWritableDirectory(
       options.reason,
       options.transaction,
       isSharedRoot(resolvedStorePath, storeBackedLink.sourcePath),
-      options.preserveMaterializedSymlinks ?? true
+      options.preserveMaterializedSymlinks ?? true,
+      options.allowMissingStoreSource === true &&
+        PROJECT_MUTABLE_SHARED_DIRECTORIES.has(path.basename(storeBackedLink.linkPath))
     );
     materializedPaths.push(storeBackedLink.linkPath);
   }

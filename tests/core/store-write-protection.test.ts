@@ -157,6 +157,26 @@ describe('Store action write protection', () => {
     );
   });
 
+  it('keeps a dangling shared link rejected unless missing-source handling is explicitly enabled', async () => {
+    const sourcePath = path.join(storePath, 'libParent', 'parentCommit', '_shared', '.cache');
+    const linkPath = path.join(projectRoot, 'libParent', '.cache');
+    await fs.mkdir(path.dirname(sourcePath), { recursive: true });
+    await fs.mkdir(path.dirname(linkPath), { recursive: true });
+    await fs.symlink(sourcePath, linkPath, 'dir');
+    const tx = await Transaction.start(projectRoot, storePath);
+
+    await expect(
+      prepareWritableDirectory(linkPath, {
+        projectRoot,
+        storePath,
+        reason: 'test-dangling-shared-link',
+        transaction: tx,
+      })
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await fs.lstat(linkPath)).isSymbolicLink()).toBe(true);
+    await tx.rollback();
+  });
+
   it('refuses to overwrite an existing artifact owned by the same transaction', async () => {
     const { linkPath } = await createSharedDirectoryLink();
     const tx = await Transaction.start(projectRoot, storePath);

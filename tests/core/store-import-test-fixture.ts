@@ -564,6 +564,36 @@ async function seedLegacyEntry(
   });
 }
 
+async function seedExcludedDependency(
+  context: TestContext,
+  platform = '_shared',
+  libName = 'Lz4'
+): Promise<{ linkPath: string; targetPath: string; storeKey: string }> {
+  const commit = 'dc1bce25f43c2c888bd1133c3555b443559d523a';
+  const storeDirectory = path.join(context.storePath, libName, commit,
+    platform === 'general' ? '_shared' : platform);
+  const targetPath = path.join(storeDirectory, '.git');
+  await fs.mkdir(targetPath, { recursive: true });
+  await fs.writeFile(path.join(targetPath, 'commit_hash'), commit);
+  const storeKey = context.registry.getStoreKey(libName, commit, platform);
+  context.registry.stores.set(storeKey, {
+    libName,
+    commit,
+    platform,
+    branch: 'main',
+    url: 'https://example.test/nested.git',
+    ...await getDirectoryIntegrity(storeDirectory),
+    usedBy: ['project-a'],
+    createdAt: '2026-01-01T00:00:00.000Z',
+    lastAccess: '2026-01-01T00:00:00.000Z',
+  });
+  const linkPath = path.join(context.storePath, 'libA', 'commitA', '_shared',
+    'dependencies', 'Lz4', '.git');
+  await fs.mkdir(path.dirname(linkPath), { recursive: true });
+  await fs.symlink(targetPath, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+  return { linkPath, targetPath, storeKey };
+}
+
 async function upgradeSeedToV2(context: TestContext, platform: string): Promise<void> {
   const contentPath = path.join(
     context.storePath,
@@ -713,6 +743,7 @@ export {
   writeGeneralWithNestedPlatform,
   expectNestedImportAbsent,
   seedLegacyEntry,
+  seedExcludedDependency,
   upgradeSeedToV2,
   createLibrarySnapshot,
   createPromotedReplacement,

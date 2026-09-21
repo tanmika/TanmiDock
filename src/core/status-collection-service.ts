@@ -167,12 +167,36 @@ export class StatusCollectionService {
         `submodules=${selection.submodules === 'all' ? 'all' : selection.submodules.map((item) => item.relativePath).join(',') || 'none'}, ` +
         'module=ProjectDependencyGraph'
     );
-    const graph = await resolveProjectDependencyGraph({
+    const allActionsGraph = await resolveProjectDependencyGraph({
       projectRoot: normalizedPath,
       configPath,
       platforms: projectInfo?.platforms ?? [],
-      selection,
+      selection: {
+        ...selection,
+        nestedActionSelection: 'all',
+      },
     });
+    const graph = allActionsGraph.diagnostics.some(
+      (diagnostic) => diagnostic.code === 'dependency-path-conflict'
+    )
+      ? await resolveProjectDependencyGraph({
+          projectRoot: normalizedPath,
+          configPath,
+          platforms: projectInfo?.platforms ?? [],
+          selection: {
+            ...selection,
+            nestedActionSelection: 'codepac',
+          },
+        })
+      : allActionsGraph;
+    if (graph !== allActionsGraph) {
+      debug(
+        `[status-collection] 嵌套 action 选择回退: project=${normalizedPath}, ` +
+          `allNodes=${allActionsGraph.nodes.length}, allDiagnostics=${allActionsGraph.diagnostics.length}, ` +
+          `selectedNodes=${graph.nodes.length}, selectedDiagnostics=${graph.diagnostics.length}, ` +
+          `reason=dependency-path-conflict`
+      );
+    }
     debug(
       `[status-collection] 依赖图返回: project=${normalizedPath}, nodes=${graph.nodes.length}, ` +
         `submodules=${graph.submodules.length}, diagnostics=${graph.diagnostics.length}, ` +

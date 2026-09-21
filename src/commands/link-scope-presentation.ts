@@ -392,7 +392,7 @@ function renderDryRun(
       output(
         'info',
         `  [计划] ${event.libName} (${shortCommit(event.commit)}) - 更新完整性记录 ` +
-          `[${(event.platforms ?? []).join(', ')}]`,
+          `[${(event.platforms ?? []).join(', ')}]（启用下载时重新下载并替换对应缓存和共享内容，合并保留目录）`,
         manager
       ); return;
     case 'dependency': {

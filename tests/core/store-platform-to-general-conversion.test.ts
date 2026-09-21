@@ -13,6 +13,7 @@ import {
   writeGeneralWithNestedPlatform,
   expectNestedImportAbsent,
   seedLegacyEntry,
+  seedExcludedDependency,
   createLibrarySnapshot,
 } from './store-import-test-fixture.js';
 import type {
@@ -23,6 +24,8 @@ describe('StorePlatformToGeneralConversion', () => {
   it('将旧平台布局转换为 General，并在外层事务提交前保留备份', async () => {
     const context = await createContext();
     await seedLegacyEntry(context, 'macOS', 'old-platform', { usedBy: [] });
+    await seedLegacyEntry(context, '_shared', 'old-shared', { usedBy: [] });
+    const nested = await seedExcludedDependency(context);
     context.registry.libraries.set('libA:commitA', createLibrarySnapshot(1));
     await fs.writeFile(path.join(context.sourcePath, 'general.txt'), 'new-general');
 
@@ -34,6 +37,7 @@ describe('StorePlatformToGeneralConversion', () => {
         branch: 'main',
         url: 'https://example.test/libA.git',
         sourceKind: 'download',
+        excludeDeleteDirs: ['dependencies'],
       },
       []
     );
@@ -55,6 +59,8 @@ describe('StorePlatformToGeneralConversion', () => {
 
     await result.finalize();
     expect(await fs.readdir(path.join(context.storePath, 'libA', 'commitA'))).toEqual(['_shared']);
+    expect((await fs.lstat(nested.linkPath)).isSymbolicLink()).toBe(true);
+    expect(await fs.realpath(nested.linkPath)).toBe(await fs.realpath(nested.targetPath));
     await expect(
       fs.access(path.join(context.journalDir, 'layout-conversions'))
     ).rejects.toThrow();

@@ -160,6 +160,38 @@ describe('project dependency graph', () => {
     });
   });
 
+  it('skips nested actions that are outside the parent install selection', async () => {
+    const nestedDir = path.join(thirdPartyDir, 'parent');
+    await writeConfig(nestedDir, {
+      version: '1.0.0',
+      repos: { common: [repo('selected-parent')] },
+      actions: {
+        common: [
+          {
+            command: 'codepac install unrelated-child --configdir child --targetdir .',
+          },
+        ],
+      },
+    });
+    await writeConfig(path.join(nestedDir, 'child'), {
+      version: '1.0.0',
+      repos: { common: [repo('unrelated-child')] },
+    });
+
+    const result = await resolveDependencyAction({
+      projectRoot,
+      candidate: actionCandidate(
+        'codepac install selected-parent --configdir parent --targetdir generated'
+      ),
+      inheritedCodepacPlatforms: ['mac'],
+      inheritedLinkPlatforms: ['macOS'],
+    });
+
+    expect(result.status).toBe('resolved');
+    expect(result.nodes.map((node) => node.dependency.libName)).toEqual(['selected-parent']);
+    expect(result.actions).toEqual([]);
+  });
+
   it('把 action 下载参数传给节点，并由调用方显式传递给后代', async () => {
     const nestedDir = path.join(thirdPartyDir, 'download-flags');
     await writeConfig(nestedDir, {
@@ -376,6 +408,47 @@ describe('project dependency graph', () => {
         configPath: path.join(thirdPartyDir, 'request-b', 'codepac-dep.json'),
       }),
     ]);
+    expect(hasGraphErrors(graph)).toBe(true);
+  });
+
+  it('reports different commits requested for the same project dependency path', async () => {
+    const mainConfigPath = await writeConfig(thirdPartyDir, {
+      version: '1.0.0',
+      repos: { common: [] },
+      actions: {
+        common: [
+          { command: 'codepac install shared-lib --configdir request-a --targetdir generated' },
+          { command: 'codepac install shared-lib --configdir request-b --targetdir generated' },
+        ],
+      },
+    });
+    await writeConfig(path.join(thirdPartyDir, 'request-a'), {
+      version: '1.0.0',
+      repos: { common: [repo('shared-lib', 'commit-a')] },
+    });
+    await writeConfig(path.join(thirdPartyDir, 'request-b'), {
+      version: '1.0.0',
+      repos: { common: [repo('shared-lib', 'commit-b')] },
+    });
+
+    const graph = await resolveProjectDependencyGraph({
+      projectRoot,
+      configPath: mainConfigPath,
+      platforms: ['macOS'],
+      selection: { optionalConfigs: [], submodules: [] },
+    });
+
+    expect(graph.diagnostics).toEqual([
+      expect.objectContaining({
+        code: 'dependency-path-conflict',
+        severity: 'error',
+        message: expect.stringContaining('同一项目目录的依赖版本冲突'),
+      }),
+    ]);
+    expect(graph.diagnostics[0].message).toContain('commit-a');
+    expect(graph.diagnostics[0].message).toContain('commit-b');
+    expect(graph.diagnostics[0].message).toContain('request-a');
+    expect(graph.diagnostics[0].message).toContain('request-b');
     expect(hasGraphErrors(graph)).toBe(true);
   });
 

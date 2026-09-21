@@ -770,7 +770,22 @@ export class Transaction {
     }
 
     if (op.type === 'materialize' && op.source) {
-      const sourceRealPath = await fs.realpath(op.source);
+      let sourceRealPath: string;
+      try {
+        sourceRealPath = await fs.realpath(op.source);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT' &&
+            (err as NodeJS.ErrnoException).code !== 'ENOTDIR') {
+          throw err;
+        }
+        // 可变共享目录可能已经被 Store 清理，但事务仍需验证其逻辑路径
+        // 位于原 Store 内，避免用缺失来源绕过物理边界检查。
+        sourceRealPath = await resolveThroughExistingAncestor(op.source);
+        debug(
+          `[transaction] 物化来源缺失，使用现存祖先核对边界: transaction=${this.id}, ` +
+            `operation=${index}, source=${op.source}, resolvedAncestor=${sourceRealPath}`
+        );
+      }
       if (!isPathInside(this.log.storeRealRoot, sourceRealPath, false)) {
         throw new Error(`物化操作 ${index} 的来源越出 Store 物理范围: ${op.source}`);
       }

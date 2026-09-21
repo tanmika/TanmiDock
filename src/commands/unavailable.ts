@@ -66,7 +66,10 @@ async function collectProjectDependencyChoices(
     projectRoot,
     configPath,
     platforms: projectInfo?.platforms ?? [],
-    selection,
+    selection: {
+      ...selection,
+      nestedActionSelection: 'all',
+    },
   });
   const uniqueDependencies = new Map<string, ProjectDependencyChoice>();
   for (const node of graph.nodes) {

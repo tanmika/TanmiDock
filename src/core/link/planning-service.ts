@@ -70,6 +70,7 @@ function actionRequestKey(request: ResolveDependencyActionInput): string {
     inheritedDownloadOptions: request.inheritedDownloadOptions ?? {},
     ancestry: [...(request.ancestry ?? [])].sort(),
     skipActionNames: [...(request.skipActionNames ?? [])].sort(),
+    nestedActionSelection: request.nestedActionSelection ?? 'codepac',
   });
 }
 
@@ -91,6 +92,8 @@ function toScopePlan(scope: DependencyScopeResult): LinkScopePlan {
  * 完整项目预检和运行中 action 展开继续复用同一份依赖图规则。
  */
 export class LinkPlanningService {
+  private nestedActionSelection: 'codepac' | 'all' = 'codepac';
+
   private readonly scopePlans = new Map<
     string,
     CachedResolution<DependencyScopeResult>
@@ -108,14 +111,41 @@ export class LinkPlanningService {
       `platforms=${request.platforms.join(',')}, ` +
       `optional=${request.selection.optionalConfigs.join(',') || 'none'}`
     );
-    const graph = await resolveProjectDependencyGraph({
+    const allActionsGraph = await resolveProjectDependencyGraph({
       ...request,
+      selection: {
+        ...request.selection,
+        nestedActionSelection: 'all',
+      },
       recorder: this.createRecorder('initial'),
     });
+    let graph = allActionsGraph;
+    this.nestedActionSelection = 'all';
+    if (allActionsGraph.diagnostics.some(
+      (diagnostic) => diagnostic.code === 'dependency-path-conflict'
+    )) {
+      const codepacGraph = await resolveProjectDependencyGraph({
+        ...request,
+        selection: {
+          ...request.selection,
+          nestedActionSelection: 'codepac',
+        },
+        recorder: this.createRecorder('initial'),
+      });
+      graph = codepacGraph;
+      this.nestedActionSelection = 'codepac';
+      debug(
+        `[link-plan] 嵌套 action 选择回退: project=${request.projectRoot}, ` +
+          `allNodes=${allActionsGraph.nodes.length}, allDiagnostics=${allActionsGraph.diagnostics.length}, ` +
+          `codepacNodes=${codepacGraph.nodes.length}, codepacDiagnostics=${codepacGraph.diagnostics.length}, ` +
+          `reason=dependency-path-conflict`
+      );
+    }
     const requestConflicts = graph.diagnostics.filter(
       (diagnostic) =>
         diagnostic.severity === 'error' &&
-        diagnostic.code === 'dependency-request-conflict'
+        (diagnostic.code === 'dependency-request-conflict' ||
+          diagnostic.code === 'dependency-path-conflict')
     );
     const deferredDiagnostics = graph.diagnostics.filter(
       (diagnostic) => !requestConflicts.includes(diagnostic)
@@ -182,7 +212,11 @@ export class LinkPlanningService {
       `parentConfig=${request.candidate.parentConfigPath}, ` +
       `inheritedPlatforms=${request.inheritedLinkPlatforms.join(',')}`
     );
-    const key = actionRequestKey(request);
+    const effectiveRequest = {
+      ...request,
+      nestedActionSelection: request.nestedActionSelection ?? this.nestedActionSelection,
+    };
+    const key = actionRequestKey(effectiveRequest);
     const cached = this.actionPlans.get(key);
     const revisionState: RevisionState = cached
       ? await this.revisionsAreCurrent(cached.revisions, 'action')
@@ -195,7 +229,7 @@ export class LinkPlanningService {
       planSource = cached.source;
     } else {
       if (cached) this.actionPlans.delete(key);
-      result = await resolveDependencyAction(request, this.createRecorder('runtime'));
+      result = await resolveDependencyAction(effectiveRequest, this.createRecorder('runtime'));
       planSource = 'runtime';
     }
     debug(

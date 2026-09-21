@@ -11,6 +11,7 @@ import {
 import { debug, error } from '../utils/logger.js';
 import type { LibraryInfo, StoreEntry } from '../types/index.js';
 import {
+  GENERAL_PLATFORM,
   KNOWN_PLATFORM_VALUES,
   SHARED_PLATFORM,
 } from './platform.js';
@@ -71,38 +72,57 @@ export function isPathInside(root: string, target: string, allowEqual = true): b
   return !relative.startsWith('..') && !path.isAbsolute(relative);
 }
 
+export interface ExcludedDirectoryMergeContext {
+  previousRoot: string;
+  storeRoot: PhysicalStoreRoot;
+  registry: Pick<RegistryManager, 'getStore' | 'getStoreKey'>;
+  transactionId: string;
+}
+
+/** 根据物理目标逐层匹配登记项，同时支持带目录层级的库名及 General 的 _shared 布局。 */
+function findExcludedLinkStoreKey(
+  resolvedTarget: string,
+  context: ExcludedDirectoryMergeContext
+): string | undefined {
+  if (!isPathInside(context.storeRoot.physicalPath, resolvedTarget, false)) return;
+  const segments = path.relative(context.storeRoot.physicalPath, resolvedTarget).split(path.sep);
+  for (let platformIndex = 2; platformIndex < segments.length; platformIndex++) {
+    const directory = segments[platformIndex];
+    const platforms = directory === SHARED_PLATFORM
+      ? [SHARED_PLATFORM, GENERAL_PLATFORM]
+      : KNOWN_IMPORT_PLATFORMS.has(directory) ? [directory] : [];
+    const nativeLibName = segments.slice(0, platformIndex - 1).join(path.sep);
+    const libNames = [...new Set([nativeLibName, segments.slice(0, platformIndex - 1).join('/')])];
+    const commit = segments[platformIndex - 1];
+    for (const platform of platforms) {
+      for (const libName of libNames) {
+        const key = context.registry.getStoreKey(libName, commit, platform);
+        const entry = context.registry.getStore(key);
+        if (entry?.libName === libName && entry.commit === commit && entry.platform === platform) {
+          return key;
+        }
+      }
+    }
+  }
+}
+
 /** 将旧目录中未被新来源覆盖的内容合并到新目录，保持 CodePac exclude_delete_dir 语义。 */
 export async function mergeExcludedDirectory(
   previousPath: string,
   nextPath: string,
-  previousRoot: string
+  context: ExcludedDirectoryMergeContext
 ): Promise<void> {
-  const previousStat = await fs.lstat(previousPath);
-  if (previousStat.isSymbolicLink()) {
-    const resolved = await fs.realpath(previousPath);
-    if (!isPathInside(previousRoot, resolved, false)) {
-      throw new Error(`exclude_delete_dir 符号链接越出 Store shared 目录: ${previousPath}`);
-    }
-    try {
-      await fs.lstat(nextPath);
+  const logContext = `transaction=${context.transactionId}, state=staging, source=${previousPath}, ` +
+    `destination=${nextPath}, previousRoot=${context.previousRoot}, store=${context.storeRoot.physicalPath}`;
+  let previousStat: Awaited<ReturnType<typeof fs.lstat>>;
+  try {
+    previousStat = await fs.lstat(previousPath);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      debug(`[store-excluded-merge] 保留来源不存在: ${logContext}, output=source-missing`);
       return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    await fs.mkdir(path.dirname(nextPath), { recursive: true });
-    await fs.cp(previousPath, nextPath, { recursive: true, dereference: false });
-    return;
-  }
-  if (!previousStat.isDirectory()) {
-    try {
-      await fs.lstat(nextPath);
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-    await fs.mkdir(path.dirname(nextPath), { recursive: true });
-    await fs.cp(previousPath, nextPath, { recursive: true, dereference: false });
-    return;
+    throw cause;
   }
   let nextStat: Awaited<ReturnType<typeof fs.lstat>> | undefined;
   try {
@@ -110,13 +130,61 @@ export async function mergeExcludedDirectory(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  if (nextStat && (!nextStat.isDirectory() || nextStat.isSymbolicLink())) return;
+  if (nextStat && (!previousStat.isDirectory() || !nextStat.isDirectory() || nextStat.isSymbolicLink())) {
+    debug(`[store-excluded-merge] 使用新来源条目: ${logContext}, output=new-source-kept`);
+    return;
+  }
+  if (previousStat.isSymbolicLink()) {
+    let linkTarget: string | undefined;
+    let resolvedTarget: string | undefined;
+    let storeKey: string | undefined;
+    try {
+      linkTarget = await fs.readlink(previousPath);
+      debug(`[store-excluded-merge] 核对保留链接: ${logContext}, inputTarget=${linkTarget}, action=resolve-and-check-registry`);
+      resolvedTarget = await fs.realpath(previousPath);
+      const insidePreviousRoot = isPathInside(context.previousRoot, resolvedTarget, false);
+      if (!insidePreviousRoot) {
+        storeKey = findExcludedLinkStoreKey(resolvedTarget, context);
+        if (!storeKey) {
+          throw new Error(`exclude_delete_dir 符号链接越出 Store shared 目录且目标未匹配受管理 Store: ${previousPath}`);
+        }
+      }
+      const targetStat = await fs.stat(resolvedTarget);
+      const preservedTarget = insidePreviousRoot
+        ? path.resolve(path.dirname(previousPath), linkTarget)
+        : resolvedTarget;
+      await fs.mkdir(path.dirname(nextPath), { recursive: true });
+      // 父库内部保留原目标关系以跟随新内容；跨库链接使用核验后的物理目标。
+      await fs.symlink(preservedTarget, nextPath, targetStat.isDirectory()
+        ? process.platform === 'win32' ? 'junction' : 'dir'
+        : 'file');
+      debug(
+        `[store-excluded-merge] 保留链接完成: ${logContext}, inputTarget=${linkTarget}, ` +
+        `resolvedTarget=${resolvedTarget}, registryKey=${storeKey ?? 'same-shared'}, ` +
+        `outputTarget=${preservedTarget}, output=symlink-preserved`
+      );
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      error(
+        `[store-excluded-merge] 保留链接失败: ${logContext}, inputTarget=${linkTarget ?? 'unknown'}, ` +
+        `resolvedTarget=${resolvedTarget ?? 'unknown'}, registryKey=${storeKey ?? 'none'}, ` +
+        `code=${(cause as NodeJS.ErrnoException).code ?? 'unknown'}, message=${message}, action=rollback`
+      );
+      throw new Error(`exclude_delete_dir 链接保留失败: ${previousPath}: ${message}`, { cause });
+    }
+    return;
+  }
+  if (!previousStat.isDirectory()) {
+    await fs.mkdir(path.dirname(nextPath), { recursive: true });
+    await fs.cp(previousPath, nextPath, { recursive: true, dereference: false });
+    return;
+  }
   if (!nextStat) await fs.mkdir(nextPath, { recursive: true });
   for (const entry of await fs.readdir(previousPath)) {
     await mergeExcludedDirectory(
       path.join(previousPath, entry),
       path.join(nextPath, entry),
-      previousRoot
+      context
     );
   }
 }

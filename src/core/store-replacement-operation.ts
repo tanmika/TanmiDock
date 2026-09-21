@@ -148,6 +148,7 @@ export class StoreReplacementOperation {
     );
 
     try {
+      const storeRoot = await resolvePhysicalStoreRoot(this.storePath);
       await fs.mkdir(stagingRoot, { recursive: true });
       for (let index = 0; index < selected.length; index++) {
         const target = journalTargets[index];
@@ -170,15 +171,16 @@ export class StoreReplacementOperation {
             }
             const oldPath = path.join(target.targetPath, normalized);
             const newPath = path.join(target.stagingPath, normalized);
-            try {
-              await mergeExcludedDirectory(oldPath, newPath, await fs.realpath(target.targetPath));
-              debug(
-                `[store-replacement] 保留排除目录: transaction=${id}, lib=${options.libName}, ` +
-                `commit=${options.commit}, directory=${relativePath}, source=${oldPath}, target=${newPath}`
-              );
-            } catch (err) {
-              if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-            }
+            await mergeExcludedDirectory(oldPath, newPath, {
+              previousRoot: await fs.realpath(target.targetPath),
+              storeRoot,
+              registry: this.registry,
+              transactionId: id,
+            });
+            debug(
+              `[store-replacement] 保留排除目录: transaction=${id}, lib=${options.libName}, ` +
+              `commit=${options.commit}, directory=${relativePath}, source=${oldPath}, target=${newPath}`
+            );
           }
         }
         const integrity = await getDirectoryIntegrity(target.stagingPath);

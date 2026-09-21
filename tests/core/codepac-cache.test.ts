@@ -81,6 +81,62 @@ describe('CodePac cache synchronization', () => {
     await tx.commit();
   });
 
+  it('converts a dangling Store cache link into an empty project directory before syncing', async () => {
+    const storeCacheDir = path.join(
+      storePath,
+      'libImageCodec',
+      'commit',
+      '_shared',
+      '.cache'
+    );
+    const projectCacheDir = path.join(path.dirname(configPath), '.cache');
+    await fs.mkdir(path.dirname(storeCacheDir), { recursive: true });
+    await fs.symlink(storeCacheDir, projectCacheDir, 'dir');
+    const tx = await Transaction.start(projectRoot, storePath);
+
+    const result = await syncCodepacCache(configPath, syncOptions(tx));
+
+    expect(result.status).toBe('written');
+    expect((await fs.lstat(projectCacheDir)).isDirectory()).toBe(true);
+    expect((await fs.lstat(projectCacheDir)).isSymbolicLink()).toBe(false);
+    await expect(fs.readFile(result.cachePath, 'utf-8')).resolves.toBe('{"version":"current"}');
+    await expect(fs.access(storeCacheDir)).rejects.toThrow();
+    await tx.commit();
+  });
+
+  it('restores a dangling Store cache link when the surrounding transaction rolls back', async () => {
+    const storeCacheDir = path.join(storePath, 'libImageCodec', 'commit', '_shared', '.cache');
+    const projectCacheDir = path.join(path.dirname(configPath), '.cache');
+    await fs.mkdir(path.dirname(storeCacheDir), { recursive: true });
+    await fs.symlink(storeCacheDir, projectCacheDir, 'dir');
+    const tx = await Transaction.start(projectRoot, storePath);
+
+    await syncCodepacCache(configPath, syncOptions(tx));
+    await expect(tx.rollback()).resolves.toEqual([]);
+
+    expect((await fs.lstat(projectCacheDir)).isSymbolicLink()).toBe(true);
+    await expect(fs.realpath(projectCacheDir)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.readlink(projectCacheDir)).resolves.toBe(storeCacheDir);
+  });
+
+  it('treats a broken Store cache source link as missing at the source boundary', async () => {
+    const sharedDir = path.join(storePath, 'libImageCodec', 'commit', '_shared');
+    const storeCacheDir = path.join(sharedDir, '.cache');
+    const missingCacheTarget = path.join(sharedDir, 'removed-cache');
+    const projectCacheDir = path.join(path.dirname(configPath), '.cache');
+    await fs.mkdir(sharedDir, { recursive: true });
+    await fs.symlink(missingCacheTarget, storeCacheDir, 'dir');
+    await fs.symlink(storeCacheDir, projectCacheDir, 'dir');
+    const tx = await Transaction.start(projectRoot, storePath);
+
+    await expect(syncCodepacCache(configPath, syncOptions(tx))).resolves.toMatchObject({
+      status: 'written',
+    });
+    expect((await fs.lstat(projectCacheDir)).isDirectory()).toBe(true);
+    expect((await fs.lstat(projectCacheDir)).isSymbolicLink()).toBe(false);
+    await tx.commit();
+  });
+
   it('restores an existing cache file link when the link transaction rolls back', async () => {
     const storeCacheFile = path.join(
       storePath,

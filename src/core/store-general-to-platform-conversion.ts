@@ -157,20 +157,16 @@ export class StoreGeneralToPlatformConversion {
               if (!normalized || normalized === '.' || normalized === '..' || path.isAbsolute(normalized) || normalized.startsWith(`..${path.sep}`)) {
                 throw new Error(`exclude_delete_dir 包含非法相对目录: lib=${options.libName}, directory=${relativePath}`);
               }
-              try {
-                await mergeExcludedDirectory(
-                  path.join(started.oldSharedPath, normalized),
-                  path.join(target.stagingPath, normalized),
-                  previousRoot
-                );
-                debug(
-                  `[store-platform-layout-conversion] 保留排除目录: transaction=${started.id}, ` +
-                    `direction=general-to-platform, directory=${relativePath}, ` +
-                    `source=${path.join(started.oldSharedPath, normalized)}, target=${path.join(target.stagingPath, normalized)}`
-                );
-              } catch (error) {
-                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-              }
+              await mergeExcludedDirectory(
+                path.join(started.oldSharedPath, normalized),
+                path.join(target.stagingPath, normalized),
+                { previousRoot, storeRoot: root, registry: this.registry, transactionId: started.id }
+              );
+              debug(
+                `[store-platform-layout-conversion] 保留排除目录: transaction=${started.id}, ` +
+                  `direction=general-to-platform, directory=${relativePath}, ` +
+                  `source=${path.join(started.oldSharedPath, normalized)}, target=${path.join(target.stagingPath, normalized)}`
+              );
             }
           }
         } else {

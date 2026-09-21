@@ -174,7 +174,7 @@ describe('link 单作用域命令展示适配器', () => {
 
     expect(logger.info).toHaveBeenCalledWith('[dry-run] 以下操作将被执行:');
     expect(logger.info).toHaveBeenCalledWith(
-      '  [计划] libLegacy (abcdef1) - 更新完整性记录 [macOS]'
+      '  [计划] libLegacy (abcdef1) - 更新完整性记录 [macOS]（启用下载时重新下载并替换对应缓存和共享内容，合并保留目录）'
     );
     expect(logger.warn).toHaveBeenCalledWith(
       '  [缺失] libMissing (1234567) - 需要下载'

@@ -95,6 +95,7 @@ export async function syncCodepacCache(
       transaction: options.transaction,
       dryRun: options.dryRun,
       preserveMaterializedSymlinks: false,
+      allowMissingStoreSource: true,
     });
     debug(
       `[link-cache] 目录准备完成: reason=${options.reason}, cacheDir=${cacheDir}, status=${directoryPreparation.status}, materialized=${directoryPreparation.materializedPaths.join(',') || 'none'}`

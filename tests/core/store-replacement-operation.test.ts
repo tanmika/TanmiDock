@@ -12,6 +12,7 @@ import {
   createContext,
   writePlatform,
   seedLegacyEntry,
+  seedExcludedDependency,
   upgradeSeedToV2,
   createLibrarySnapshot,
   createPromotedReplacement,
@@ -21,6 +22,97 @@ import type {
 } from './store-import-test-fixture.js';
 
 describe('StoreReplacementOperation', () => {
+  it.each(['direct', 'store-alias'])('平台缓存替换保留嵌套依赖 .git 链接（%s）', async (storeMode) => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-platform');
+    await seedLegacyEntry(context, '_shared', 'old-shared');
+    const nested = await seedExcludedDependency(context);
+    const nestedEntry = structuredClone(context.registry.stores.get(nested.storeKey));
+    const nestedIntegrity = await getDirectoryIntegrity(path.dirname(nested.targetPath));
+    await writePlatform(context.sourcePath, 'new-platform');
+    await fs.writeFile(path.join(context.sourcePath, 'common.txt'), 'new-shared');
+    if (storeMode === 'store-alias') {
+      const aliasPath = path.join(context.root, 'store-alias');
+      await fs.symlink(context.storePath, aliasPath, process.platform === 'win32' ? 'junction' : 'dir');
+      context.service = new StoreImportService(context.registry as unknown as RegistryManager, aliasPath, {
+        journalDir: context.journalDir,
+      });
+    }
+
+    await context.service.importLibrary({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      platforms: ['macOS'],
+      sourceKind: 'download',
+      excludeDeleteDirs: ['dependencies'],
+    });
+
+    expect((await fs.lstat(nested.linkPath)).isSymbolicLink()).toBe(true);
+    expect(await fs.realpath(nested.linkPath)).toBe(await fs.realpath(nested.targetPath));
+    expect(await getDirectoryIntegrity(path.dirname(nested.targetPath))).toEqual(nestedIntegrity);
+    expect(context.registry.stores.get(nested.storeKey)).toEqual(nestedEntry);
+    expect(context.registry.stores.get('libA:commitA:_shared')).toMatchObject({
+      ...await getDirectoryIntegrity(path.join(context.storePath, 'libA', 'commitA', '_shared')),
+      integrityVersion: 2,
+    });
+    await expect(fs.readFile(path.join(context.storePath, 'libA', 'commitA', 'macOS', 'lib.a'), 'utf8'))
+      .resolves.toBe('new-platform');
+    expect((await fs.readdir(path.join(context.storePath, 'libA', 'commitA'))).sort())
+      .toEqual(['_shared', 'macOS']);
+  });
+
+  it('跨库链接合并后 Registry 提交失败时恢复完整旧目录和登记', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'general', 'old-shared');
+    const nested = await seedExcludedDependency(context);
+    await upgradeSeedToV2(context, 'general');
+    const oldEntries = structuredClone([...context.registry.stores]);
+    const sharedPath = path.join(context.storePath, 'libA', 'commitA', '_shared');
+    const oldIntegrity = await getDirectoryIntegrity(sharedPath);
+    const oldLink = await fs.readlink(nested.linkPath);
+    await fs.writeFile(path.join(context.sourcePath, 'new.txt'), 'new-content');
+    context.registry.failMerges = 1;
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'download',
+      excludeDeleteDirs: ['dependencies'],
+      replaceIntegrityTargets: ['general'],
+    })).rejects.toThrow('simulated registry failure');
+
+    expect(await getDirectoryIntegrity(sharedPath)).toEqual(oldIntegrity);
+    expect([...context.registry.stores]).toEqual(oldEntries);
+    expect(await fs.readlink(nested.linkPath)).toBe(oldLink);
+    expect(await fs.realpath(nested.linkPath)).toBe(await fs.realpath(nested.targetPath));
+  });
+
+  it('保留目录中的失效链接使替换事务恢复旧状态', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'general', 'old-shared');
+    const nested = await seedExcludedDependency(context);
+    await fs.rename(nested.targetPath, `${nested.targetPath}-moved`);
+    await upgradeSeedToV2(context, 'general');
+    const sharedPath = path.join(context.storePath, 'libA', 'commitA', '_shared');
+    const oldIntegrity = await getDirectoryIntegrity(sharedPath);
+    const oldEntry = structuredClone(context.registry.stores.get('libA:commitA:general'));
+    await fs.writeFile(path.join(context.sourcePath, 'new.txt'), 'new-content');
+
+    await expect(context.service.importGeneral({
+      libDir: context.sourcePath,
+      libName: 'libA',
+      commit: 'commitA',
+      sourceKind: 'download',
+      excludeDeleteDirs: ['dependencies'],
+      replaceIntegrityTargets: ['general'],
+    })).rejects.toThrow('exclude_delete_dir 链接保留失败');
+
+    expect(await getDirectoryIntegrity(sharedPath)).toEqual(oldIntegrity);
+    expect(context.registry.stores.get('libA:commitA:general')).toEqual(oldEntry);
+  });
+
   it('shared 替换时保留缺失的 exclude_delete_dir，并更新其他内容', async () => {
     const context = await createContext();
     await seedLegacyEntry(context, 'general', 'old-shared');

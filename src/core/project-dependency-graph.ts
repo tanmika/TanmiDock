@@ -30,7 +30,8 @@ export type DependencyDiagnosticCode =
   | 'action-invalid'
   | 'action-config-missing'
   | 'action-cycle'
-  | 'dependency-request-conflict';
+  | 'dependency-request-conflict'
+  | 'dependency-path-conflict';
 
 export interface DependencyDiagnostic {
   code: DependencyDiagnosticCode;
@@ -77,6 +78,8 @@ export interface ProjectDependencySelection {
   optionalConfigs: string[];
   submodules: 'all' | ProjectSubmoduleSelection[];
   skipActionNames?: string[];
+  /** reset、status 等历史目标发现需要遍历所有嵌套 action；link 计划服务会按冲突结果选择规则。 */
+  nestedActionSelection?: 'codepac' | 'all';
 }
 
 export interface ResolveProjectGraphInput {
@@ -161,6 +164,7 @@ export interface ResolveDependencyActionInput {
   inheritedDownloadOptions?: Partial<ActionDownloadOptions>;
   ancestry?: ReadonlySet<string>;
   skipActionNames?: ReadonlySet<string>;
+  nestedActionSelection?: 'codepac' | 'all';
 }
 
 export interface DependencyActionResult {
@@ -217,8 +221,28 @@ interface TrackedDependencyRequest {
  */
 export class DependencyRequestTracker {
   private readonly requests = new Map<string, TrackedDependencyRequest>();
+  private readonly targetRequests = new Map<string, ProjectDependencyNode>();
 
   register(node: ProjectDependencyNode): DependencyDiagnostic | undefined {
+    const targetPath = path.resolve(node.targetDir, node.dependency.libName);
+    const existingTarget = this.targetRequests.get(targetPath);
+    if (existingTarget && existingTarget.dependency.commit !== node.dependency.commit) {
+      return {
+        code: 'dependency-path-conflict',
+        severity: 'error',
+        message:
+          `同一项目目录的依赖版本冲突，链接已中断: ` +
+          `lib=${node.dependency.libName}, target=${targetPath}, ` +
+          `first=${existingTarget.dependency.libName}@${existingTarget.dependency.commit} ` +
+          `(config=${existingTarget.configPath}, scope=${existingTarget.scope ?? 'main'}, source=${existingTarget.source}), ` +
+          `current=${node.dependency.libName}@${node.dependency.commit} ` +
+          `(config=${node.configPath}, scope=${node.scope ?? 'main'}, source=${node.source})`,
+        configPath: node.configPath,
+        scope: node.scope,
+      };
+    }
+    if (!existingTarget) this.targetRequests.set(targetPath, node);
+
     const storeIdentity = JSON.stringify([
       node.dependency.libName,
       node.dependency.commit,
@@ -330,7 +354,12 @@ function appendNode(
     )
   ) {
     diagnostics.push(conflict);
-    logDiagnostic('store-request-conflict', conflict);
+    logDiagnostic(
+      conflict.code === 'dependency-path-conflict'
+        ? 'dependency-path-conflict'
+        : 'store-request-conflict',
+      conflict
+    );
   }
 
   const identity = nodeIdentity(node);
@@ -381,6 +410,15 @@ function appendNode(
       disableSparse: (existing.effectiveDownloadOptions?.disableSparse ?? false) || (node.effectiveDownloadOptions?.disableSparse ?? false),
     },
   });
+}
+
+/**
+ * CodePac 在递归 action 中使用父命令的 installRepos 对子命令文本做筛选。
+ * 这里保持相同的选择边界，避免父 action 只选择一个库时误执行其它库的子 action。
+ */
+function isNestedActionSelected(action: ActionConfig, libraries: string[]): boolean {
+  if (libraries.length === 0) return true;
+  return libraries.some((library) => action.command.includes(library));
 }
 
 function createNode(params: {
@@ -730,22 +768,36 @@ async function resolveDependencyActionInternal(
       downloadOptions: plan.effectiveDownloadOptions,
     })
   );
-  const actions = plan.parsed.disableAction
+  const selectedActions = plan.parsed.disableAction
     ? []
-    : nested.nestedActions.map((action) => ({
-        action,
-        parentConfigPath: plan.nestedConfigPath,
-        parentTargetDir: plan.nestedTargetDir,
-        source: 'nested' as const,
-        scope: candidate.scope,
-      }));
+    : nested.nestedActions.filter((action) => {
+        const selected =
+          input.nestedActionSelection === 'all' ||
+          isNestedActionSelected(action, plan.libraries);
+        if (!selected) {
+          debug(
+            `[dependency-graph] 嵌套 action 跳过: parentConfig=${plan.nestedConfigPath}, ` +
+              `parentAction=${plan.actionName ?? 'unnamed'}, parentLibraries=${plan.libraries.join(',')}, ` +
+              `childCommand=${action.command}, reason=parent-install-selection`
+          );
+        }
+        return selected;
+      });
+  const actions = selectedActions.map((action) => ({
+    action,
+    parentConfigPath: plan.nestedConfigPath,
+    parentTargetDir: plan.nestedTargetDir,
+    source: 'nested' as const,
+    scope: candidate.scope,
+  }));
 
   debug(
     `[dependency-graph] action 展开完成: name=${plan.actionName ?? 'unnamed'}, ` +
       `config=${plan.nestedConfigPath}, target=${plan.nestedTargetDir}, ` +
       `codepacPlatforms=${plan.effectiveCodepacPlatforms.join(',') || 'all'}, ` +
       `linkPlatforms=${effectiveLinkPlatforms.join(',') || 'all'}, ` +
-      `nodes=${nodes.length}, actions=${actions.length}, disableAction=${plan.parsed.disableAction}`
+      `nodes=${nodes.length}, actions=${actions.length}, nestedActions=${nested.nestedActions.length}, ` +
+      `disableAction=${plan.parsed.disableAction}`
   );
   return {
     status: 'resolved',
@@ -806,6 +858,7 @@ async function expandActions(params: {
   vars: Record<string, string>;
   downloadOptions?: Partial<ActionDownloadOptions>;
   skipActionNames: ReadonlySet<string>;
+  nestedActionSelection: 'codepac' | 'all';
   ancestry?: ReadonlySet<string>;
   nodes: Map<string, ProjectDependencyNode>;
   requests: DependencyRequestTracker;
@@ -822,6 +875,7 @@ async function expandActions(params: {
       inheritedDownloadOptions: params.downloadOptions,
       ancestry: params.ancestry,
       skipActionNames: params.skipActionNames,
+      nestedActionSelection: params.nestedActionSelection,
     };
     const result = await resolveDependencyAction(request, params.recorder);
     params.diagnostics.push(...result.diagnostics);
@@ -892,6 +946,7 @@ export async function resolveProjectDependencyGraph(
     linkPlatforms,
     vars: mainScope.vars,
     skipActionNames,
+    nestedActionSelection: input.selection.nestedActionSelection ?? 'all',
     nodes,
     requests,
     diagnostics,
@@ -947,6 +1002,7 @@ export async function resolveProjectDependencyGraph(
       linkPlatforms,
       vars: scope.vars,
       skipActionNames,
+      nestedActionSelection: input.selection.nestedActionSelection ?? 'all',
       nodes,
       requests,
       diagnostics,
