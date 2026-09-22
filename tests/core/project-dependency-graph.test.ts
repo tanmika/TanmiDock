@@ -411,7 +411,7 @@ describe('project dependency graph', () => {
     expect(hasGraphErrors(graph)).toBe(true);
   });
 
-  it('reports different commits requested for the same project dependency path', async () => {
+  it('keeps the last commit requested for the same project dependency path', async () => {
     const mainConfigPath = await writeConfig(thirdPartyDir, {
       version: '1.0.0',
       repos: { common: [] },
@@ -438,18 +438,22 @@ describe('project dependency graph', () => {
       selection: { optionalConfigs: [], submodules: [] },
     });
 
+    expect(graph.nodes).toHaveLength(1);
+    expect(graph.nodes[0].dependency.commit).toBe('commit-b');
     expect(graph.diagnostics).toEqual([
       expect.objectContaining({
         code: 'dependency-path-conflict',
-        severity: 'error',
-        message: expect.stringContaining('同一项目目录的依赖版本冲突'),
+        severity: 'warning',
+        message: expect.stringContaining('同一项目目录的依赖版本将被后续 action 覆盖'),
+        previousCommit: 'commit-a',
+        currentCommit: 'commit-b',
       }),
     ]);
     expect(graph.diagnostics[0].message).toContain('commit-a');
     expect(graph.diagnostics[0].message).toContain('commit-b');
     expect(graph.diagnostics[0].message).toContain('request-a');
     expect(graph.diagnostics[0].message).toContain('request-b');
-    expect(hasGraphErrors(graph)).toBe(true);
+    expect(hasGraphErrors(graph)).toBe(false);
   });
 
   it('reports conflicting sparse requests when variables are identical', async () => {

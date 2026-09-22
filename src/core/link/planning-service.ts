@@ -122,7 +122,9 @@ export class LinkPlanningService {
     let graph = allActionsGraph;
     this.nestedActionSelection = 'all';
     if (allActionsGraph.diagnostics.some(
-      (diagnostic) => diagnostic.code === 'dependency-path-conflict'
+      (diagnostic) =>
+        diagnostic.code === 'dependency-path-conflict' &&
+        diagnostic.severity === 'error'
     )) {
       const codepacGraph = await resolveProjectDependencyGraph({
         ...request,

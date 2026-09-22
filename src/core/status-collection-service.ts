@@ -17,6 +17,7 @@ import type {
   StoreSpaceSnapshot,
 } from './space/types.js';
 import { inspectMaterializedStoreReference } from './store-write-protection.js';
+import { KNOWN_PLATFORM_VALUES } from './platform.js';
 import type { LibraryInfo, ProjectInfo } from '../types/index.js';
 import { isPathMissingError } from '../utils/fs-utils.js';
 import { debug } from '../utils/logger.js';
@@ -103,6 +104,19 @@ interface StatusDependency {
   localPath: string;
 }
 
+async function isWithinStoreCommit(target: string, commitRoot: string): Promise<boolean> {
+  const [resolvedTarget, resolvedRoot] = await Promise.all([
+    fs.realpath(target).catch(() => path.resolve(target)),
+    fs.realpath(commitRoot).catch(() => path.resolve(commitRoot)),
+  ]);
+  const normalizedTarget = resolvedTarget.toLowerCase();
+  const normalizedRoot = resolvedRoot.toLowerCase();
+  return (
+    normalizedTarget === normalizedRoot ||
+    normalizedTarget.startsWith(`${normalizedRoot}${path.sep}`)
+  );
+}
+
 interface LinkStatus {
   isLinked: boolean;
   isValid: boolean;
@@ -177,7 +191,9 @@ export class StatusCollectionService {
       },
     });
     const graph = allActionsGraph.diagnostics.some(
-      (diagnostic) => diagnostic.code === 'dependency-path-conflict'
+      (diagnostic) =>
+        diagnostic.code === 'dependency-path-conflict' &&
+        diagnostic.severity === 'error'
     )
       ? await resolveProjectDependencyGraph({
           projectRoot: normalizedPath,
@@ -434,7 +450,7 @@ export class StatusCollectionService {
     for (const dependency of dependencies) {
       const status = await this.checkLinkStatus(
         dependency.localPath,
-        path.join(storePath, dependency.libName, dependency.commit, '_shared')
+        path.join(storePath, dependency.libName, dependency.commit)
       );
       if (status.isLinked) {
         if (status.isValid) {
@@ -459,11 +475,11 @@ export class StatusCollectionService {
 
   private async checkLinkStatus(
     localPath: string,
-    expectedGeneralSource: string
+    expectedCommitRoot: string
   ): Promise<LinkStatus> {
     debug(
       `[status-collection] 链接状态检查调用: path=${localPath}, ` +
-        `expectedGeneralSource=${expectedGeneralSource}, state=running`
+        `expectedCommitRoot=${expectedCommitRoot}, state=running`
     );
     try {
       if (!(await this.inspectPathPresence(localPath, 'inspect-dependency-path'))) {
@@ -475,15 +491,25 @@ export class StatusCollectionService {
       }
       if (await linker.isSymlink(localPath)) {
         const isValid = await linker.isValidLink(localPath);
+        const actualTarget = await fs.realpath(localPath).catch(() => undefined);
+        const pointsToExpectedCommit = Boolean(
+          actualTarget && (await isWithinStoreCommit(actualTarget, expectedCommitRoot))
+        );
         debug(
           `[status-collection] 链接状态检查返回: path=${localPath}, ` +
-            `state=top-level-link, linked=true, valid=${isValid}, output=ready`
+            `state=top-level-link, linked=${isValid && pointsToExpectedCommit}, ` +
+            `valid=${isValid && pointsToExpectedCommit}, actualTarget=${actualTarget ?? 'unresolved'}, ` +
+            `expectedCommitRoot=${expectedCommitRoot}, output=ready`
         );
-        return { isLinked: true, isValid, reason: '' };
+        return {
+          isLinked: true,
+          isValid: isValid && pointsToExpectedCommit,
+          reason: pointsToExpectedCommit ? '' : `实际目标不是 ${path.basename(expectedCommitRoot)} 版本`,
+        };
       }
       const materialized = await inspectMaterializedStoreReference(
         localPath,
-        expectedGeneralSource
+        path.join(expectedCommitRoot, '_shared')
       );
       if (materialized.state === 'managed-copy') {
         debug(
@@ -495,19 +521,38 @@ export class StatusCollectionService {
       const entries = await fs.readdir(localPath, { withFileTypes: true });
       let hasSymlink = false;
       let allValid = true;
+      let hasExpectedStoreTarget = false;
       for (const entry of entries) {
         const entryPath = path.join(localPath, entry.name);
         if (await linker.isSymlink(entryPath)) {
           hasSymlink = true;
-          if (!(await linker.isValidLink(entryPath))) allValid = false;
+          if (!KNOWN_PLATFORM_VALUES.includes(entry.name)) continue;
+          const entryValid = await linker.isValidLink(entryPath);
+          const actualTarget = entryValid
+            ? await fs.realpath(entryPath).catch(() => undefined)
+            : undefined;
+          const pointsToExpectedCommit = Boolean(
+            actualTarget && (await isWithinStoreCommit(actualTarget, expectedCommitRoot))
+          );
+          if (pointsToExpectedCommit) {
+            hasExpectedStoreTarget = true;
+          }
+          if (!entryValid || !pointsToExpectedCommit) {
+            allValid = false;
+          }
         }
       }
       if (hasSymlink) {
         debug(
           `[status-collection] 链接状态检查返回: path=${localPath}, ` +
-            `state=platform-container, linked=true, valid=${allValid}, output=ready`
+            `state=platform-container, linked=${hasExpectedStoreTarget}, valid=${allValid && hasExpectedStoreTarget}, ` +
+            `expectedCommitRoot=${expectedCommitRoot}, output=ready`
         );
-        return { isLinked: true, isValid: allValid, reason: '' };
+        return {
+          isLinked: true,
+          isValid: allValid && hasExpectedStoreTarget,
+          reason: hasExpectedStoreTarget ? '' : `实际平台目标不是 ${path.basename(expectedCommitRoot)} 版本`,
+        };
       }
       debug(
         `[status-collection] 链接状态检查返回: path=${localPath}, ` +
@@ -526,7 +571,7 @@ export class StatusCollectionService {
       }
       debug(
         `[status-collection] 链接状态检查失败: path=${localPath}, ` +
-          `expectedGeneralSource=${expectedGeneralSource}, code=${this.errorCode(err)}, ` +
+        `expectedCommitRoot=${expectedCommitRoot}, code=${this.errorCode(err)}, ` +
           `message=${this.errorMessage(err)}, output=failed`
       );
       throw new StatusCollectionError(

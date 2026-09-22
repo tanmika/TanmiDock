@@ -109,6 +109,15 @@ type NestedPresentationEvent<Action extends string, Fields = object> =
 type DryRunPresentationEvent<Action extends string, Fields = object> =
   Action extends unknown ? { kind: 'dry-run'; action: Action } & Fields : never;
 
+type DependencyOverridePresentationFields = {
+  libName: string;
+  targetPath: string;
+  previousCommit: string;
+  previousConfigPath: string;
+  currentCommit: string;
+  currentConfigPath: string;
+};
+
 type LinkScopeEvent =
   | ScopePresentationEvent<'analysis-started', { scopeName: string; configPath: string }>
   | ScopePresentationEvent<'optional-config-resolved', {
@@ -148,6 +157,7 @@ type LinkScopeEvent =
   | ScopePresentationEvent<'unavailable-list-started'>
   | ScopePresentationEvent<'unavailable-list-item', { libName: string; platforms: string[] }>
   | ScopePresentationEvent<'missing-download-disabled', { libName: string; commit: string }>
+  | ScopePresentationEvent<'dependency-overridden', DependencyOverridePresentationFields>
   | ScopePresentationEvent<'nested-actions-found', { dependencyCount: number }>
   | ScopePresentationEvent<'section-break' | 'blank-line'>;
 
@@ -257,6 +267,7 @@ type LinkNestedActionEvent =
       effectivePlatforms: string[];
     }>
   | NestedPresentationEvent<'disabled-recursion', { actionName: string | undefined }>
+  | NestedPresentationEvent<'dependency-overridden', DependencyOverridePresentationFields>
   | NestedPresentationEvent<
       | 'local-commit-matched'
       | 'local-unverified-absorbed'

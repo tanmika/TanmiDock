@@ -1018,14 +1018,40 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
       throw new Error(graphErrors.map((item) => item.message).join('; '));
     }
     const requestConflicts = dependencyRequests.registerAll(scopeResult.nodes);
-    if (requestConflicts.length > 0) {
+    for (const conflict of requestConflicts) {
+      if (
+        conflict.severity === 'warning' &&
+        conflict.code === 'dependency-path-conflict' &&
+        conflict.targetPath &&
+        conflict.libName &&
+        conflict.previousCommit &&
+        conflict.previousConfigPath &&
+        conflict.currentCommit &&
+        conflict.configPath
+      ) {
+        presentation.present({
+          kind: 'scope',
+          action: 'dependency-overridden',
+          libName: conflict.libName,
+          targetPath: conflict.targetPath,
+          previousCommit: conflict.previousCommit,
+          previousConfigPath: conflict.previousConfigPath,
+          currentCommit: conflict.currentCommit,
+          currentConfigPath: conflict.configPath,
+        });
+      }
+    }
+    const blockingConflicts = requestConflicts.filter(
+      (conflict) => conflict.severity === 'error'
+    );
+    if (blockingConflicts.length > 0) {
       debug(
         `[link] Store 内容请求冲突: project=${projectRoot}, scope=${scopeName}, ` +
-          `config=${configPath}, conflicts=${requestConflicts.length}, ` +
+          `config=${configPath}, conflicts=${blockingConflicts.length}, ` +
           `action=stop-before-scope-processing, ` +
-          `messages=${requestConflicts.map((item) => item.message).join(' | ')}`
+          `messages=${blockingConflicts.map((item) => item.message).join(' | ')}`
       );
-      throw new Error(requestConflicts.map((item) => item.message).join('; '));
+      throw new Error(blockingConflicts.map((item) => item.message).join('; '));
     }
     dependencies = scopeResult.dependencies;
     configVars = scopeResult.vars;

@@ -514,10 +514,13 @@ export class LinkCoordinator {
       }
       const dependencyRequests = new DependencyRequestTracker();
       const trackerConflicts = dependencyRequests.registerAll(preflight.nodes);
-      if (trackerConflicts.length > 0) {
+      const blockingTrackerConflicts = trackerConflicts.filter(
+        (conflict) => conflict.severity === 'error'
+      );
+      if (blockingTrackerConflicts.length > 0) {
         throw new CommandFailure({
           exitCode: EXIT_CODES.DATAERR,
-          message: trackerConflicts.map((item) => item.message).join('; '),
+          message: blockingTrackerConflicts.map((item) => item.message).join('; '),
         });
       }
 

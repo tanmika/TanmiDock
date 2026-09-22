@@ -40,6 +40,11 @@ export interface DependencyDiagnostic {
   configPath?: string;
   actionName?: string;
   scope?: string;
+  targetPath?: string;
+  libName?: string;
+  previousCommit?: string;
+  previousConfigPath?: string;
+  currentCommit?: string;
 }
 
 export interface ProjectDependencyNode {
@@ -215,6 +220,10 @@ interface TrackedDependencyRequest {
   node: ProjectDependencyNode;
 }
 
+function dependencyTargetPath(node: ProjectDependencyNode): string {
+  return path.resolve(node.targetDir, node.dependency.libName);
+}
+
 /**
  * Store 内容由库名和提交共同复用；项目位置不同仍必须使用相同下载内容配置。
  * 完整图和 link 分步解析共用该跟踪器，避免两条链路形成不同冲突规则。
@@ -224,24 +233,31 @@ export class DependencyRequestTracker {
   private readonly targetRequests = new Map<string, ProjectDependencyNode>();
 
   register(node: ProjectDependencyNode): DependencyDiagnostic | undefined {
-    const targetPath = path.resolve(node.targetDir, node.dependency.libName);
+    const targetPath = dependencyTargetPath(node);
     const existingTarget = this.targetRequests.get(targetPath);
+    let pathOverrideDiagnostic: DependencyDiagnostic | undefined;
     if (existingTarget && existingTarget.dependency.commit !== node.dependency.commit) {
-      return {
+      pathOverrideDiagnostic = {
         code: 'dependency-path-conflict',
-        severity: 'error',
+        severity: 'warning',
         message:
-          `同一项目目录的依赖版本冲突，链接已中断: ` +
+          `同一项目目录的依赖版本将被后续 action 覆盖: ` +
           `lib=${node.dependency.libName}, target=${targetPath}, ` +
           `first=${existingTarget.dependency.libName}@${existingTarget.dependency.commit} ` +
           `(config=${existingTarget.configPath}, scope=${existingTarget.scope ?? 'main'}, source=${existingTarget.source}), ` +
           `current=${node.dependency.libName}@${node.dependency.commit} ` +
-          `(config=${node.configPath}, scope=${node.scope ?? 'main'}, source=${node.source})`,
+          `(config=${node.configPath}, scope=${node.scope ?? 'main'}, source=${node.source}), ` +
+          `final=current, action=codepac-order-overwrite`,
         configPath: node.configPath,
         scope: node.scope,
+        targetPath,
+        libName: node.dependency.libName,
+        previousCommit: existingTarget.dependency.commit,
+        previousConfigPath: existingTarget.configPath,
+        currentCommit: node.dependency.commit,
       };
     }
-    if (!existingTarget) this.targetRequests.set(targetPath, node);
+    this.targetRequests.set(targetPath, node);
 
     const storeIdentity = JSON.stringify([
       node.dependency.libName,
@@ -254,9 +270,9 @@ export class DependencyRequestTracker {
     const existing = this.requests.get(storeIdentity);
     if (!existing) {
       this.requests.set(storeIdentity, { requestIdentity, node });
-      return undefined;
+      return pathOverrideDiagnostic;
     }
-    if (existing.requestIdentity === requestIdentity) return undefined;
+    if (existing.requestIdentity === requestIdentity) return pathOverrideDiagnostic;
 
     return {
       code: 'dependency-request-conflict',
@@ -359,6 +375,23 @@ function appendNode(
         ? 'dependency-path-conflict'
         : 'store-request-conflict',
       conflict
+    );
+  }
+
+  if (conflict?.code === 'dependency-path-conflict' && conflict.severity === 'warning') {
+    const targetPath = dependencyTargetPath(node);
+    for (const [identity, existing] of target.entries()) {
+      if (
+        dependencyTargetPath(existing) === targetPath &&
+        existing.dependency.commit !== node.dependency.commit
+      ) {
+        target.delete(identity);
+      }
+    }
+    debug(
+      `[dependency-graph] 依赖版本按 action 顺序覆盖: target=${targetPath}, ` +
+        `final=${node.dependency.libName}@${node.dependency.commit}, ` +
+        `config=${node.configPath}`
     );
   }
 

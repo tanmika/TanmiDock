@@ -113,6 +113,15 @@ function renderScope(
         manager
       );
       return;
+    case 'dependency-overridden':
+      output(
+        'warn',
+        `依赖覆盖: ${event.libName} 在 ${event.targetPath} 中由 ${shortCommit(event.previousCommit)} ` +
+          `(${event.previousConfigPath}) 覆盖为 ${shortCommit(event.currentCommit)} ` +
+          `(${event.currentConfigPath})，按 CodePac action 顺序保留后者`,
+        manager
+      );
+      return;
     case 'nested-actions-found':
       output('info', `发现 ${event.dependencyCount} 个嵌套依赖配置`, manager);
       return;
@@ -303,6 +312,14 @@ function renderNested(
       output('warn', `${indent}  跳过嵌套 action: name=${event.actionName ?? '(未命名)'}, 原因=未找到依赖, libs=[${(event.libs ?? []).join(', ') || '全部依赖'}], config=${event.configPath}`, manager); return;
     case 'dependencies-found':
       output('info', `${indent}  嵌套 action 命中 ${event.dependencyCount} 个依赖，继承平台: ${event.inheritedPlatforms.join(',') || 'all'}, 生效平台: ${event.effectivePlatforms.join(',') || 'all'}`, manager); return;
+    case 'dependency-overridden':
+      output(
+        'warn',
+        `${indent}  依赖覆盖: ${event.libName} 在 ${event.targetPath} 中由 ${shortCommit(event.previousCommit)} ` +
+          `(${event.previousConfigPath}) 覆盖为 ${shortCommit(event.currentCommit)} ` +
+          `(${event.currentConfigPath})，按 CodePac action 顺序保留后者`,
+        manager
+      ); return;
     case 'disabled-recursion':
       output('info', `${indent}  跳过后续嵌套 action: name=${event.actionName ?? '(未命名)'}, 原因=disable_action`, manager); return;
     case 'local-commit-matched':

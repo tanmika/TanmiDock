@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-beta6] - 2026-09-22
+
+### Fixed
+
+- 按 CodePac action 顺序处理同一项目目录的依赖版本覆盖，保留后执行 action 的版本并提示覆盖来源。
+- 同一 Store 版本的下载内容配置不一致时继续中断，避免不同内容写入同一缓存版本。
+- `td status` 校验实际平台链接是否指向配置声明的 Store 提交版本，并展示依赖覆盖诊断。
+
 ## [1.1.0-beta5] - 2026-09-22
 
 ### Fixed

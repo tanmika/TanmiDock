@@ -313,17 +313,43 @@ async function processAction(
   const nestedActions = result.actions;
 
   const requestConflicts = options.dependencyRequests.registerAll(result.nodes);
-  if (requestConflicts.length > 0) {
+  for (const conflict of requestConflicts) {
+    if (
+      conflict.severity === 'warning' &&
+      conflict.code === 'dependency-path-conflict' &&
+      conflict.targetPath &&
+      conflict.previousCommit &&
+      conflict.previousConfigPath &&
+      conflict.currentCommit &&
+      conflict.configPath
+    ) {
+      options.presentation.present({
+        kind: 'nested-action',
+        action: 'dependency-overridden',
+        indent,
+        libName: conflict.libName ?? conflict.targetPath.split('/').pop() ?? 'unknown',
+        targetPath: conflict.targetPath,
+        previousCommit: conflict.previousCommit,
+        previousConfigPath: conflict.previousConfigPath,
+        currentCommit: conflict.currentCommit,
+        currentConfigPath: conflict.configPath,
+      });
+    }
+  }
+  const blockingConflicts = requestConflicts.filter(
+    (conflict) => conflict.severity === 'error'
+  );
+  if (blockingConflicts.length > 0) {
     debug(
       `[link] 嵌套 Store 内容请求冲突: project=${options.projectRoot}, ` +
         `scope=${options.scope ?? 'main'}, depth=${context.depth}, ` +
         `config=${plan.nestedConfigPath}, target=${plan.nestedTargetDir}, ` +
-        `conflicts=${requestConflicts.length}, action=stop-and-rollback, ` +
-        `messages=${requestConflicts.map((item) => item.message).join(' | ')}`
+        `conflicts=${blockingConflicts.length}, action=stop-and-rollback, ` +
+        `messages=${blockingConflicts.map((item) => item.message).join(' | ')}`
     );
     throw new CommandFailure({
       exitCode: EXIT_CODES.DATAERR,
-      message: requestConflicts.map((item) => item.message).join('; '),
+      message: blockingConflicts.map((item) => item.message).join('; '),
     });
   }
 
