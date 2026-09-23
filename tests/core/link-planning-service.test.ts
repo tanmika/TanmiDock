@@ -480,12 +480,12 @@ describe('LinkPlanningService', () => {
     await writeConfig(nestedA, {
       version: '1.0.0',
       vars: { flavor: 'A' },
-      repos: { common: [repo('shared', 'same-commit')] },
+      repos: { common: [{ ...repo('shared', 'same-commit'), url: 'https://example.test/${flavor}/shared.git' }] },
     });
     await writeConfig(nestedB, {
       version: '1.0.0',
       vars: { flavor: 'B' },
-      repos: { common: [repo('shared', 'same-commit')] },
+      repos: { common: [{ ...repo('shared', 'same-commit'), url: 'https://example.test/${flavor}/shared.git' }] },
     });
     const service = new LinkPlanningService();
 

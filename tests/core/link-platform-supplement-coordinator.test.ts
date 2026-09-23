@@ -205,7 +205,12 @@ describe('LinkPlatformSupplementCoordinator', () => {
     await new LinkPlatformSupplementCoordinator(operations).execute(request);
 
     expect(request.generalLayoutConversions.register).toHaveBeenCalledWith(
-      dependency, downloadResult, 'supplement', undefined
+      dependency,
+      downloadResult,
+      'supplement',
+      undefined,
+      ['macOS'],
+      { disableSparse: undefined }
     );
     expect(operations.cleanupDownload).not.toHaveBeenCalled();
     expect(events).toContainEqual(expect.objectContaining({

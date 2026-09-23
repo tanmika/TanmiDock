@@ -321,7 +321,9 @@ export class LinkPlatformSupplementCoordinator {
             dependency,
             downloadResult,
             request.stage,
-            request.vars
+            request.vars,
+            request.platforms,
+            { disableSparse: request.disableSparse }
           );
           this.operations.clearSatisfiedUnavailablePlatforms(
             registry,

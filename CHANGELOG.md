@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-beta7] - 2026-09-23
+
+### Fixed
+
+- 按 CodePac 实际平台筛选结果比较嵌套依赖的稀疏下载内容，避免主配置与嵌套配置声明范围不同却错误回滚。
+- 对稀疏路径执行与 CodePac 一致的清理、去重和排序，并正确处理 `all`、未指定平台和 `--disable_sparse`。
+- 链接转换、平台补充和嵌套下载统一使用同一份下载请求身份，避免同一版本在不同阶段被重复判定为冲突。
+
 ## [1.1.0-beta6] - 2026-09-22
 
 ### Fixed

@@ -1363,7 +1363,9 @@ async function linkNestedDependencies(
               dep,
               downloadResult,
               'nested-download',
-              vars
+              vars,
+              context.codepacPlatforms,
+              { disableSparse: context.downloadOptions?.disableSparse }
             );
             options.storeCoordinator.assertRegistered(
               { stage: 'nested-missing', libName: dep.libName, commit: dep.commit },

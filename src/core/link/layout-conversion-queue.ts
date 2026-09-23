@@ -73,10 +73,17 @@ export class GeneralLayoutConversionQueue {
     dependency: ParsedDependency,
     downloadResult: codepac.DownloadResult,
     stage: string,
-    vars?: Record<string, string>
+    vars?: Record<string, string>,
+    codepacPlatforms?: string[],
+    downloadOptions?: { disableSparse?: boolean }
   ): Promise<boolean> {
     const key = JSON.stringify([dependency.libName, dependency.commit]);
-    const requestIdentity = dependencyRequestIdentity(dependency, vars);
+    const requestIdentity = dependencyRequestIdentity(
+      dependency,
+      vars,
+      codepacPlatforms,
+      downloadOptions
+    );
     const sourceSharedPath = path.join(downloadResult.libDir, SHARED_PLATFORM);
     let identitySource = downloadResult.libDir;
     try {
@@ -270,12 +277,18 @@ export class PlatformLayoutConversionQueue {
     useGitLightweightDownload: boolean,
     fullGit?: boolean,
     unshallow?: boolean,
-    disableSparse?: boolean
+    disableSparse?: boolean,
+    codepacPlatforms?: string[]
   ): Promise<boolean> {
     const key = JSON.stringify([dependency.libName, dependency.commit]);
     const normalizedPlatforms = [...new Set(downloadResult.platformDirs)].sort();
     const normalizedRequestedPlatforms = [...new Set(platforms)].sort();
-    const requestIdentity = dependencyRequestIdentity(dependency, vars);
+    const requestIdentity = dependencyRequestIdentity(
+      dependency,
+      vars,
+      codepacPlatforms,
+      { disableSparse }
+    );
     const existing = this.requests.get(key);
     if (existing) {
       if (existing.requestIdentity !== requestIdentity) {

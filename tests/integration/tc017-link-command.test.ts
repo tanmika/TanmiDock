@@ -4336,7 +4336,7 @@ describe('TC-017: link 命令测试', () => {
             repos: {
               common: [
                 {
-                  url: `https://github.com/test/${libName}.git`,
+                  url: `https://github.com/test/\${FLAVOR}/${libName}.git`,
                   commit,
                   branch: 'main',
                   dir: libName,
@@ -4403,7 +4403,7 @@ describe('TC-017: link 命令测试', () => {
           repos: {
             common: [
               {
-                url: `https://github.com/test/${sharedLib.libName}.git`,
+                url: `https://github.com/test/\${FLAVOR}/${sharedLib.libName}.git`,
                 commit: sharedLib.commit,
                 branch: 'main',
                 dir: sharedLib.libName,
@@ -4431,7 +4431,7 @@ describe('TC-017: link 命令测试', () => {
           repos: {
             common: [
               {
-                url: `https://github.com/test/${sharedLib.libName}.git`,
+                url: `https://github.com/test/\${FLAVOR}/${sharedLib.libName}.git`,
                 commit: sharedLib.commit,
                 branch: 'main',
                 dir: sharedLib.libName,

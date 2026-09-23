@@ -371,7 +371,7 @@ describe('project dependency graph', () => {
     expect(graph.diagnostics).toEqual([]);
   });
 
-  it('reports conflicting content requests for the same physical dependency', async () => {
+  it('ignores variables that do not change the CodePac download request', async () => {
     const mainConfigPath = await writeConfig(thirdPartyDir, {
       version: '1.0.0',
       repos: { common: [] },
@@ -401,14 +401,165 @@ describe('project dependency graph', () => {
     });
 
     expect(graph.nodes).toHaveLength(1);
+    expect(graph.diagnostics).toEqual([]);
+    expect(hasGraphErrors(graph)).toBe(false);
+  });
+
+  it('按 CodePac 平台筛选 sparse 后合并同一版本请求', async () => {
+    const mainConfigPath = await writeConfig(thirdPartyDir, {
+      version: '1.0.0',
+      repos: { common: [] },
+      actions: {
+        common: [
+          { command: 'codepac install shared-lib --configdir request-a --targetdir generated' },
+          { command: 'codepac install shared-lib --configdir request-b --targetdir generated' },
+        ],
+      },
+    });
+    const sparseA = {
+      mac: ['macOS', 'macOS-asan'],
+      win: ['Win'],
+      linux: ['ubuntu'],
+    };
+    const sparseB = {
+      mac: ['macOS', 'macOS-asan'],
+      win: ['Win'],
+      ios: ['iOS', 'iOS-asan'],
+      linux: ['ubuntu'],
+      android: ['android', 'android-asan'],
+    };
+    await writeConfig(path.join(thirdPartyDir, 'request-a'), {
+      version: '1.0.0',
+      vars: { SPARSE: JSON.stringify(sparseA) },
+      repos: { common: [{ ...repo('shared-lib', 'shared-commit'), sparse: '${SPARSE}' }] },
+    });
+    await writeConfig(path.join(thirdPartyDir, 'request-b'), {
+      version: '1.0.0',
+      vars: { SPARSE: JSON.stringify(sparseB) },
+      repos: { common: [{ ...repo('shared-lib', 'shared-commit'), sparse: '${SPARSE}' }] },
+    });
+
+    const graph = await resolveProjectDependencyGraph({
+      projectRoot,
+      configPath: mainConfigPath,
+      platforms: ['macOS'],
+      selection: { optionalConfigs: [], submodules: [] },
+    });
+
+    expect(graph.nodes).toHaveLength(1);
+    expect(graph.diagnostics).toEqual([]);
+    expect(hasGraphErrors(graph)).toBe(false);
+  });
+
+  it('按 CodePac 规则处理 all 平台和稀疏路径规范化', async () => {
+    const mainConfigPath = await writeConfig(thirdPartyDir, {
+      version: '1.0.0',
+      repos: { common: [] },
+      actions: {
+        common: [
+          { command: 'codepac install shared-lib --configdir request-a --targetdir generated' },
+          { command: 'codepac install shared-lib --configdir request-b --targetdir generated' },
+        ],
+      },
+    });
+    await writeConfig(path.join(thirdPartyDir, 'request-a'), {
+      version: '1.0.0',
+      repos: {
+        common: [{ ...repo('shared-lib', 'shared-commit'), sparse: { mac: ['macOS', './include', 'include', '../bad', '-bad'] } }],
+      },
+    });
+    await writeConfig(path.join(thirdPartyDir, 'request-b'), {
+      version: '1.0.0',
+      repos: {
+        common: [{ ...repo('shared-lib', 'shared-commit'), sparse: { mac: ['macOS', 'include'], all: ['android'] } }],
+      },
+    });
+
+    const graph = await resolveProjectDependencyGraph({
+      projectRoot,
+      configPath: mainConfigPath,
+      platforms: ['macOS'],
+      selection: { optionalConfigs: [], submodules: [] },
+    });
+
+    expect(graph.nodes).toHaveLength(1);
+    expect(graph.diagnostics).toEqual([]);
+    expect(hasGraphErrors(graph)).toBe(false);
+  });
+
+  it('在 CodePac 的 all 平台请求中比较所有稀疏内容', async () => {
+    const mainConfigPath = await writeConfig(thirdPartyDir, {
+      version: '1.0.0',
+      repos: { common: [] },
+      actions: {
+        common: [
+          { command: 'codepac install shared-lib --configdir request-a --targetdir generated' },
+          { command: 'codepac install shared-lib --configdir request-b --targetdir generated' },
+        ],
+      },
+    });
+    await writeConfig(path.join(thirdPartyDir, 'request-a'), {
+      version: '1.0.0',
+      repos: {
+        common: [{ ...repo('shared-lib', 'shared-commit'), sparse: { mac: ['macOS'] } }],
+      },
+    });
+    await writeConfig(path.join(thirdPartyDir, 'request-b'), {
+      version: '1.0.0',
+      repos: {
+        common: [{ ...repo('shared-lib', 'shared-commit'), sparse: { mac: ['macOS'], ios: ['iOS'] } }],
+      },
+    });
+
+    const graph = await resolveProjectDependencyGraph({
+      projectRoot,
+      configPath: mainConfigPath,
+      platforms: ['all'],
+      selection: { optionalConfigs: [], submodules: [] },
+    });
+
+    expect(graph.nodes).toHaveLength(1);
     expect(graph.diagnostics).toEqual([
       expect.objectContaining({
         code: 'dependency-request-conflict',
         severity: 'error',
-        configPath: path.join(thirdPartyDir, 'request-b', 'codepac-dep.json'),
       }),
     ]);
-    expect(hasGraphErrors(graph)).toBe(true);
+  });
+
+  it('在 disable_sparse 时忽略稀疏内容差异', async () => {
+    const mainConfigPath = await writeConfig(thirdPartyDir, {
+      version: '1.0.0',
+      repos: { common: [] },
+      actions: {
+        common: [
+          { command: 'codepac install shared-lib --configdir request-a --targetdir generated --disable_sparse' },
+          { command: 'codepac install shared-lib --configdir request-b --targetdir generated --disable_sparse' },
+        ],
+      },
+    });
+    await writeConfig(path.join(thirdPartyDir, 'request-a'), {
+      version: '1.0.0',
+      repos: {
+        common: [{ ...repo('shared-lib', 'shared-commit'), sparse: { mac: ['macOS'] } }],
+      },
+    });
+    await writeConfig(path.join(thirdPartyDir, 'request-b'), {
+      version: '1.0.0',
+      repos: {
+        common: [{ ...repo('shared-lib', 'shared-commit'), sparse: { ios: ['iOS'] } }],
+      },
+    });
+
+    const graph = await resolveProjectDependencyGraph({
+      projectRoot,
+      configPath: mainConfigPath,
+      platforms: ['macOS'],
+      selection: { optionalConfigs: [], submodules: [] },
+    });
+
+    expect(graph.nodes).toHaveLength(1);
+    expect(graph.diagnostics).toEqual([]);
   });
 
   it('keeps the last commit requested for the same project dependency path', async () => {
@@ -520,12 +671,12 @@ describe('project dependency graph', () => {
     await writeConfig(path.join(thirdPartyDir, 'request-a'), {
       version: '1.0.0',
       vars: { FLAVOR: 'A' },
-      repos: { common: [repo('shared-lib', 'shared-commit')] },
+      repos: { common: [{ ...repo('shared-lib', 'shared-commit'), url: 'https://example.com/${FLAVOR}/shared-lib.git' }] },
     });
     await writeConfig(path.join(thirdPartyDir, 'request-b'), {
       version: '1.0.0',
       vars: { FLAVOR: 'B' },
-      repos: { common: [repo('shared-lib', 'shared-commit')] },
+      repos: { common: [{ ...repo('shared-lib', 'shared-commit'), url: 'https://example.com/${FLAVOR}/shared-lib.git' }] },
     });
 
     const graph = await resolveProjectDependencyGraph({
@@ -553,7 +704,7 @@ describe('project dependency graph', () => {
     const mainConfigPath = await writeConfig(thirdPartyDir, {
       version: '1.0.0',
       vars: { FLAVOR: 'main' },
-      repos: { common: [repo('shared-lib', 'shared-commit')] },
+      repos: { common: [{ ...repo('shared-lib', 'shared-commit'), url: 'https://example.com/${FLAVOR}/shared-lib.git' }] },
     });
     await fs.writeFile(
       path.join(projectRoot, '.gitmodules'),
@@ -567,7 +718,7 @@ describe('project dependency graph', () => {
     await writeConfig(path.join(projectRoot, 'modules', 'module-a', '3rdparty'), {
       version: '1.0.0',
       vars: { FLAVOR: 'submodule' },
-      repos: { common: [repo('shared-lib', 'shared-commit')] },
+      repos: { common: [{ ...repo('shared-lib', 'shared-commit'), url: 'https://example.com/${FLAVOR}/shared-lib.git' }] },
     });
 
     const graph = await resolveProjectDependencyGraph({

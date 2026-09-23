@@ -29,6 +29,8 @@ interface ResolvedProjectDependency {
   linkedPath: string;
   scope?: string;
   platforms: string[];
+  codepacPlatforms: string[];
+  disableSparse: boolean;
   requestIdentity: string;
   source: string;
 }
@@ -253,7 +255,14 @@ async function resolveProjectDependencies(project: ProjectInfo): Promise<Resolve
       linkedPath: path.relative(project.path, localPath),
       scope: node.scope,
       platforms: node.effectiveLinkPlatforms,
-      requestIdentity: dependencyRequestIdentity(node.dependency, node.effectiveVars),
+      codepacPlatforms: node.effectiveCodepacPlatforms,
+      disableSparse: node.effectiveDownloadOptions.disableSparse,
+      requestIdentity: dependencyRequestIdentity(
+        node.dependency,
+        node.effectiveVars,
+        node.effectiveCodepacPlatforms,
+        node.effectiveDownloadOptions
+      ),
       source: `${node.source}:${node.configPath}`,
     };
   });

@@ -311,7 +311,8 @@ async function queuePlatformLayoutConversionIfNeeded(
     stage,
     vars,
     useGitLightweightDownload,
-    downloadOptions?.fullGit, downloadOptions?.unshallow, downloadOptions?.disableSparse
+    downloadOptions?.fullGit, downloadOptions?.unshallow, downloadOptions?.disableSparse,
+    platforms
   );
   presentation.present({
     kind: 'dependency',
@@ -2577,7 +2578,9 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                       dependency,
                       downloadResult,
                       'parallel-download',
-                      configVars
+                      configVars,
+                      codepacPlatforms,
+                      { disableSparse: false }
                     );
                     assertStoreRegistryState(
                       registry,

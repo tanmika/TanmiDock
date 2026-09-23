@@ -8,7 +8,11 @@ import {
   findAllCodepacConfigs,
   parseCodepacDep,
 } from './parser.js';
-import { getBaseKeyForCodepac, getRequestedPlatformTargets } from './platform.js';
+import {
+  getBaseKeyForCodepac,
+  getRequestedPlatformTargets,
+  resolveSparseConfig,
+} from './platform.js';
 import { findSubmoduleConfigs } from '../utils/git.js';
 import { debug } from '../utils/logger.js';
 import type { OptionalConfigInfo } from './parser.js';
@@ -203,15 +207,80 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-/** 同一物理依赖只有在稀疏配置和变量一致时，才能合并平台请求。 */
+/** 与 CodePac RepoTask.normalizeSparseItems 保持一致，用于比较实际下载内容。 */
+function normalizeSparseIdentityItems(items: unknown[]): string[] {
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const value = String(item)
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\.\//, '')
+      .replace(/\/+$/g, '');
+    if (
+      !value ||
+      value === '.' ||
+      value.startsWith('/') ||
+      value.startsWith('-') ||
+      value.split('/').some((part) => part === '..') ||
+      !/^[A-Za-z0-9._/@+-]+$/.test(value) ||
+      seen.has(value)
+    ) continue;
+    seen.add(value);
+    normalized.push(value);
+  }
+  return normalized.sort();
+}
+
+/** 按 CodePac Config.filterByPlatform 的平台选择规则展开稀疏路径。 */
+function selectCodepacSparseItems(
+  sparse: Record<string, unknown[]>,
+  requestedPlatforms: string[]
+): unknown[] {
+  const includeAll = requestedPlatforms.length === 0 || requestedPlatforms.includes('all');
+  const selected: unknown[] = [];
+  for (const [platform, items] of Object.entries(sparse)) {
+    if (
+      includeAll ||
+      platform === 'common' ||
+      requestedPlatforms.includes(platform)
+    ) {
+      if (Array.isArray(items)) selected.push(...items);
+    }
+  }
+  return selected;
+}
+
+/**
+ * 按 CodePac 的实际解析结果生成下载请求身份。
+ *
+ * CodePac 会先按本次 `-p` 过滤 sparse 对象，再执行仓库任务；配置中未
+ * 请求的平台以及只用于插值的变量不会进入本次下载请求。td 如果直接比较
+ * 完整 sparse 对象和全部 vars，就会把 mac 请求与“mac 加上其他平台”的
+ * 配置误判为不同内容。
+ */
 export function dependencyRequestIdentity(
-  dependency: Pick<ParsedDependency, 'sparse' | 'excludeDeleteDirs'>,
-  vars?: Record<string, string>
+  dependency: Pick<ParsedDependency, 'url' | 'branch' | 'sparse' | 'excludeDeleteDirs'>,
+  vars?: Record<string, string>,
+  codepacPlatforms?: string[],
+  downloadOptions?: { disableSparse?: boolean }
 ): string {
+  const resolvedSparse = resolveSparseConfig(dependency.sparse, vars);
+  const requestedPlatforms = unique(
+    (codepacPlatforms ?? []).map((platform) => getBaseKeyForCodepac(platform))
+  );
+  let sparse: unknown = resolvedSparse ?? null;
+  if (downloadOptions?.disableSparse) sparse = null;
+  if (resolvedSparse && !downloadOptions?.disableSparse) {
+    const selected = selectCodepacSparseItems(resolvedSparse, requestedPlatforms);
+    // CodePac 将过滤后的 sparse 配置作为路径数组交给 RepoTask。
+    sparse = normalizeSparseIdentityItems(selected);
+  }
   return stableJson({
-    sparse: dependency.sparse ?? null,
+    url: dependency.url,
+    branch: dependency.branch,
+    sparse,
     excludeDeleteDirs: [...new Set(dependency.excludeDeleteDirs ?? [])].sort(),
-    vars: vars ?? {},
   });
 }
 
@@ -265,7 +334,9 @@ export class DependencyRequestTracker {
     ]);
     const requestIdentity = dependencyRequestIdentity(
       node.dependency,
-      node.effectiveVars
+      node.effectiveVars,
+      node.effectiveCodepacPlatforms,
+      node.effectiveDownloadOptions
     );
     const existing = this.requests.get(storeIdentity);
     if (!existing) {
@@ -404,9 +475,16 @@ function appendNode(
 
   const existingRequest = dependencyRequestIdentity(
     existing.dependency,
-    existing.effectiveVars
+    existing.effectiveVars,
+    existing.effectiveCodepacPlatforms,
+    existing.effectiveDownloadOptions
   );
-  const nextRequest = dependencyRequestIdentity(node.dependency, node.effectiveVars);
+  const nextRequest = dependencyRequestIdentity(
+    node.dependency,
+    node.effectiveVars,
+    node.effectiveCodepacPlatforms,
+    node.effectiveDownloadOptions
+  );
   if (existingRequest !== nextRequest) {
     target.set(identity, {
       ...existing,

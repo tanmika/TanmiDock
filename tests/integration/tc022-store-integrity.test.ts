@@ -1232,7 +1232,7 @@ describe('TC-022: Store 完整性校验', () => {
       await createProjectConfig(env, [{ libName, commit }]);
 
       const nestedDependency = {
-        url: `https://github.com/test/${libName}.git`,
+        url: `https://github.com/test/\${FLAVOR}/${libName}.git`,
         commit,
         branch: 'main',
         dir: libName,
