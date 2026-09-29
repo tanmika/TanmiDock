@@ -181,38 +181,23 @@ export class StatusCollectionService {
         `submodules=${selection.submodules === 'all' ? 'all' : selection.submodules.map((item) => item.relativePath).join(',') || 'none'}, ` +
         'module=ProjectDependencyGraph'
     );
-    const allActionsGraph = await resolveProjectDependencyGraph({
+    // status 展示的是下一次 link 按 CodePac 规则会使用的依赖集合。
+    // 全量 action 扫描会把父 action 已跳过的旧版本也带入结果，造成
+    // status 与实际链接结果不一致。
+    const graph = await resolveProjectDependencyGraph({
       projectRoot: normalizedPath,
       configPath,
       platforms: projectInfo?.platforms ?? [],
       selection: {
         ...selection,
-        nestedActionSelection: 'all',
+        nestedActionSelection: 'codepac',
       },
     });
-    const graph = allActionsGraph.diagnostics.some(
-      (diagnostic) =>
-        diagnostic.code === 'dependency-path-conflict' &&
-        diagnostic.severity === 'error'
-    )
-      ? await resolveProjectDependencyGraph({
-          projectRoot: normalizedPath,
-          configPath,
-          platforms: projectInfo?.platforms ?? [],
-          selection: {
-            ...selection,
-            nestedActionSelection: 'codepac',
-          },
-        })
-      : allActionsGraph;
-    if (graph !== allActionsGraph) {
-      debug(
-        `[status-collection] 嵌套 action 选择回退: project=${normalizedPath}, ` +
-          `allNodes=${allActionsGraph.nodes.length}, allDiagnostics=${allActionsGraph.diagnostics.length}, ` +
-          `selectedNodes=${graph.nodes.length}, selectedDiagnostics=${graph.diagnostics.length}, ` +
-          `reason=dependency-path-conflict`
-      );
-    }
+    debug(
+      `[status-collection] 嵌套 action 选择: project=${normalizedPath}, ` +
+        `nodes=${graph.nodes.length}, diagnostics=${graph.diagnostics.length}, ` +
+        `selection=codepac`
+    );
     debug(
       `[status-collection] 依赖图返回: project=${normalizedPath}, nodes=${graph.nodes.length}, ` +
         `submodules=${graph.submodules.length}, diagnostics=${graph.diagnostics.length}, ` +

@@ -111,38 +111,23 @@ export class LinkPlanningService {
       `platforms=${request.platforms.join(',')}, ` +
       `optional=${request.selection.optionalConfigs.join(',') || 'none'}`
     );
-    const allActionsGraph = await resolveProjectDependencyGraph({
+    // CodePac 会把当前 install 命令中的库名传入嵌套进程；子配置中未被
+    // 父 action 选中的 action 会被跳过。link 必须直接采用该选择规则，
+    // 否则会把被 CodePac 跳过的旧版本依赖加入最终链接计划。
+    const graph = await resolveProjectDependencyGraph({
       ...request,
       selection: {
         ...request.selection,
-        nestedActionSelection: 'all',
+        nestedActionSelection: 'codepac',
       },
       recorder: this.createRecorder('initial'),
     });
-    let graph = allActionsGraph;
-    this.nestedActionSelection = 'all';
-    if (allActionsGraph.diagnostics.some(
-      (diagnostic) =>
-        diagnostic.code === 'dependency-path-conflict' &&
-        diagnostic.severity === 'error'
-    )) {
-      const codepacGraph = await resolveProjectDependencyGraph({
-        ...request,
-        selection: {
-          ...request.selection,
-          nestedActionSelection: 'codepac',
-        },
-        recorder: this.createRecorder('initial'),
-      });
-      graph = codepacGraph;
-      this.nestedActionSelection = 'codepac';
-      debug(
-        `[link-plan] 嵌套 action 选择回退: project=${request.projectRoot}, ` +
-          `allNodes=${allActionsGraph.nodes.length}, allDiagnostics=${allActionsGraph.diagnostics.length}, ` +
-          `codepacNodes=${codepacGraph.nodes.length}, codepacDiagnostics=${codepacGraph.diagnostics.length}, ` +
-          `reason=dependency-path-conflict`
-      );
-    }
+    this.nestedActionSelection = 'codepac';
+    debug(
+      `[link-plan] 嵌套 action 选择: project=${request.projectRoot}, ` +
+        `nodes=${graph.nodes.length}, diagnostics=${graph.diagnostics.length}, ` +
+        `selection=codepac`
+    );
     const requestConflicts = graph.diagnostics.filter(
       (diagnostic) =>
         diagnostic.severity === 'error' &&

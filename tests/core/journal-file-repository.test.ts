@@ -168,6 +168,29 @@ describe('JournalFileRepository', () => {
     await expect(fs.readFile(targetPath, 'utf8')).resolves.toBe('');
   });
 
+  it('允许同名备份已存在时使用带后缀的备份文件名', async () => {
+    const root = await createRoot();
+    const sourceDir = path.join(root, 'transactions');
+    const targetDir = path.join(root, 'quarantine');
+    const sourcePath = path.join(sourceDir, 'legacy.json');
+    const targetPath = path.join(targetDir, 'legacy.json.bak.123-abcd');
+    await fs.mkdir(sourceDir);
+    await fs.mkdir(targetDir);
+    await fs.writeFile(sourcePath, JSON.stringify({ legacy: true }));
+    const stat = await fs.stat(sourcePath);
+    const identity = {
+      device: Number(stat.dev),
+      inode: Number(stat.ino),
+      size: Number(stat.size),
+      modifiedTimeMs: Number(stat.mtimeMs),
+    };
+
+    await repository.moveIfIdentityMatches(sourcePath, targetPath, identity);
+
+    await expect(fs.access(sourcePath)).rejects.toThrow();
+    await expect(fs.readFile(targetPath, 'utf8')).resolves.toContain('legacy');
+  });
+
   it('读取后文件被替换时保留当前文件并报告预期与实际身份', async () => {
     const root = await createRoot();
     const sourceDir = path.join(root, 'transactions');

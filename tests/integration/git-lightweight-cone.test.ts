@@ -72,7 +72,9 @@ describe('Git 轻量下载 CodePac cone 语义', () => {
     await fs.mkdir(path.join(source, 'wasm'), { recursive: true });
     await fs.mkdir(path.join(source, 'macOS'), { recursive: true });
     await execFileAsync('git', ['init', '-b', 'main'], { cwd: source });
-    await execFileAsync('git', ['lfs', 'install', '--local'], { cwd: source });
+    // 临时仓库可能继承本机 Git 模板中的 pre-push 钩子；测试只验证
+    // LFS 产物，不应因模板钩子已存在而无法初始化 LFS。
+    await execFileAsync('git', ['lfs', 'install', '--local', '--force'], { cwd: source });
     await execFileAsync('git', ['lfs', 'track', '*.bin'], { cwd: source });
     await fs.writeFile(path.join(source, 'root.bin'), 'root lfs payload');
     await fs.writeFile(path.join(source, 'wasm', 'payload.bin'), 'wasm lfs payload');

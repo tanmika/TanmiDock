@@ -120,6 +120,17 @@ function assertJsonFileName(name: string): void {
   }
 }
 
+function assertJournalDestinationName(sourceName: string, destinationName: string): void {
+  const backupPrefix = `${sourceName}.bak`;
+  if (
+    destinationName !== sourceName &&
+    destinationName !== backupPrefix &&
+    !destinationName.startsWith(`${backupPrefix}.`)
+  ) {
+    throw new Error(`持久日志备份文件名无效: ${destinationName}`);
+  }
+}
+
 function resolveDirectFile(directory: string, name: string): string {
   assertJsonFileName(name);
   return path.join(path.resolve(directory), name);
@@ -284,11 +295,13 @@ export class JournalFileRepository {
     const resolvedSource = path.resolve(sourcePath);
     const resolvedDestination = path.resolve(destinationPath);
     assertJsonFileName(path.basename(resolvedSource));
-    assertJsonFileName(path.basename(resolvedDestination));
+    assertJournalDestinationName(path.basename(resolvedSource), path.basename(resolvedDestination));
     if (
       sourcePath !== resolvedSource ||
       destinationPath !== resolvedDestination ||
-      path.basename(resolvedSource) !== path.basename(resolvedDestination)
+      (path.basename(resolvedDestination) !== path.basename(resolvedSource) &&
+        path.basename(resolvedDestination) !== `${path.basename(resolvedSource)}.bak` &&
+        !path.basename(resolvedDestination).startsWith(`${path.basename(resolvedSource)}.bak.`))
     ) {
       throw new JournalFileError(
         'location',

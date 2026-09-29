@@ -231,6 +231,9 @@ async function resolveProjectDependencies(project: ProjectInfo): Promise<Resolve
         relativePath,
         optionalConfigs: project.submoduleOptionalConfigs?.[relativePath] ?? [],
       })),
+      // 布局转换属于 link 的同一条依赖处理链，必须使用与 link 计划
+      // 相同的 CodePac action 选择结果，避免转换阶段重新引入已跳过的旧依赖。
+      nestedActionSelection: 'codepac',
     },
   });
   if (hasGraphErrors(graph)) {

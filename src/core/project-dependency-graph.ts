@@ -864,7 +864,9 @@ async function resolveDependencyActionInternal(
     };
   }
 
-  const vars = { ...(input.inheritedVars ?? {}), ...(nested.vars ?? {}) };
+  // CodePac 为每个嵌套 action 启动独立进程；子配置只使用自己的 vars。
+  // 父变量只用于父配置 action 命令在 extractActions 阶段的插值，不进入子配置作用域。
+  const vars = { ...(nested.vars ?? {}) };
   const nodes = nested.dependencies.map((dependency) =>
     createNode({
       projectRoot: input.projectRoot,
@@ -897,6 +899,8 @@ async function resolveDependencyActionInternal(
   const actions = selectedActions.map((action) => ({
     action,
     parentConfigPath: plan.nestedConfigPath,
+    // 递归 action 的下一层 configdir 与 targetdir 都沿用当前 action 的目标目录，
+    // 与 CodePac 的 ActionTask 传入子进程的工作目录保持一致。
     parentTargetDir: plan.nestedTargetDir,
     source: 'nested' as const,
     scope: candidate.scope,

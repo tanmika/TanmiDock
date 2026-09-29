@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-beta8] - 2026-09-29
+
+### Fixed
+
+- 兼容 CodePac 嵌套 action 的目录、平台、变量和下载模式，确保同一目标目录按 action 顺序使用最终依赖版本。
+- 旧版事务日志在写入恢复前保留为 `.bak`，无法识别或当前版本日志仍继续阻止不安全恢复。
+- 修复带后缀的事务日志备份文件名校验，并补充依赖版本与日志恢复回归测试。
+
 ## [1.1.0-beta7] - 2026-09-23
 
 ### Fixed

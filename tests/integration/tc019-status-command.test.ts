@@ -781,10 +781,12 @@ describe('TC-019: status 命令测试', () => {
         dependencies: { total: number; linked: number };
       };
 
-      expect(jsonOutput.dependencies.total).toBe(2);
-      expect(jsonOutput.dependencies.linked).toBe(2);
+      // CodePac 将当前 action 的 install 库名传给子配置；子配置中的
+      // libStatusLevelTwo action 不包含 libStatusLevelOne，因此不会执行。
+      expect(jsonOutput.dependencies.total).toBe(1);
+      expect(jsonOutput.dependencies.linked).toBe(1);
       expect(await isSymlink(path.join(thirdPartyDir, 'GeneratedStatusRoot', 'libStatusLevelOne', 'macOS'))).toBe(true);
-      expect(await isSymlink(path.join(thirdPartyDir, 'GeneratedStatusRoot', 'SecondStatusRoot', 'libStatusLevelTwo', 'macOS'))).toBe(true);
+      expect(await isSymlink(path.join(thirdPartyDir, 'GeneratedStatusRoot', 'SecondStatusRoot', 'libStatusLevelTwo', 'macOS'))).toBe(false);
     });
 
     it('should include actions from remembered optional configs', async () => {

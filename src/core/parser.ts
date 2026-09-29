@@ -61,7 +61,7 @@ export interface CodepacExtractOptions {
 export interface BuildActionExecutionPlanOptions {
   /** action 所在配置文件路径 */
   parentConfigPath: string;
-  /** 父级目标目录，configdir 与 targetdir 都相对该目录解析 */
+  /** 父级目标目录，configdir 与显式 targetdir 都相对该目录解析 */
   parentTargetDir: string;
   /** 父级传入的 codepac 平台 key */
   inheritedCodepacPlatforms?: string[];
@@ -566,6 +566,15 @@ export function parseActionCommand(command: string): ParsedAction {
 
     if (token === '--targetdir' || token === '-td') {
       const { value, consumed } = readOptionalActionOptionValue(tokens, index);
+      // CodePac 的命令行解析会拒绝完全缺失参数值的裸 targetdir。
+      // command.split(' ') 产生的末尾空 token 仍代表显式空值，必须保留
+      // 该情况与“没有下一个 token”的区别。
+      if (!consumed && index + 1 >= tokens.length) {
+        throw new Error(`无法解析 action 命令，${token} 缺少参数值: ${command}`);
+      }
+      if (!consumed && tokens[index + 1]?.startsWith('-')) {
+        throw new Error(`无法解析 action 命令，${token} 缺少参数值: ${command}`);
+      }
       targetDirMode = value === undefined || value === '' ? 'empty' : 'explicit';
       if (value !== undefined && value !== '') {
         targetDir = value;
@@ -646,66 +655,19 @@ function readActionVariadicOptionValues(
   return { values, nextIndex };
 }
 
+/**
+ * CodePac 的 ActionTask 直接使用 command.split(' ') 处理 action 命令。
+ * 这里必须保留引号、空 token 和非空格空白字符，不能使用 shell 风格的
+ * 引号解析，否则 td 会把 CodePac 认为是路径或参数的一部分重新组合。
+ */
 function tokenizeActionCommand(command: string): string[] {
-  const tokens: string[] = [];
-  let current = '';
-  let quote: '"' | "'" | null = null;
-  let escaped = false;
-  let tokenStarted = false;
-
-  for (const char of command) {
-    if (escaped) {
-      current += char;
-      escaped = false;
-      tokenStarted = true;
-      continue;
-    }
-
-    if (char === '\\') {
-      escaped = true;
-      tokenStarted = true;
-      continue;
-    }
-
-    if (quote) {
-      if (char === quote) {
-        quote = null;
-      } else {
-        current += char;
-      }
-      tokenStarted = true;
-      continue;
-    }
-
-    if (char === '"' || char === "'") {
-      quote = char;
-      tokenStarted = true;
-      continue;
-    }
-
-    if (/\s/.test(char)) {
-      if (tokenStarted) {
-        tokens.push(current);
-        current = '';
-        tokenStarted = false;
-      }
-      continue;
-    }
-
-    current += char;
-    tokenStarted = true;
-  }
-
-  if (tokenStarted) {
-    tokens.push(current);
-  }
-
-  return tokens;
+  return command.split(' ');
 }
 
 /**
  * 生成 action 递归执行计划
- * 与 CodePac 保持一致：configdir 与 targetdir 都相对当前 action 的父级目标目录解析。
+ * 与 CodePac 的递归工作目录保持一致：configdir 与显式 targetdir 相对当前 action 的父级目标目录；
+ * 省略 targetdir 时使用子配置目录，显式空 targetdir 经过 ActionTask 解析后使用父级目标目录。
  */
 export function buildActionExecutionPlan(
   action: ActionConfig,
@@ -727,7 +689,11 @@ export function buildActionExecutionPlan(
     disableSparse: inheritedDownloadOptions.disableSparse || parsed.hasExplicitDisableSparse,
   };
   const nestedConfigDir = path.resolve(options.parentTargetDir, parsed.configDir);
-  const nestedTargetDir = path.resolve(options.parentTargetDir, parsed.targetDir);
+  // CodePac 的 ActionTask 会把显式空值拼接为父级目标目录；只有省略
+  // targetdir 时，子 Program 才会使用嵌套配置文件所在目录作为默认目标。
+  const nestedTargetDir = parsed.targetDirMode === 'omitted'
+    ? nestedConfigDir
+    : path.resolve(options.parentTargetDir, parsed.targetDir);
 
   return {
     actionName: action.name,

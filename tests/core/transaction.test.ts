@@ -826,10 +826,31 @@ describe('Transaction', () => {
       expect(fsMock.rename).not.toHaveBeenCalled();
     });
 
-    it('should keep an empty log in place when an unsupported legacy log is also present', async () => {
+    it('should back up an old log before isolating an empty legacy log', async () => {
       const emptyPath = '/mock/.tanmi-dock/transactions/legacy-empty.json';
       const emptyError = await legacyEmptyJournalError(emptyPath);
-      fsMock.readdir.mockResolvedValue(['legacy-empty.json', 'legacy-structure.json']);
+      fsMock.readdir
+        .mockResolvedValueOnce(['legacy-empty.json', 'legacy-structure.json'])
+        .mockResolvedValue([]);
+      fsMock.lstat.mockResolvedValue({
+        isSymbolicLink: () => false,
+        isFile: () => true,
+        dev: 1,
+        ino: 2,
+        size: 123,
+        mtimeMs: 1,
+      });
+      fsMock.lstat.mockImplementation(async (target: string) => {
+        if (target.endsWith('.bak')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        return {
+          isSymbolicLink: () => false,
+          isFile: () => true,
+          dev: 1,
+          ino: 2,
+          size: 123,
+          mtimeMs: 1,
+        };
+      });
       journalRepositoryMock.readJson.mockImplementation(async (entry: { filePath: string }) => {
         if (entry.filePath === emptyPath) throw emptyError;
         return {
@@ -842,11 +863,15 @@ describe('Transaction', () => {
       });
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      await expect(Transaction.recoverPendingTransactions()).rejects.toThrow(
-        '日志版本缺失或不受支持'
+      await expect(Transaction.recoverPendingTransactions()).resolves.toBe(0);
+      expect(fsMock.rename).toHaveBeenCalledWith(
+        '/mock/.tanmi-dock/transactions/legacy-structure.json',
+        '/mock/.tanmi-dock/transactions/legacy-structure.json.bak'
       );
-      expect(fsMock.mkdir).not.toHaveBeenCalled();
-      expect(fsMock.rename).not.toHaveBeenCalled();
+      expect(fsMock.rename).toHaveBeenCalledWith(
+        emptyPath,
+        expect.stringMatching(/transactions-quarantine\/legacy-empty\/[^/]+\/legacy-empty\.json$/)
+      );
     });
 
     it('should stop when an empty log cannot be inspected safely', async () => {
@@ -975,7 +1000,7 @@ describe('Transaction', () => {
       expect(fsMock.rm).not.toHaveBeenCalled();
     });
 
-    it('should reject legacy logs without a safety version and keep the file', async () => {
+    it('should read legacy logs without a safety version during read-only inspection', async () => {
       fsMock.readdir.mockResolvedValue(['legacy.json']);
       fsMock.readFile.mockResolvedValue(
         JSON.stringify({
@@ -986,10 +1011,71 @@ describe('Transaction', () => {
           status: 'pending',
         })
       );
+      fsMock.lstat.mockResolvedValue({
+        isSymbolicLink: () => false,
+        isFile: () => true,
+        dev: 1,
+        ino: 2,
+        size: 123,
+        mtimeMs: 1,
+      });
+      fsMock.lstat.mockImplementation(async (target: string) => {
+        if (target.endsWith('.bak')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        return {
+          isSymbolicLink: () => false,
+          isFile: () => true,
+          dev: 1,
+          ino: 2,
+          size: 123,
+          mtimeMs: 1,
+        };
+      });
 
       const { Transaction } = await import('../../src/core/transaction.js');
-      await expect(Transaction.findPending()).rejects.toThrow('日志版本缺失或不受支持');
+      await expect(Transaction.findPending()).resolves.toBeNull();
       expect(fsMock.unlink).not.toHaveBeenCalled();
+    });
+
+    it('should back up a legacy log before write recovery starts over', async () => {
+      fsMock.readdir.mockResolvedValueOnce(['legacy.json']).mockResolvedValue([]);
+      fsMock.readFile.mockResolvedValue(
+        JSON.stringify({
+          id: 'legacy',
+          startTime: '2024-01-01T00:00:00Z',
+          projectPath: '/test/project',
+          operations: [],
+          status: 'pending',
+        })
+      );
+      fsMock.lstat.mockResolvedValue({
+        isSymbolicLink: () => false,
+        isFile: () => true,
+        dev: 1,
+        ino: 2,
+        size: 123,
+        mtimeMs: 1,
+      });
+      fsMock.lstat.mockImplementation(async (target: string) => {
+        if (target.endsWith('.bak')) {
+          throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        }
+        return {
+          isSymbolicLink: () => false,
+          isFile: () => true,
+          dev: 1,
+          ino: 2,
+          size: 123,
+          mtimeMs: 1,
+        };
+      });
+      fsMock.rename.mockResolvedValue(undefined);
+
+      const { Transaction } = await import('../../src/core/transaction.js');
+      await expect(Transaction.recoverPendingTransactions()).resolves.toBe(0);
+      expect(fsMock.rename).toHaveBeenCalledWith(
+        '/mock/.tanmi-dock/transactions/legacy.json',
+        '/mock/.tanmi-dock/transactions/legacy.json.bak'
+      );
     });
 
     it('should reject a log whose file name does not match its transaction id', async () => {

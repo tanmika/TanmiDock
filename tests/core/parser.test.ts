@@ -804,14 +804,14 @@ describe('parseActionCommand', () => {
     expect(result.disableAction).toBe(true);
   });
 
-  it('should parse quoted config and target directories', () => {
+  it('should preserve CodePac literal quote parsing for config and target directories', () => {
     const command = 'codepac install lib1 lib2 --configdir "dir with space" --targetdir "out dir"';
 
     const result = parseActionCommand(command);
 
-    expect(result.libraries).toEqual(['lib1', 'lib2']);
-    expect(result.configDir).toBe('dir with space');
-    expect(result.targetDir).toBe('out dir');
+    expect(result.libraries).toEqual(['lib1', 'lib2', 'with', 'space"', 'dir"']);
+    expect(result.configDir).toBe('"dir');
+    expect(result.targetDir).toBe('"out');
     expect(result.targetDirMode).toBe('explicit');
   });
 
@@ -884,7 +884,7 @@ describe('parseActionCommand', () => {
     expect(result.targetDirMode).toBe('omitted');
   });
 
-  it('should preserve an explicitly empty targetdir for parent target resolution', () => {
+  it('should preserve an explicitly empty targetdir for config-directory resolution', () => {
     const command = 'codepac install libMemoryPool --configdir libTSCoreBase --targetdir ';
 
     const result = parseActionCommand(command);
@@ -895,25 +895,26 @@ describe('parseActionCommand', () => {
     expect(result.targetDirMode).toBe('empty');
   });
 
-  it.each(['""', "''"])('should preserve quoted empty targetdir %s and continue parsing libraries', (emptyValue) => {
+  it.each(['""', "''"])('should preserve quoted targetdir token %s as CodePac does', (emptyValue) => {
     const command = `codepac install lib1 --targetdir ${emptyValue} lib2 --configdir deps`;
 
     const result = parseActionCommand(command);
 
     expect(result.libraries).toEqual(['lib1', 'lib2']);
     expect(result.configDir).toBe('deps');
-    expect(result.targetDir).toBe('');
-    expect(result.targetDirMode).toBe('empty');
+    expect(result.targetDir).toBe(emptyValue);
+    expect(result.targetDirMode).toBe('explicit');
   });
 
-  it('should preserve an empty short targetdir before another option', () => {
+  it('should reject a short targetdir option before another option', () => {
     const command = 'codepac install lib1 -td -dc -cd deps';
 
-    const result = parseActionCommand(command);
+    expect(() => parseActionCommand(command)).toThrow('-td 缺少参数值');
+  });
 
-    expect(result.targetDir).toBe('');
-    expect(result.targetDirMode).toBe('empty');
-    expect(result.disableAction).toBe(true);
+  it('should reject a bare targetdir option without a value', () => {
+    expect(() => parseActionCommand('codepac install lib1 --configdir deps --targetdir'))
+      .toThrow('--targetdir 缺少参数值');
   });
 
   it('should use the last targetdir occurrence including an explicit empty value', () => {
@@ -961,6 +962,35 @@ describe('buildActionExecutionPlan', () => {
     expect(plan.nestedTargetDir).toBe('/project/3rdparty/runtime/childTarget');
     expect(plan.effectiveCodepacPlatforms).toEqual(['mac']);
     expect(plan.libraries).toEqual(['libNested']);
+  });
+
+  it('should use the nested config directory when targetdir is omitted', () => {
+    const options = {
+      parentConfigPath: '/project/3rdparty/options/codepac-dep.json',
+      parentTargetDir: '/project/3rdparty/runtime',
+      inheritedCodepacPlatforms: ['mac'],
+    };
+    const omitted = buildActionExecutionPlan(
+      { command: 'codepac install libNested --configdir childCfg' },
+      options
+    );
+    expect(omitted.nestedConfigPath).toBe('/project/3rdparty/runtime/childCfg/codepac-dep.json');
+    expect(omitted.nestedTargetDir).toBe('/project/3rdparty/runtime/childCfg');
+  });
+
+  it('should use the parent target directory when targetdir is explicitly empty', () => {
+    const options = {
+      parentConfigPath: '/project/3rdparty/options/codepac-dep.json',
+      parentTargetDir: '/project/3rdparty/runtime',
+      inheritedCodepacPlatforms: ['mac'],
+    };
+    const empty = buildActionExecutionPlan(
+      { command: 'codepac install libNested --configdir childCfg --targetdir ' },
+      options
+    );
+
+    expect(empty.nestedConfigPath).toBe('/project/3rdparty/runtime/childCfg/codepac-dep.json');
+    expect(empty.nestedTargetDir).toBe('/project/3rdparty/runtime');
   });
 
   it('should resolve nested action configdir from the previous action target directory', () => {
@@ -1029,5 +1059,28 @@ describe('buildActionExecutionPlan', () => {
 
     expect(plan.inheritedDownloadOptions).toEqual({ fullGit: false, unshallow: true, disableSparse: false });
     expect(plan.effectiveDownloadOptions).toEqual({ fullGit: true, unshallow: true, disableSparse: false });
+  });
+
+  it('keeps lightweight download as the default and preserves every explicit mode', () => {
+    const lightweight = buildActionExecutionPlan(
+      { command: 'codepac install libNested --configdir childCfg' },
+      { parentConfigPath: '/project/3rdparty/codepac-dep.json', parentTargetDir: '/project/3rdparty' }
+    );
+    const fullGit = buildActionExecutionPlan(
+      { command: 'codepac install libNested --configdir childCfg --fullgit' },
+      { parentConfigPath: '/project/3rdparty/codepac-dep.json', parentTargetDir: '/project/3rdparty' }
+    );
+    const inheritedFullGit = buildActionExecutionPlan(
+      { command: 'codepac install libNested --configdir childCfg' },
+      {
+        parentConfigPath: '/project/3rdparty/codepac-dep.json',
+        parentTargetDir: '/project/3rdparty',
+        inheritedDownloadOptions: { fullGit: true },
+      }
+    );
+
+    expect(lightweight.effectiveDownloadOptions).toEqual({ fullGit: false, unshallow: false, disableSparse: false });
+    expect(fullGit.effectiveDownloadOptions).toEqual({ fullGit: true, unshallow: false, disableSparse: false });
+    expect(inheritedFullGit.effectiveDownloadOptions).toEqual({ fullGit: true, unshallow: false, disableSparse: false });
   });
 });

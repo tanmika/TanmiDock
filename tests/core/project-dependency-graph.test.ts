@@ -160,6 +160,34 @@ describe('project dependency graph', () => {
     });
   });
 
+  it('does not pass parent vars into nested dependency nodes', async () => {
+    const nestedDir = path.join(thirdPartyDir, 'nested-vars');
+    await writeConfig(nestedDir, {
+      version: '1.0.0',
+      vars: { CHILD: 'child-value' },
+      repos: {
+        common: [{ ...repo('nested-vars-lib'), sparse: { common: ['include'] } }],
+      },
+    });
+    const result = await resolveDependencyAction({
+      projectRoot,
+      candidate: {
+        action: { command: 'codepac install nested-vars-lib --configdir nested-vars' },
+        parentConfigPath: path.join(thirdPartyDir, 'codepac-dep.json'),
+        parentTargetDir: thirdPartyDir,
+        source: 'direct',
+      },
+      inheritedCodepacPlatforms: ['mac'],
+      inheritedLinkPlatforms: ['macOS'],
+      inheritedVars: { PARENT_ONLY: 'must-not-leak' },
+    });
+
+    expect(result.status).toBe('resolved');
+    expect(result.vars).toEqual({ CHILD: 'child-value' });
+    expect(result.nodes[0].effectiveVars).toEqual({ CHILD: 'child-value' });
+    expect(result.nodes[0].effectiveVars).not.toHaveProperty('PARENT_ONLY');
+  });
+
   it('skips nested actions that are outside the parent install selection', async () => {
     const nestedDir = path.join(thirdPartyDir, 'parent');
     await writeConfig(nestedDir, {

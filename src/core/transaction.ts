@@ -65,8 +65,15 @@ interface LegacyEmptyTransactionLog {
   identity: JournalFileIdentity;
 }
 
+interface LegacyUnsupportedTransactionLog {
+  sourcePath: string;
+  identity: JournalFileIdentity;
+  reason: string;
+}
+
 interface ReadStoredLogsOptions {
   quarantineLegacyEmpty?: boolean;
+  quarantineLegacyUnsupported?: boolean;
 }
 
 export interface TransactionRecoveryOptions {
@@ -101,6 +108,36 @@ function transactionJournalEntry(logPath: string): JournalFileEntry {
 function transactionFileIdentityDescription(identity: JournalFileIdentity | undefined): string {
   if (!identity) return 'missing';
   return `device=${identity.device},inode=${identity.inode},size=${identity.size},mtimeMs=${identity.modifiedTimeMs}`;
+}
+
+function isLegacyTransactionLog(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  // 旧版日志缺少安全版本和物理根目录，只能在升级时备份后重新开始。
+  return (
+    candidate.version === undefined &&
+    typeof candidate.id === 'string' &&
+    TRANSACTION_ID_PATTERN.test(candidate.id) &&
+    typeof candidate.startTime === 'string' &&
+    Number.isFinite(Date.parse(candidate.startTime)) &&
+    typeof candidate.projectPath === 'string' &&
+    Array.isArray(candidate.operations) &&
+    typeof candidate.status === 'string' &&
+    TRANSACTION_STATUSES.has(candidate.status as TransactionLog['status'])
+  );
+}
+
+async function readJournalIdentity(filePath: string): Promise<JournalFileIdentity> {
+  const stat = await fs.lstat(filePath);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`持久日志必须是普通文件: ${filePath}`);
+  }
+  return {
+    device: Number(stat.dev),
+    inode: Number(stat.ino),
+    size: Number(stat.size),
+    modifiedTimeMs: Number(stat.mtimeMs),
+  };
 }
 
 /** 历史空日志统一保留在固定隔离区，批次目录用于避免同名文件互相覆盖。 */
@@ -578,7 +615,10 @@ export class Transaction {
   static async recoverPendingTransactions(
     options: TransactionRecoveryOptions = {}
   ): Promise<number> {
-    await Transaction.readStoredLogs({ quarantineLegacyEmpty: true });
+    await Transaction.readStoredLogs({
+      quarantineLegacyEmpty: true,
+      quarantineLegacyUnsupported: true,
+    });
 
     let recovered = 0;
     while (true) {
@@ -612,6 +652,7 @@ export class Transaction {
     const txDir = getTransactionDir();
     const logs: StoredTransactionLog[] = [];
     const legacyEmptyLogs: LegacyEmptyTransactionLog[] = [];
+    const legacyUnsupportedLogs: LegacyUnsupportedTransactionLog[] = [];
 
     try {
       debug(
@@ -642,6 +683,21 @@ export class Transaction {
             }
             throw err;
           }
+          if (isLegacyTransactionLog(parsed)) {
+            if (!options.quarantineLegacyUnsupported) {
+              warn(
+                `[transaction] 旧版事务日志已识别并保留: source=${logPath}, ` +
+                  `reason=legacy-schema, state=read-only`
+              );
+              continue;
+            }
+            legacyUnsupportedLogs.push({
+              sourcePath: logPath,
+              identity: await readJournalIdentity(logPath),
+              reason: 'legacy-schema',
+            });
+            continue;
+          }
           const log = validateTransactionLog(parsed, logPath);
           await Transaction.assertPhysicalRoots(log);
           logs.push({ log, logPath });
@@ -662,9 +718,13 @@ export class Transaction {
       if (legacyEmptyLogs.length > 0) {
         await Transaction.quarantineLegacyEmptyLogs(legacyEmptyLogs);
       }
+      if (legacyUnsupportedLogs.length > 0) {
+        await Transaction.quarantineLegacyUnsupportedLogs(legacyUnsupportedLogs);
+      }
       debug(
         `[transaction] 事务日志枚举完成: directory=${txDir}, files=${entries.length}, ` +
-          `recoverable=${logs.length}, quarantined=${legacyEmptyLogs.length}, stage=complete`
+          `recoverable=${logs.length}, quarantinedEmpty=${legacyEmptyLogs.length}, ` +
+          `quarantinedLegacy=${legacyUnsupportedLogs.length}, stage=complete`
       );
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
@@ -728,6 +788,42 @@ export class Transaction {
     warn(
       `[transaction] 旧版空事务日志隔离完成: source=${getTransactionDir()}, target=${batchDir}, count=${legacyEmptyLogs.length}, state=completed`
     );
+  }
+
+  /** 将可识别的旧版事务日志改名为 .bak，保留证据后允许写入命令创建新事务。 */
+  private static async quarantineLegacyUnsupportedLogs(
+    legacyLogs: LegacyUnsupportedTransactionLog[]
+  ): Promise<void> {
+    for (const legacyLog of legacyLogs) {
+      let targetPath = `${legacyLog.sourcePath}.bak`;
+      try {
+        await fs.lstat(targetPath);
+        targetPath = `${legacyLog.sourcePath}.bak.${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      try {
+        await journalFileRepository.moveIfIdentityMatches(
+          legacyLog.sourcePath,
+          targetPath,
+          legacyLog.identity
+        );
+      } catch (err) {
+        const identityError = err instanceof JournalFileError ? err : undefined;
+        warn(
+          `[transaction] 旧版事务日志备份失败: source=${legacyLog.sourcePath}, ` +
+            `target=${targetPath}, expected=${transactionFileIdentityDescription(legacyLog.identity)}, ` +
+            `actual=${transactionFileIdentityDescription(identityError?.actualIdentity)}, ` +
+            `reason=${legacyLog.reason}, state=blocked, message=${(err as Error).message}`
+        );
+        throw new Error(`旧版事务日志备份失败 ${legacyLog.sourcePath}: ${(err as Error).message}`);
+      }
+      warn(
+        `[transaction] 旧版事务日志已备份: source=${legacyLog.sourcePath}, ` +
+          `target=${targetPath}, identity=${transactionFileIdentityDescription(legacyLog.identity)}, ` +
+          `reason=${legacyLog.reason}, state=quarantined`
+      );
+    }
   }
 
   private static async assertPhysicalRoots(log: TransactionLog): Promise<void> {

@@ -2996,6 +2996,14 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
         platforms,
         codepacPlatforms,
         vars: configVars,
+        // CodePac 将顶层的完整 Git 模式追加到每个嵌套 install action。
+        // td 的配置以 gitLightweightDownload 表达同一选择，因此根 action
+        // 必须带上对应下载选项，后续 action 才能继续继承该模式。
+        downloadOptions: {
+          fullGit: !gitLightweightDownload,
+          unshallow: false,
+          disableSparse: false,
+        },
       },
       tx,
       platformSupplementCoordinator,

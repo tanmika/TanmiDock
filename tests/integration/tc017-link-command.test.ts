@@ -4600,7 +4600,9 @@ describe('TC-017: link 命令测试', () => {
             common: [
               {
                 name: 'levelOne',
-                command: 'codepac install libFirstNestedAction --configdir NestedLevelOne --targetdir Generated',
+                // CodePac 会把当前 install 的库名传给子进程；只有父 action
+                // 同时声明二级 action 使用的库，子进程才会继续执行该 action。
+                command: 'codepac install libFirstNestedAction libSecondNestedAction --configdir NestedLevelOne --targetdir Generated',
               },
             ],
           },
