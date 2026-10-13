@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-beta9] - 2026-10-13
+
+### Fixed
+
+- `exclude_delete_dir` 合并时自动丢弃目标已经不存在的失效符号链接并继续替换，避免旧缓存损坏导致用户手动 reset；仍对超出 Store 管理范围的有效外部链接保持拒绝。
+- Git 轻量下载失败且半成品无法直接删除时，先隔离半成品并继续 CodePac 下载；隔离也失败时才停止并保留原始错误。
+- 完整 General 下载结果遇到已登记但已经缺失的旧平台目录时继续转换为 General；布局转换前清理 `usedBy` 中没有项目登记的孤立 hash。
+- General 转平台的 sparse 下载缺少历史项目平台时，自动取消 sparse 规则重试完整来源；完整来源仍缺少目标平台时保留 General 并停止。
+- Git 轻量下载超时时清理半成品并回退 CodePac；用户信号中断不再继续其他下载方式。
+- 移除没有生产调用方的废弃 `store.absorb()` 接口及其文档和测试。
+
 ## [1.1.0-beta8] - 2026-09-29
 
 ### Fixed

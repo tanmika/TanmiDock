@@ -107,15 +107,6 @@ const libPath = store.getLibraryPath('/store', 'mylib', 'abc123');
 
 获取库的完整路径。不存在时返回 `null`。
 
-### `absorb(sourcePath, libName, commit): Promise<string>`
-
-将本地库目录移入 Store。使用原子重命名，避免 TOCTOU 竞态条件。
-
-```typescript
-const storePath = await store.absorb('/project/3rdparty/lib', 'lib', 'abc123');
-// 源目录被移动到 Store，返回 Store 中的路径
-```
-
 ### `copy(sourcePath, libName, commit): Promise<string>`
 
 复制库到 Store（不删除源目录）。使用文件锁保护。

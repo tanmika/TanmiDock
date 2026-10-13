@@ -219,59 +219,6 @@ describe('store', () => {
     });
   });
 
-  describe('absorb', () => {
-    it('should move directory to store with platform', async () => {
-      configMock.getStorePath.mockResolvedValue('/store');
-      fsMock.mkdir.mockResolvedValue(undefined);
-      fsMock.rename.mockResolvedValue(undefined);
-
-      const { absorb } = await import('../../src/core/store.js');
-      const result = await absorb('/source/lib', 'mylib', 'abc123', 'macOS');
-
-      expect(result).toBe(path.join('/store', 'mylib', 'abc123', 'macOS'));
-      expect(fsMock.rename).toHaveBeenCalledWith(
-        '/source/lib',
-        path.join('/store', 'mylib', 'abc123', 'macOS')
-      );
-    });
-
-    it('should throw when library already exists (ENOTEMPTY)', async () => {
-      configMock.getStorePath.mockResolvedValue('/store');
-      fsMock.mkdir.mockResolvedValue(undefined);
-      const err = new Error('ENOTEMPTY') as NodeJS.ErrnoException;
-      err.code = 'ENOTEMPTY';
-      fsMock.rename.mockRejectedValue(err);
-
-      const { absorb } = await import('../../src/core/store.js');
-
-      await expect(absorb('/source/lib', 'mylib', 'abc123', 'macOS')).rejects.toThrow('库已存在于 Store 中');
-    });
-
-    it('should throw when library already exists (EEXIST)', async () => {
-      configMock.getStorePath.mockResolvedValue('/store');
-      fsMock.mkdir.mockResolvedValue(undefined);
-      const err = new Error('EEXIST') as NodeJS.ErrnoException;
-      err.code = 'EEXIST';
-      fsMock.rename.mockRejectedValue(err);
-
-      const { absorb } = await import('../../src/core/store.js');
-
-      await expect(absorb('/source/lib', 'mylib', 'abc123', 'macOS')).rejects.toThrow('库已存在于 Store 中');
-    });
-
-    it('should rethrow other errors', async () => {
-      configMock.getStorePath.mockResolvedValue('/store');
-      fsMock.mkdir.mockResolvedValue(undefined);
-      const err = new Error('Permission denied') as NodeJS.ErrnoException;
-      err.code = 'EPERM';
-      fsMock.rename.mockRejectedValue(err);
-
-      const { absorb } = await import('../../src/core/store.js');
-
-      await expect(absorb('/source/lib', 'mylib', 'abc123', 'macOS')).rejects.toThrow('Permission denied');
-    });
-  });
-
   describe('absorbLib', () => {
     it('should move platform directories to Store', async () => {
       configMock.getStorePath.mockResolvedValue('/store');

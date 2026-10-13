@@ -6,6 +6,7 @@ import { getBaseKeyForCodepac } from '../platform.js';
 import { analyzeDownloadedArtifact } from './downloaded-artifact-analyzer.js';
 import { tryDownloadWithGit, generateTempDirName } from './git-lightweight-downloader.js';
 import { install } from './codepac-client.js';
+import { ProcessExecutionError } from './process-runner.js';
 
 export interface DependencyDownloadOptions {
   url: string;
@@ -68,6 +69,12 @@ export class DependencyDownloadError extends Error {
 
 function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
+function canFallbackAfterGitFailure(error: unknown): boolean {
+  if (!(error instanceof ProcessExecutionError)) return true;
+  // 用户中断代表主动停止当前命令；超时属于下载方式失败，允许切换一次 CodePac。
+  return !error.result.signal;
+}
+
 function observe<T extends unknown[]>(label: string, callback: ((...args: T) => void) | undefined, ...args: T): void {
   if (!callback) return;
   try {
@@ -124,14 +131,51 @@ export async function downloadDependency(options: DependencyDownloadOptions): Pr
         }, tempDir, libDir);
       } catch (error) {
         attempts.push({ backend: 'git', stage: 'git', error });
+        if (!canFallbackAfterGitFailure(error)) {
+          logger.warn(
+            `[download-service] Git 下载被用户信号中断，停止 CodePac 回退: ` +
+              `lib=${options.libName}, commit=${options.commit}, ` +
+              `signal=${error instanceof ProcessExecutionError ? error.result.signal ?? 'unknown' : 'unknown'}, ` +
+              'action=stop-after-user-interrupt'
+          );
+          throw new DependencyDownloadError(
+            `Git 轻量下载被中断，不切换 CodePac: ${messageOf(error)}`,
+            { stage: 'git', backend: 'git', primaryError: error, attempts }
+          );
+        }
+        if (error instanceof ProcessExecutionError && error.result.timedOut) {
+          logger.warn(
+            `[download-service] Git 下载超时，清理后回退 CodePac: ` +
+              `lib=${options.libName}, commit=${options.commit}, ` +
+              `durationMs=${error.result.durationMs}, action=continue-codepac-after-timeout`
+          );
+        }
         observe('onProgress', options.onProgress, `Git 轻量下载失败，切换 codepac 下载: ${messageOf(error)}`);
         const cleanup = await removeDirectory(libDir);
         if (cleanup.status === 'failed') {
-          throw new DependencyDownloadError(`Git 轻量下载失败: ${messageOf(error)}; 半成品清理失败: ${messageOf(cleanup.error)}`, {
-            stage: 'fallback-cleanup', backend: 'git', primaryError: error, attempts, cleanup,
-          });
+          const quarantinePath = `${libDir}.tanmi-dock-git-failed-${Date.now()}`;
+          try {
+            await fs.rename(libDir, quarantinePath);
+            logger.warn(
+              `[download-service] Git 半成品删除失败，已隔离后继续 CodePac: ` +
+                `lib=${options.libName}, source=${libDir}, quarantine=${quarantinePath}, ` +
+                `cleanupError=${messageOf(cleanup.error)}, action=continue-codepac`
+            );
+          } catch (quarantineError) {
+            throw new DependencyDownloadError(
+              `Git 轻量下载失败: ${messageOf(error)}; 半成品清理和隔离均失败: ${messageOf(quarantineError)}`,
+              {
+                stage: 'fallback-cleanup',
+                backend: 'git',
+                primaryError: error,
+                attempts,
+                cleanup,
+              }
+            );
+          }
+        } else {
+          logger.debug(`[download-service] Git 半成品已清理，允许切换: lib=${options.libName}`);
         }
-        logger.debug(`[download-service] Git 半成品已清理，允许切换: lib=${options.libName}`);
       }
     }
     if (!gitCompleted) {

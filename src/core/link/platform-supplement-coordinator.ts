@@ -28,6 +28,8 @@ export interface PlatformSupplementAssessment {
 export interface PlatformSupplementGeneralCompatibility {
   mode: 'import-general' | 'convert-platform-layout';
   platforms: string[];
+  /** 旧平台目录缺失时，等待统一布局转换完成项目链接。 */
+  deferProjectLink?: boolean;
 }
 
 export interface PlatformSupplementResult {

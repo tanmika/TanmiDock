@@ -7,6 +7,7 @@ import {
   success,
   warn,
 } from '../utils/logger.js';
+import { formatVersionedError } from '../utils/app-version.js';
 import type {
   LinkScopeParallelProgress,
   LinkScopePresentation,
@@ -28,7 +29,7 @@ function output(level: Level, text: string, manager?: LinkScopeParallelProgress)
       warn: '[warn]',
       error: '[err]',
     };
-    manager.log(`${prefixes[level]} ${text}`);
+    manager.log(`${prefixes[level]} ${level === 'error' ? formatVersionedError(text) : text}`);
     return;
   }
   const writers = { info, success, hint, warn, error };

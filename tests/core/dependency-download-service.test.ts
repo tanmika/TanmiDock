@@ -9,6 +9,7 @@ vi.mock('../../src/core/download/codepac-client.js', () => client);
 vi.mock('../../src/core/download/downloaded-artifact-analyzer.js', () => analyzer);
 
 import { downloadDependency, DependencyDownloadError } from '../../src/core/download/dependency-download-service.js';
+import { ProcessExecutionError } from '../../src/core/download/process-runner.js';
 
 const request = () => ({
   url: 'https://example.invalid/repo.git', commit: 'abcdef1234567890', branch: 'main', libName: `service-${Date.now()}`,
@@ -62,12 +63,62 @@ describe('dependency download service', () => {
     expect(client.install).toHaveBeenCalledOnce();
   });
 
-  it('Git 半成品清理失败时停止切换并保留错误原因', async () => {
+  it('Git 超时后清理半成品并切换 CodePac', async () => {
+    git.tryDownloadWithGit.mockRejectedValue(new ProcessExecutionError('git timeout', {
+      started: true,
+      exitCode: null,
+      signal: null,
+      timedOut: true,
+      durationMs: 600000,
+      stdoutTail: '',
+      stderrTail: '',
+    }));
+
+    await downloadDependency(request());
+
+    expect(client.install).toHaveBeenCalledOnce();
+  });
+
+  it('Git 被用户信号中断时不切换 CodePac', async () => {
+    git.tryDownloadWithGit.mockRejectedValue(new ProcessExecutionError('git interrupted', {
+      started: true,
+      exitCode: null,
+      signal: 'SIGINT',
+      durationMs: 100,
+      stdoutTail: '',
+      stderrTail: '',
+    }));
+
+    await expect(downloadDependency(request())).rejects.toMatchObject({
+      stage: 'git',
+      backend: 'git',
+    });
+    expect(client.install).not.toHaveBeenCalled();
+  });
+
+  it('Git 半成品删除失败但可隔离时继续 CodePac 下载', async () => {
+    git.tryDownloadWithGit.mockRejectedValue(new Error('git failed'));
+    const fs = await import('fs/promises');
+    const tempDirCreated = vi.fn(async (_tempDir: string, libDir: string) => {
+      await fs.default.mkdir(libDir, { recursive: true });
+      await fs.default.writeFile(`${libDir}/partial.txt`, 'partial');
+    });
+    const rm = vi.spyOn(fs.default, 'rm').mockRejectedValueOnce(new Error('cannot clean'));
+    await expect(downloadDependency({ ...request(), onTempDirCreated: tempDirCreated })).resolves.toMatchObject({
+      platformDirs: ['macOS'],
+    });
+    expect(client.install).toHaveBeenCalledOnce();
+    rm.mockRestore();
+  });
+
+  it('Git 半成品清理和隔离都失败时停止切换并保留错误原因', async () => {
     git.tryDownloadWithGit.mockRejectedValue(new Error('git failed'));
     const fs = await import('fs/promises');
     const rm = vi.spyOn(fs.default, 'rm').mockRejectedValueOnce(new Error('cannot clean'));
+    const rename = vi.spyOn(fs.default, 'rename').mockRejectedValueOnce(new Error('cannot quarantine'));
     await expect(downloadDependency(request())).rejects.toMatchObject({ stage: 'fallback-cleanup' });
     expect(client.install).not.toHaveBeenCalled();
+    rename.mockRestore();
     rm.mockRestore();
   });
 

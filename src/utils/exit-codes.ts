@@ -3,6 +3,8 @@
  * 兼容 BSD sysexits.h + 自定义扩展
  */
 
+import { formatVersionedError } from './app-version.js';
+
 export const EXIT_CODES = {
   // 标准退出码
   SUCCESS: 0, // 成功
@@ -102,7 +104,7 @@ export const EXIT_CODE_DESCRIPTIONS: Record<ExitCode, string> = {
 export function exit(code: ExitCode, message?: string): never {
   if (message) {
     const prefix = code === EXIT_CODES.SUCCESS ? '[ok]' : '[err]';
-    console.error(`${prefix} ${message}`);
+    console.error(`${prefix} ${code === EXIT_CODES.SUCCESS ? message : formatVersionedError(message)}`);
   }
   process.exit(code);
 }

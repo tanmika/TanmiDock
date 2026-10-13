@@ -13,6 +13,7 @@ const logger = vi.hoisted(() => ({
 vi.mock('../../src/utils/logger.js', () => logger);
 
 import { defaultLinkScopePresentation } from '../../src/commands/link-scope-presentation.js';
+import { getAppVersion } from '../../src/utils/app-version.js';
 import type { LinkScopePresentationEvent } from '../../src/core/link/types.js';
 
 function expectNoUndefinedOutput(): void {
@@ -199,11 +200,18 @@ describe('link 单作用域命令展示适配器', () => {
       libName: 'libB',
       error: new Error('network failed'),
     });
+    presentation.present({
+      kind: 'dependency',
+      action: 'download-import-failed',
+      libName: 'libPixPie',
+      error: new Error('exclude_delete_dir 链接保留失败'),
+    });
     presentation.present({ kind: 'scope', action: 'blank-line' });
     presentation.present({ kind: 'scope', action: 'section-break' });
 
     expect(manager.log.mock.calls.map(([message]) => message)).toEqual([
       '[warn] libB 下载失败: network failed',
+      `[err] [td v${getAppVersion()}] libPixPie Store 导入或项目处理失败: exclude_delete_dir 链接保留失败`,
       '',
       '----------------------------------------',
     ]);

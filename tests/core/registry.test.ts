@@ -3227,6 +3227,21 @@ describe('registry', () => {
         expect(registry.getStore('libA:commit-a:wasm')?.usedBy).toEqual([projectHash]);
         expect(registry.getStore('libA:commit-a:wasm')?.unlinkedAt).toBeUndefined();
       });
+
+      it('removes only missing project registrations without inspecting project paths', async () => {
+        const { registry } = await createReferencedProject();
+        const missingHash = 'missing-project-hash';
+        registry.updateStore('libA:commit-a:wasm', {
+          usedBy: [...(registry.getStore('libA:commit-a:wasm')?.usedBy ?? []), missingHash],
+        });
+
+        expect(registry.cleanMissingProjectReferences('libA', 'commit-a')).toEqual([missingHash]);
+
+        expect(registry.getStore('libA:commit-a:wasm')?.usedBy).toEqual([
+          registry.hashPath('/Volumes/offline/project-a'),
+        ]);
+        expect(fsMock.access).not.toHaveBeenCalled();
+      });
     });
 
     it('returns parsed and isolated manual unavailable rules', async () => {

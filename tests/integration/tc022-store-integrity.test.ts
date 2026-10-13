@@ -1022,7 +1022,7 @@ describe('TC-022: Store 完整性校验', () => {
       expect(registryAfter.stores[`${libName}:${commit}:macOS`]).toBeUndefined();
     });
 
-    it('平台 v1 物理内容缺失且下载为 General 时保持现场并停止', async () => {
+    it('平台 v1 物理内容缺失且下载为 General 时继续转换', async () => {
       env = await createTestEnv();
       const libName = 'legacy-general-unusable-lib';
       const commit = 'c261c7f020044008f13624f60a96e1d2b7a1d386';
@@ -1036,28 +1036,26 @@ describe('TC-022: Store 完整性校验', () => {
       const storePlatformPath = path.join(env.storeDir, libName, commit, 'macOS');
       await fs.rm(storePlatformPath, { recursive: true, force: true });
       const localPath = path.join(env.projectDir, '3rdparty', libName);
-      await fs.mkdir(path.join(localPath, '.git'), { recursive: true });
-      await fs.writeFile(path.join(localPath, '.git', 'commit_hash'), commit, 'utf-8');
-      await fs.writeFile(path.join(localPath, 'expanded.h'), 'expanded local content', 'utf-8');
-      const entryBefore = structuredClone(await getStoreEntry(env, libName, commit, 'macOS'));
+      await fs.symlink(storePlatformPath, localPath, 'dir');
       await mockGeneralDownloadToTemp(env, libName, {
         'general-only.h': 'downloaded general content',
       });
 
-      await expect(runCommand(
+      await runCommand(
         'link',
         { platform: ['macOS'], download: true, yes: true },
         env,
         env.projectDir
-      )).rejects.toThrow();
+      );
 
-      expect(await getStoreEntry(env, libName, commit, 'macOS')).toEqual(entryBefore);
+      expect(await getStoreEntry(env, libName, commit, 'macOS')).toBeUndefined();
       await expect(fs.access(storePlatformPath)).rejects.toThrow();
-      await expect(fs.readFile(path.join(localPath, 'expanded.h'), 'utf-8'))
-        .resolves.toBe('expanded local content');
+      expect((await fs.lstat(localPath)).isSymbolicLink()).toBe(false);
       await expect(
-        fs.access(path.join(env.storeDir, libName, commit, '_shared', 'general-only.h'))
-      ).rejects.toThrow();
+        fs.readFile(path.join(env.storeDir, libName, commit, '_shared', 'general-only.h'), 'utf-8')
+      ).resolves.toBe('downloaded general content');
+      await expect(fs.readFile(path.join(localPath, 'general-only.h'), 'utf-8'))
+        .resolves.toBe('downloaded general content');
     });
 
     it('link 重新下载失败时应输出修复失败提示', async () => {

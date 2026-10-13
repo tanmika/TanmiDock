@@ -20,6 +20,7 @@ import {
   warn,
   withStdoutLogsSuppressed,
 } from '../../src/utils/logger.js';
+import { getAppVersion } from '../../src/utils/app-version.js';
 
 describe('logger', () => {
   afterEach(() => {
@@ -83,7 +84,7 @@ describe('logger', () => {
     });
 
     expect(logSpy).not.toHaveBeenCalled();
-    expect(errorSpy).toHaveBeenCalledWith('[err] visible-error');
+    expect(errorSpy).toHaveBeenCalledWith(`[err] [td v${getAppVersion()}] visible-error`);
   });
 
   it('should preserve nested suppression until the outer operation completes', async () => {

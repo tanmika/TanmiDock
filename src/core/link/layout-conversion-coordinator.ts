@@ -200,6 +200,23 @@ function nestedStoreKeys(
   ))];
 }
 
+async function cleanMissingProjectReferences(
+  request: LinkLayoutConversionRequest,
+  libName: string,
+  commit: string
+): Promise<string[]> {
+  const cleaner = request.registry.cleanMissingProjectReferences;
+  if (typeof cleaner !== 'function') return [];
+  const removed = cleaner.call(request.registry, libName, commit);
+  if (removed.length > 0) await request.registry.save();
+  debug(
+    `[link-layout] 缺失项目登记处理完成: requestId=${request.requestId}, ` +
+      `lib=${libName}, commit=${commit}, removed=${removed.join(',') || 'none'}, ` +
+      `count=${removed.length}, action=continue-layout-conversion`
+  );
+  return removed;
+}
+
 function assertProjectFile(projectRoot: string, target: string, label: string): string {
   const root = path.resolve(projectRoot);
   const resolved = path.resolve(target);
@@ -447,6 +464,7 @@ export class LinkLayoutConversionCoordinator {
     let nextCurrentProject = structuredClone(currentProject);
     for (const conversionRequest of this.generalQueue.list()) {
       const { dependency, downloadResult, stages } = conversionRequest;
+      await cleanMissingProjectReferences(request, dependency.libName, dependency.commit);
       const oldEntries = request.registry.getPersistedLibraryStores(
         dependency.libName,
         dependency.commit
@@ -634,6 +652,11 @@ export class LinkLayoutConversionCoordinator {
   ): Promise<ProjectInfo> {
     let nextCurrentProject = structuredClone(currentProject);
     for (const conversionRequest of this.platformQueue.list()) {
+      await cleanMissingProjectReferences(
+        request,
+        conversionRequest.dependency.libName,
+        conversionRequest.dependency.commit
+      );
       const generalStoreKey = request.registry.getStoreKey(
         conversionRequest.dependency.libName,
         conversionRequest.dependency.commit,
@@ -846,25 +869,91 @@ export class LinkLayoutConversionCoordinator {
         `missing=${missingPlatforms.join(',')}, sparse=${JSON.stringify(request.dependency.sparse ?? null)}, ` +
         `varKeys=${formatVariableKeys(request.vars)}, gitLightweightDownload=${request.useGitLightweightDownload}, fullGit=${request.fullGit ?? false}, unshallow=${request.unshallow ?? false}, disableSparse=${request.disableSparse ?? false}`
     );
-    const [outcome] = await new LinkDownloadCoordinator().execute([{
-      requestId: `${requestId}:layout-expansion:${request.dependency.libName}@${request.dependency.commit}`,
-      stage: 'layout-expansion',
-      purpose: 'layout-expansion',
-      libName: request.dependency.libName,
-      commit: request.dependency.commit,
-      platforms: requiredPlatforms,
-      sparse: request.dependency.sparse,
-      vars: request.vars,
-      url: request.dependency.url,
-      branch: request.dependency.branch,
-      gitLightweightDownload: request.useGitLightweightDownload,
-      fullGit: request.fullGit,
-      unshallow: request.unshallow,
-      disableSparse: request.disableSparse,
-    }]);
-    if (outcome.status === 'failed') throw outcome.error;
-    const expandedPlatforms = [...new Set(outcome.result.platformDirs)].sort();
+    const coordinator = new LinkDownloadCoordinator();
+    const download = async (disableSparse: boolean | undefined) => {
+      const [outcome] = await coordinator.execute([{
+        requestId: `${requestId}:layout-expansion:${request.dependency.libName}@${request.dependency.commit}:${disableSparse ? 'full-source' : 'requested-source'}`,
+        stage: 'layout-expansion',
+        purpose: 'layout-expansion',
+        libName: request.dependency.libName,
+        commit: request.dependency.commit,
+        platforms: requiredPlatforms,
+        sparse: request.dependency.sparse,
+        vars: request.vars,
+        url: request.dependency.url,
+        branch: request.dependency.branch,
+        gitLightweightDownload: request.useGitLightweightDownload,
+        fullGit: request.fullGit,
+        unshallow: request.unshallow,
+        disableSparse,
+      }]);
+      if (outcome.status === 'failed') throw outcome.error;
+      return outcome;
+    };
+
+    let outcome = await download(request.disableSparse);
+    let expandedPlatforms = [...new Set(outcome.result.platformDirs)].sort();
     missingPlatforms = requiredPlatforms.filter((platform) => !expandedPlatforms.includes(platform));
+    const canRetryFullSource = missingPlatforms.length > 0 &&
+      !request.disableSparse && request.dependency.sparse !== undefined;
+    if (canRetryFullSource) {
+      info(
+        `${request.dependency.libName} 平台补充下载缺少 [${missingPlatforms.join(', ')}]，` +
+        '正在取消 sparse 规则重新下载完整来源...'
+      );
+      debug(
+        `[link-platform-layout] 历史项目平台补充下载重试: requestId=${requestId}, ` +
+          `lib=${request.dependency.libName}, commit=${request.dependency.commit}, ` +
+          `missing=${missingPlatforms.join(',')}, action=retry-with-full-source`
+      );
+      let retryOutcome: Awaited<ReturnType<LinkDownloadCoordinator['execute']>>[number];
+      try {
+        retryOutcome = await download(true);
+      } catch (cause) {
+        await cleanupLinkDownloadTempDir(
+          {
+            requestId: outcome.requestId,
+            stage: 'layout-expansion',
+            cleanupStage: 'platform-layout-conversion-expanded-download-retry-failed',
+            purpose: 'layout-expansion',
+            libName: request.dependency.libName,
+            commit: request.dependency.commit,
+            platforms: requiredPlatforms,
+            sparse: request.dependency.sparse,
+            vars: request.vars,
+            url: request.dependency.url,
+            branch: request.dependency.branch,
+            gitLightweightDownload: request.useGitLightweightDownload,
+            disableSparse: request.disableSparse,
+          },
+          outcome.result.tempDir
+        );
+        throw cause;
+      }
+      expandedPlatforms = [...new Set(retryOutcome.result.platformDirs)].sort();
+      missingPlatforms = requiredPlatforms.filter((platform) => !expandedPlatforms.includes(platform));
+      if (missingPlatforms.length === 0) outcome = retryOutcome;
+      else {
+        await cleanupLinkDownloadTempDir(
+          {
+            requestId: retryOutcome.requestId,
+            stage: 'layout-expansion',
+            cleanupStage: 'platform-layout-conversion-expanded-download-incomplete',
+            purpose: 'layout-expansion',
+            libName: request.dependency.libName,
+            commit: request.dependency.commit,
+            platforms: requiredPlatforms,
+            sparse: request.dependency.sparse,
+            vars: request.vars,
+            url: request.dependency.url,
+            branch: request.dependency.branch,
+            gitLightweightDownload: request.useGitLightweightDownload,
+            disableSparse: true,
+          },
+          retryOutcome.result.tempDir
+        );
+      }
+    }
     if (missingPlatforms.length > 0) {
       await cleanupLinkDownloadTempDir(
         {
@@ -880,6 +969,7 @@ export class LinkLayoutConversionCoordinator {
           url: request.dependency.url,
           branch: request.dependency.branch,
           gitLightweightDownload: request.useGitLightweightDownload,
+          disableSparse: request.disableSparse,
         },
         outcome.result.tempDir
       );
@@ -887,7 +977,8 @@ export class LinkLayoutConversionCoordinator {
         `[link-platform-layout] 历史项目平台补充下载不完整: requestId=${requestId}, ` +
           `lib=${request.dependency.libName}, commit=${request.dependency.commit}, ` +
           `requested=${requiredPlatforms.join(',')}, returned=${expandedPlatforms.join(',') || 'none'}, ` +
-          `missing=${missingPlatforms.join(',')}, action=keep-general-and-stop`
+          `missing=${missingPlatforms.join(',')}, retriedFullSource=${canRetryFullSource}, ` +
+          'action=keep-general-and-stop'
       );
       throw new Error(
         `平台布局转换下载结果不足: lib=${request.dependency.libName}, ` +

@@ -2013,6 +2013,33 @@ class RegistryManager {
   }
 
   /**
+   * 清理指定库版本中指向不存在项目登记的 usedBy 引用。
+   * 仅处理项目登记缺失的 hash；项目目录不存在由 check/clean 按命令语义处理。
+   */
+  cleanMissingProjectReferences(libName: string, commit: string): string[] {
+    this.ensureLoaded();
+    this.assertCommitMutationAllowed(this.registry, libName, commit);
+    const removed = new Set<string>();
+    for (const entry of Object.values(this.registry.stores)) {
+      if (entry.libName !== libName || entry.commit !== commit) continue;
+      const validRefs = entry.usedBy.filter((projectHash) => {
+        if (this.registry.projects[projectHash]) return true;
+        removed.add(projectHash);
+        return false;
+      });
+      if (validRefs.length === entry.usedBy.length) continue;
+      entry.usedBy = validRefs;
+      if (validRefs.length === 0 && !entry.unlinkedAt) entry.unlinkedAt = Date.now();
+    }
+    logger.debug(
+      `[registry] 缺失项目登记引用清理完成: lib=${libName}, commit=${commit}, ` +
+        `removed=${[...removed].sort().join(',') || 'none'}, ` +
+        `removedCount=${removed.size}, action=continue-layout-conversion`
+    );
+    return [...removed].sort();
+  }
+
+  /**
    * 获取 StoreEntry.usedBy 中实际登记给该项目的全部 Store keys。
    */
   getProjectStoreKeys(projectHash: string): string[] {

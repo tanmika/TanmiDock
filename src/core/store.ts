@@ -165,39 +165,6 @@ export async function getPath(libName: string, commit: string, platform: string)
 }
 
 /**
- * @deprecated 使用 absorbLib 替代
- * 将本地库目录移入 Store (absorb)
- * 使用原子重命名 + 错误处理，避免 TOCTOU 竞态条件
- * @param sourcePath 源目录路径
- * @param libName 库名
- * @param commit commit hash
- * @param platform 平台名
- * @returns Store 中的库路径
- */
-export async function absorb(sourcePath: string, libName: string, commit: string, platform: string): Promise<string> {
-  const storePath = await getStorePath();
-  const targetPath = getLibraryPath(storePath, libName, commit, platform);
-
-  // 确保目标父目录存在
-  const parentDir = path.dirname(targetPath);
-  await fs.mkdir(parentDir, { recursive: true });
-
-  // 直接尝试重命名，让文件系统保证原子性
-  // 如果目标已存在，rename 会失败并返回 ENOTEMPTY 或 EEXIST
-  try {
-    await fs.rename(sourcePath, targetPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOTEMPTY' || code === 'EEXIST') {
-      throw new Error(`库已存在于 Store 中: ${libName}@${commit.slice(0, 7)}/${platform}`);
-    }
-    throw err;
-  }
-
-  return targetPath;
-}
-
-/**
  * 跨文件系统安全移动目录（延迟删除模式）
  * 先尝试 rename，失败时回退到 copy（不删除源目录）
  *
@@ -1238,7 +1205,6 @@ export default {
   getStorePath,
   exists,
   getPath,
-  absorb,
   absorbLib,
   absorbLocalLib,
   copy,

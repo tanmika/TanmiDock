@@ -46,6 +46,8 @@ export interface StoreLayoutConversionJournalData {
   stagingPath: string;
   phase: StoreLayoutConversionPhase;
   targets: StoreLayoutConversionTarget[];
+  /** 已登记但物理目录已经不存在的平台；转换时允许直接丢弃其物理目标。 */
+  missingPlatforms?: string[];
   oldEntries: StoreEntry[];
   oldLibrary: LibraryInfo | null;
   migratedProjectHashes: string[];
@@ -146,7 +148,6 @@ function validate(data: StoreLayoutConversionJournalData): boolean {
     !path.isAbsolute(data.stagingPath) || path.resolve(data.stagingPath) !== data.stagingPath ||
     !PHASES.has(data.phase) ||
     !Array.isArray(data.targets) ||
-    data.targets.length === 0 ||
     !Array.isArray(data.oldEntries) ||
     !Array.isArray(data.migratedProjectHashes) ||
     !Number.isFinite(data.createdAt) ||
@@ -214,12 +215,22 @@ function validate(data: StoreLayoutConversionJournalData): boolean {
     }
   }
   const oldPlatforms = new Set(data.oldEntries.map((entry) => entry.platform));
+  const missingPlatforms = new Set(data.missingPlatforms ?? []);
+  if (
+    [...missingPlatforms].some(
+      (platform) => !oldPlatforms.has(platform) || platform === SHARED_PLATFORM
+    ) ||
+    [...oldPlatforms]
+      .filter((platform) => platform !== SHARED_PLATFORM)
+      .some((platform) => !targetPlatforms.has(platform) && !missingPlatforms.has(platform)) ||
+    [...missingPlatforms].some((platform) => targetPlatforms.has(platform))
+  ) return false;
   const concreteTargetsMatchEntries = [...targetPlatforms]
     .filter((platform) => platform !== SHARED_PLATFORM)
     .every((platform) => oldPlatforms.has(platform)) &&
     [...oldPlatforms]
       .filter((platform) => platform !== SHARED_PLATFORM)
-      .every((platform) => targetPlatforms.has(platform));
+      .every((platform) => targetPlatforms.has(platform) || missingPlatforms.has(platform));
   const validTargetStates =
     (data.phase === 'staging' && data.targets.every((target) => target.state === 'planned')) ||
     (data.phase === 'staged' && data.targets.every((target) => target.state === 'planned')) ||

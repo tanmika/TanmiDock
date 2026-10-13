@@ -16,6 +16,7 @@ import { createCalibrateCommand } from './commands/calibrate.js';
 import { showDashboard } from './commands/dashboard.js';
 import { releaseGlobalLock } from './utils/global-lock.js';
 import { processRunner } from './core/download/process-runner.js';
+import { formatVersionedError } from './utils/app-version.js';
 
 // 读取 package.json 版本
 const require = createRequire(import.meta.url);
@@ -44,7 +45,7 @@ process.on('SIGTERM', () => gracefulShutdown('SIGTERM', 143));
 
 // 全局异常捕获
 process.on('uncaughtException', async (err) => {
-  console.error('[err] 发生未预期错误:', err.message);
+  console.error('[err]', formatVersionedError(`发生未预期错误: ${err.message}`));
   if (process.env.DEBUG) {
     console.error(err.stack);
   }
@@ -54,7 +55,7 @@ process.on('uncaughtException', async (err) => {
 });
 
 process.on('unhandledRejection', async (reason) => {
-  console.error('[err] 未处理的 Promise 拒绝:', reason);
+  console.error('[err]', formatVersionedError(`未处理的 Promise 拒绝: ${String(reason)}`));
   if (process.env.DEBUG) {
     console.error(reason);
   }
@@ -107,7 +108,7 @@ program.addCommand(createCalibrateCommand());
 // 无参数时显示工作台
 if (process.argv.length === 2) {
   showDashboard().catch((err) => {
-    console.error('[err]', err.message);
+    console.error('[err]', formatVersionedError(err.message));
     process.exit(1);
   });
 } else {

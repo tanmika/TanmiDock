@@ -627,10 +627,11 @@ async function resolveGeneralDownloadCompatibility(
     (platform) => !physicalConcretePlatforms.includes(platform)
   );
   const temporaryPlatforms = [...new Set(registeredConcretePlatforms)];
+  const completeGeneralDownload = downloadResult.sharedFiles.length > 0;
   if (
     unregisteredPhysical.length === 0 &&
-    missingPhysical.length === 0 &&
-    temporaryPlatforms.length > 0
+    temporaryPlatforms.length > 0 &&
+    (missingPhysical.length === 0 || completeGeneralDownload)
   ) {
     debug(
       `[link-download] 下载类型冲突待转换: stage=${stage}, lib=${dependency.libName}, ` +
@@ -643,9 +644,15 @@ async function resolveGeneralDownloadCompatibility(
       `physicalPlatforms=${physicalConcretePlatforms.join(',') || 'none'}, ` +
       `result=convert-platform-layout, temporaryPlatforms=${temporaryPlatforms.join(',')}, ` +
       `temporarilyUnsatisfied=${inspection.missingRequested.join(',') || 'none'}, ` +
+      `missingRegisteredPlatforms=${missingPhysical.join(',') || 'none'}, ` +
+      `completeGeneralDownload=${completeGeneralDownload}, ` +
       'storeMutation=pending, registryMutation=pending'
     );
-    return { mode: 'convert-platform-layout', platforms: temporaryPlatforms };
+    return {
+      mode: 'convert-platform-layout',
+      platforms: temporaryPlatforms,
+      deferProjectLink: completeGeneralDownload && missingPhysical.length > 0,
+    };
   }
 
   debug(
@@ -2590,23 +2597,33 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
                       false,
                       'missing-batch'
                     );
-                    await projectCoordinator.apply({
-                      requestId: `missing-layout-pending:${dependency.libName}@${dependency.commit}:${localPath}`,
-                      stage: 'missing-batch',
-                      libName: dependency.libName,
-                      commit: dependency.commit,
-                      projectRoot,
-                      linkedPath: path.relative(projectRoot, localPath),
-                      targetPath: localPath,
-                      layout: 'platform',
-                      storeCommitPath,
-                      platforms: compatibility.platforms,
-                    });
+                    if (compatibility.deferProjectLink) {
+                      debug(
+                        `[link-layout] 旧平台目录缺失，项目链接等待统一转换: ` +
+                          `lib=${dependency.libName}, commit=${dependency.commit}, ` +
+                          `path=${localPath}, platforms=${compatibility.platforms.join(',')}, ` +
+                          'action=defer-project-link-to-layout-conversion'
+                      );
+                    } else {
+                      await projectCoordinator.apply({
+                        requestId: `missing-layout-pending:${dependency.libName}@${dependency.commit}:${localPath}`,
+                        stage: 'missing-batch',
+                        libName: dependency.libName,
+                        commit: dependency.commit,
+                        projectRoot,
+                        linkedPath: path.relative(projectRoot, localPath),
+                        targetPath: localPath,
+                        layout: 'platform',
+                        storeCommitPath,
+                        platforms: compatibility.platforms,
+                      });
+                    }
                     parallelPresentation.present({
                       kind: 'dependency', action: 'general-conversion-pending',
                       libName: dependency.libName, commit: dependency.commit,
                       platforms: compatibility.platforms,
                     });
+                    generalDependencyKeys.add(dependencyIdentityKey(dependency, localPath));
                     linkedMissingDependencyKeys.add(
                       dependencyIdentityKey(dependency, localPath)
                     );
@@ -3064,9 +3081,15 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
         item.dependency.commit
       );
       const identityKey = dependencyIdentityKey(item.dependency, item.localPath);
+      const hasGeneralLayoutConversion = generalLayoutConversions
+        .list()
+        .some((conversion) =>
+          conversion.dependency.libName === item.dependency.libName &&
+          conversion.dependency.commit === item.dependency.commit
+        );
       if (
         generalDependencyKeys.has(identityKey) &&
-        platformLayoutConversions.has(item.dependency)
+        (hasGeneralLayoutConversion || platformLayoutConversions.has(item.dependency))
       ) {
         linkedDeps.push({
           libName: item.dependency.libName,

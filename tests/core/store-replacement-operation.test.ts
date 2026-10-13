@@ -89,28 +89,29 @@ describe('StoreReplacementOperation', () => {
     expect(await fs.realpath(nested.linkPath)).toBe(await fs.realpath(nested.targetPath));
   });
 
-  it('保留目录中的失效链接使替换事务恢复旧状态', async () => {
+  it('保留目录中的失效链接时自动丢弃失效链接并完成替换', async () => {
     const context = await createContext();
     await seedLegacyEntry(context, 'general', 'old-shared');
     const nested = await seedExcludedDependency(context);
     await fs.rename(nested.targetPath, `${nested.targetPath}-moved`);
     await upgradeSeedToV2(context, 'general');
     const sharedPath = path.join(context.storePath, 'libA', 'commitA', '_shared');
-    const oldIntegrity = await getDirectoryIntegrity(sharedPath);
-    const oldEntry = structuredClone(context.registry.stores.get('libA:commitA:general'));
     await fs.writeFile(path.join(context.sourcePath, 'new.txt'), 'new-content');
 
-    await expect(context.service.importGeneral({
+    await context.service.importGeneral({
       libDir: context.sourcePath,
       libName: 'libA',
       commit: 'commitA',
       sourceKind: 'download',
       excludeDeleteDirs: ['dependencies'],
       replaceIntegrityTargets: ['general'],
-    })).rejects.toThrow('exclude_delete_dir 链接保留失败');
+    });
 
-    expect(await getDirectoryIntegrity(sharedPath)).toEqual(oldIntegrity);
-    expect(context.registry.stores.get('libA:commitA:general')).toEqual(oldEntry);
+    await expect(fs.readFile(path.join(sharedPath, 'new.txt'), 'utf8')).resolves.toBe('new-content');
+    await expect(fs.lstat(nested.linkPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(context.registry.stores.get('libA:commitA:general')).toMatchObject({
+      integrityVersion: 2,
+    });
   });
 
   it('shared 替换时保留缺失的 exclude_delete_dir，并更新其他内容', async () => {

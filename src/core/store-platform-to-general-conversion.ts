@@ -50,6 +50,7 @@ interface StorePlatformToGeneralConversionPlan {
   commitRoot: string;
   sourcePath: string;
   oldEntries: StoreEntry[];
+  missingPlatforms: string[];
   oldLibrary: LibraryInfo | null;
   targets: StoreLayoutConversionTarget[];
 }
@@ -85,6 +86,7 @@ export class StorePlatformToGeneralConversion {
       commitRoot,
       sourcePath,
       oldEntries,
+      missingPlatforms,
       oldLibrary,
       targets,
     } = await this.plan(options, migratedProjectHashes, 'after-queue');
@@ -99,6 +101,7 @@ export class StorePlatformToGeneralConversion {
         sourcePath,
         targets,
         oldEntries,
+        missingPlatforms,
         oldLibrary,
         migratedProjectHashes: [...new Set(migratedProjectHashes)].sort(),
       },
@@ -386,8 +389,13 @@ export class StorePlatformToGeneralConversion {
       (entry) => entry.platform !== GENERAL_PLATFORM && entry.platform !== SHARED_PLATFORM
     );
     const targets: StoreLayoutConversionTarget[] = [];
+    const missingPlatforms: string[] = [];
     for (const entry of targetEntries) {
       const targetPath = path.join(commitRoot, entry.platform);
+      if (!(await pathExists(targetPath))) {
+        missingPlatforms.push(entry.platform);
+        continue;
+      }
       if (!(await directoryHasVisibleContent(targetPath))) {
         throw new Error(`Store 布局转换旧内容缺失或为空: ${entry.platform}`);
       }
@@ -398,6 +406,14 @@ export class StorePlatformToGeneralConversion {
         oldIntegrity: await getDirectoryIntegrity(targetPath),
         state: 'planned',
       });
+    }
+    if (missingPlatforms.length > 0) {
+      warn(
+        `[store-layout-conversion] 已登记平台目录缺失，使用完整 General 来源继续: ` +
+          `lib=${options.libName}, commit=${options.commit}, ` +
+          `platforms=${missingPlatforms.join(',')}, source=${sourcePath}, ` +
+          'action=drop-missing-old-platform-and-continue'
+      );
     }
     const oldSharedPath = path.join(commitRoot, SHARED_PLATFORM);
     const oldSharedExists = await pathExists(oldSharedPath);
@@ -432,7 +448,7 @@ export class StorePlatformToGeneralConversion {
           .join(',')}, migratedProjects=${migratedProjectHashes.join(',') || 'none'}, ` +
         'output=ready'
     );
-    return { root, commitRoot, sourcePath, oldEntries, oldLibrary, targets };
+    return { root, commitRoot, sourcePath, oldEntries, missingPlatforms, oldLibrary, targets };
   }
 
   private async assertRecoveryPaths(

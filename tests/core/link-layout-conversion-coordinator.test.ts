@@ -140,6 +140,8 @@ describe('LinkLayoutConversionCoordinator', () => {
       getStoreKey: vi.fn((libName: string, commit: string, platform: string) =>
         `${libName}:${commit}:${platform}`
       ),
+      cleanMissingProjectReferences: vi.fn(() => ['orphan-project-hash']),
+      save: vi.fn(async () => undefined),
       listProjects: vi.fn(() => []),
       validateStoreLayoutConversionReferences: vi.fn(async () => {
         events.push('validate-registry-references');
@@ -199,6 +201,8 @@ describe('LinkLayoutConversionCoordinator', () => {
       'rebuild-project-directories',
     ]);
     expect(result.conversions).toEqual([conversion]);
+    expect(registry.cleanMissingProjectReferences).toHaveBeenCalledWith('libA', 'commitA');
+    expect(registry.save).toHaveBeenCalledTimes(1);
     expect(prepareFileSnapshot).not.toHaveBeenCalled();
     expect(conversion.finalize).not.toHaveBeenCalled();
     convert.mockRestore();
@@ -291,6 +295,75 @@ describe('LinkLayoutConversionCoordinator', () => {
     expect(debugOutput).toContain('varKeys=API_TOKEN,FEATURE');
     expect(debugOutput).not.toContain('secret-value');
     expect(debugOutput).not.toContain('enabled');
+    execute.mockRestore();
+  });
+
+  it('平台补充下载缺少目标产物时取消 sparse 规则重试完整来源', async () => {
+    const replaceDownloadResult = vi.fn(async () => undefined);
+    const coordinator = new LinkLayoutConversionCoordinator({
+      general: { list: vi.fn(() => []) } as never,
+      platform: { list: vi.fn(() => []), replaceDownloadResult } as never,
+    });
+    const request = {
+      dependency: {
+        libName: 'libSparse',
+        commit: 'commit-sparse',
+        branch: 'main',
+        url: 'https://example.test/libSparse.git',
+        dir: 'libSparse',
+        sparse: { mac: ['macOS'], ios: ['iOS'] },
+      },
+      downloadResult: {
+        tempDir: '/tmp/initial-sparse', libDir: '/tmp/initial-sparse/libSparse',
+        platformDirs: [], allPlatformDirs: [], cleanedPlatforms: [], sharedFiles: ['common.h'],
+      },
+      platforms: [], requestedPlatforms: ['macOS'], stages: ['initial'], vars: {},
+      useGitLightweightDownload: true, fullGit: false, unshallow: false,
+      disableSparse: false, requestIdentity: 'request-sparse',
+    } as PendingPlatformLayoutConversion;
+    const fullDownload = {
+      tempDir: '/tmp/full-sparse', libDir: '/tmp/full-sparse/libSparse',
+      platformDirs: ['macOS'], allPlatformDirs: ['macOS'], cleanedPlatforms: [], sharedFiles: ['common.h'],
+    };
+    const execute = vi.spyOn(LinkDownloadCoordinator.prototype, 'execute')
+      .mockResolvedValueOnce([{
+        status: 'completed', requestId: 'initial-expansion', result: request.downloadResult,
+        assessment: {
+          downloadedRequested: [], satisfiedRequested: [], unavailableRequested: [],
+          hasAnyPlatformArtifacts: false, isPureGeneral: true,
+        }, ownership: { kind: 'coordinator', tempDir: request.downloadResult.tempDir },
+      }])
+      .mockResolvedValueOnce([{
+        status: 'completed', requestId: 'full-expansion', result: fullDownload,
+        assessment: {
+          downloadedRequested: ['macOS'], satisfiedRequested: ['macOS'], unavailableRequested: [],
+          hasAnyPlatformArtifacts: true, isPureGeneral: false,
+        }, ownership: { kind: 'coordinator', tempDir: fullDownload.tempDir },
+      }]);
+    const cleanup = vi.spyOn(
+      await import('../../src/core/link/download-coordinator.js'),
+      'cleanupLinkDownloadTempDir'
+    ).mockResolvedValue(undefined);
+    const mutable = coordinator as unknown as {
+      ensurePlatformDownload: (
+        requestId: string,
+        conversionRequest: PendingPlatformLayoutConversion,
+        requiredPlatforms: string[]
+      ) => Promise<void>;
+    };
+
+    await mutable.ensurePlatformDownload('layout:sparse', request, ['macOS']);
+
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute.mock.calls[1][0][0]).toEqual(expect.objectContaining({
+      disableSparse: true,
+      requestId: 'layout:sparse:layout-expansion:libSparse@commit-sparse:full-source',
+    }));
+    expect(replaceDownloadResult).toHaveBeenCalledWith(
+      request, fullDownload, ['macOS'], 'historical-project-platform-download'
+    );
+    expect(cleanup).not.toHaveBeenCalled();
+    cleanup.mockRestore();
     execute.mockRestore();
   });
 });

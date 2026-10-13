@@ -63,6 +63,7 @@ const mockWriteFile = vi.fn();
 const mockUnlink = vi.fn();
 const mockMkdir = vi.fn();
 const mockRm = vi.fn();
+const mockRename = vi.fn();
 const mockReaddir = vi.fn();
 const mockStat = vi.fn();
 const mockReadFile = vi.fn();
@@ -72,6 +73,7 @@ vi.mock('fs/promises', () => ({
     unlink: (...args: unknown[]) => mockUnlink(...args),
     mkdir: (...args: unknown[]) => mockMkdir(...args),
     rm: (...args: unknown[]) => mockRm(...args),
+    rename: (...args: unknown[]) => mockRename(...args),
     readdir: (...args: unknown[]) => mockReaddir(...args),
     stat: (...args: unknown[]) => mockStat(...args),
     readFile: (...args: unknown[]) => mockReadFile(...args),
@@ -80,6 +82,7 @@ vi.mock('fs/promises', () => ({
   unlink: (...args: unknown[]) => mockUnlink(...args),
   mkdir: (...args: unknown[]) => mockMkdir(...args),
   rm: (...args: unknown[]) => mockRm(...args),
+  rename: (...args: unknown[]) => mockRename(...args),
   readdir: (...args: unknown[]) => mockReaddir(...args),
   stat: (...args: unknown[]) => mockStat(...args),
   readFile: (...args: unknown[]) => mockReadFile(...args),
@@ -128,6 +131,7 @@ describe('codepac', () => {
     mockUnlink.mockReset();
     mockMkdir.mockReset();
     mockRm.mockReset();
+    mockRename.mockReset();
     mockReaddir.mockReset();
     mockStat.mockReset();
     mockReadFile.mockReset();
@@ -1830,6 +1834,7 @@ describe('codepac', () => {
     it('should stop before codepac when git fallback cleanup fails', async () => {
       mockMkdir.mockResolvedValue(undefined);
       mockRm.mockRejectedValueOnce(new Error('cannot remove partial clone'));
+      mockRename.mockRejectedValueOnce(new Error('cannot quarantine partial clone'));
       mockSpawn.mockImplementation((command: string, args: string[]) => {
         if (command === 'git' && args.includes('clone')) return createMockProcess(1, 'filter unsupported');
         return createMockProcess(0);
@@ -1841,7 +1846,7 @@ describe('codepac', () => {
         branch: 'main',
         libName: 'libtest',
         platforms: ['macOS'],
-      })).rejects.toThrow('半成品清理失败: cannot remove partial clone');
+      })).rejects.toThrow('半成品清理和隔离均失败: cannot quarantine partial clone');
 
       expect(mockSpawn.mock.calls.map((call) => call[0])).not.toContain('codepac');
     });

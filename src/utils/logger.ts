@@ -7,6 +7,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { LogLevel } from '../types/index.js';
+import { formatVersionedError } from './app-version.js';
 
 // 日志级别优先级
 const LOG_LEVELS: Record<LogLevel, number> = {
@@ -117,7 +118,7 @@ export function warn(message: string): void {
  * 错误信息 - 红色 [err]
  */
 export function error(message: string): void {
-  console.error(`${colorize('[err]', 'red')} ${message}`);
+  console.error(`${colorize('[err]', 'red')} ${formatVersionedError(message)}`);
 }
 
 /**

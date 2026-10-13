@@ -8,7 +8,7 @@ import {
   getDirectoryIntegrity,
   verifyCopiedDirectory,
 } from '../utils/fs-utils.js';
-import { debug, error } from '../utils/logger.js';
+import { debug, error, warn } from '../utils/logger.js';
 import type { LibraryInfo, StoreEntry } from '../types/index.js';
 import {
   GENERAL_PLATFORM,
@@ -141,7 +141,16 @@ export async function mergeExcludedDirectory(
     try {
       linkTarget = await fs.readlink(previousPath);
       debug(`[store-excluded-merge] 核对保留链接: ${logContext}, inputTarget=${linkTarget}, action=resolve-and-check-registry`);
-      resolvedTarget = await fs.realpath(previousPath);
+      try {
+        resolvedTarget = await fs.realpath(previousPath);
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
+        warn(
+          `[store-excluded-merge] 丢弃失效保留链接: ${logContext}, inputTarget=${linkTarget}, ` +
+            'code=ENOENT, action=drop-stale-link-and-continue'
+        );
+        return;
+      }
       const insidePreviousRoot = isPathInside(context.previousRoot, resolvedTarget, false);
       if (!insidePreviousRoot) {
         storeKey = findExcludedLinkStoreKey(resolvedTarget, context);
@@ -149,7 +158,17 @@ export async function mergeExcludedDirectory(
           throw new Error(`exclude_delete_dir 符号链接越出 Store shared 目录且目标未匹配受管理 Store: ${previousPath}`);
         }
       }
-      const targetStat = await fs.stat(resolvedTarget);
+      let targetStat: Awaited<ReturnType<typeof fs.stat>>;
+      try {
+        targetStat = await fs.stat(resolvedTarget);
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
+        warn(
+          `[store-excluded-merge] 丢弃失效保留链接: ${logContext}, inputTarget=${linkTarget}, ` +
+            `resolvedTarget=${resolvedTarget}, code=ENOENT, action=drop-stale-link-and-continue`
+        );
+        return;
+      }
       const preservedTarget = insidePreviousRoot
         ? path.resolve(path.dirname(previousPath), linkTarget)
         : resolvedTarget;

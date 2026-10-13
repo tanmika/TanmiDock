@@ -102,6 +102,17 @@ describe('受管理保留目录合并', () => {
     expect(await fs.readFile(path.join(path.dirname(context.nextPath), 'local.txt'), 'utf8')).toBe('local-data');
   });
 
+  it('旧链接目标缺失时丢弃失效链接并继续合并', async () => {
+    const context = await createMergeContext();
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    await fs.rename(context.nested.targetPath, `${context.nested.targetPath}-moved`);
+
+    await mergeExcludedDirectory(context.nested.linkPath, context.nextPath, context.options);
+
+    await expect(fs.lstat(context.nextPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('action=drop-stale-link-and-continue'));
+  });
+
   it('父库内部的间接文件链接在目录替换后跟随新来源内容', async () => {
     const context = await createMergeContext();
     const oldFile = path.join(context.options.previousRoot, 'old.txt');

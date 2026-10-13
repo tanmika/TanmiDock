@@ -8,6 +8,7 @@ import { getConfigPath, getConfigDir, expandHome } from './platform.js';
 import { withFileLock } from '../utils/lock.js';
 import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import { info } from '../utils/logger.js';
+import { formatVersionedError } from '../utils/app-version.js';
 import type { DockConfig, CleanStrategy, LogLevel, UnverifiedLocalStrategy } from '../types/index.js';
 import { DEFAULT_CONFIG, CURRENT_CONFIG_VERSION, MIN_SUPPORTED_VERSION } from '../types/index.js';
 
@@ -139,7 +140,7 @@ async function migrateConfig(config: DockConfig): Promise<DockConfig> {
 
     return migrated;
   } catch (err) {
-    console.error(`[err] 配置迁移失败: ${(err as Error).message}`);
+    console.error(`[err] ${formatVersionedError(`配置迁移失败: ${(err as Error).message}`)}`);
     info('[info] 保留原配置不覆盖');
     return config;
   }
