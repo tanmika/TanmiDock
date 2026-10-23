@@ -3,6 +3,7 @@ import path from 'path';
 import { getDirectoryIntegrity } from '../utils/fs-utils.js';
 import { debug, error, warn } from '../utils/logger.js';
 import type { LibraryInfo, StoreEntry } from '../types/index.js';
+import { normalizeRepositoryMetadata } from './repository-url.js';
 import { GENERAL_PLATFORM, SHARED_PLATFORM } from './platform.js';
 import type RegistryManager from './registry.js';
 import type { NestedAbsorbInfo } from './store.js';
@@ -176,7 +177,7 @@ export class StoreGeneralToPlatformConversion {
         }
         const integrity = await getDirectoryIntegrity(target.stagingPath);
         const now = new Date().toISOString();
-        const entry: StoreEntry = {
+        const entry: StoreEntry = normalizeRepositoryMetadata({
           libName: options.libName,
           commit: options.commit,
           platform: target.platform,
@@ -186,7 +187,7 @@ export class StoreGeneralToPlatformConversion {
           usedBy: [],
           createdAt: oldGeneralEntry.createdAt,
           lastAccess: now,
-        };
+        }, `store-platform-layout-conversion:${started.id}`);
         await journal.updateTarget(index, 'staged', entry);
         debug(
           `[store-platform-layout-conversion] 暂存验证完成: transaction=${started.id}, ` +

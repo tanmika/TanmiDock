@@ -25,6 +25,25 @@ describe('dependency download service', () => {
     }));
   });
 
+  it('Git 下载和后续 CodePac 下载使用同一份清理后的仓库地址', async () => {
+    const url = 'git@example.com:team/repo.git';
+    const options = { ...request(), url: ` \t${url}\n` };
+    let configUrl = '';
+    git.tryDownloadWithGit.mockRejectedValue(new Error('git failed'));
+    client.install.mockImplementationOnce(async ({ configPath }: { configPath: string }) => {
+      const content = await (await import('fs/promises')).default.readFile(configPath, 'utf8');
+      configUrl = JSON.parse(content).repos.common[0].url;
+    });
+
+    await downloadDependency(options);
+
+    expect(git.tryDownloadWithGit).toHaveBeenCalledWith(
+      expect.objectContaining({ url }), expect.any(String), expect.any(String)
+    );
+    expect(configUrl).toBe(url);
+    expect(options.url).toBe(` \t${url}\n`);
+  });
+
   it('Git 成功后直接分析产物，不调用 CodePac', async () => {
     const result = await downloadDependency(request());
     expect(result.platformDirs).toEqual(['macOS']);

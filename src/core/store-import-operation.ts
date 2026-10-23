@@ -9,6 +9,7 @@ import {
 } from '../utils/fs-utils.js';
 import { debug, error } from '../utils/logger.js';
 import type { LibraryInfo, StoreEntry } from '../types/index.js';
+import { normalizeRepositoryUrl } from './repository-url.js';
 import type { AbsorbProgressOptions } from './store.js';
 import {
   GENERAL_PLATFORM,
@@ -69,6 +70,8 @@ export class OrdinaryStoreImportOperation {
     const { options, targets, registryPlatforms } = request;
     const removeStoreKeys = request.removeStoreKeys ?? [];
     const id = crypto.randomBytes(8).toString('hex');
+    // 新事务在生成日志快照前清理地址，登记与恢复均使用同一份记录。
+    const url = normalizeRepositoryUrl(options.url ?? '', `store-import:${id}:${options.libName}@${options.commit}`);
     const baseDir = path.join(this.storePath, options.libName, options.commit);
     const stagingRoot = path.join(baseDir, `.tanmi-dock-import-${id}`);
     const journalTargets: StoreImportJournalTarget[] = targets.map((target, index) => ({
@@ -82,7 +85,7 @@ export class OrdinaryStoreImportOperation {
         libName: options.libName,
         commit: options.commit,
         branch: options.branch ?? '',
-        url: options.url ?? '',
+        url,
         sourceKind: options.sourceKind,
         sourcePath: path.resolve(options.libDir),
         storePath: path.resolve(this.storePath),
@@ -146,7 +149,7 @@ export class OrdinaryStoreImportOperation {
           libName: options.libName,
           commit: options.commit,
           branch: options.branch ?? '',
-          url: options.url ?? '',
+          url,
         },
         entries,
         removeStoreKeys
@@ -239,12 +242,14 @@ export class OrdinaryStoreImportOperation {
             url: promotedData.url,
           },
           entries,
-          promotedData.removeStoreKeys
+          promotedData.removeStoreKeys,
+          'restore'
         );
         await this.registry.mergeImportedStoresAtomically(
           entries,
           library ? [library] : [],
-          promotedData.removeStoreKeys
+          promotedData.removeStoreKeys,
+          'restore'
         );
         debug(
           `[store-import] 恢复 Registry 保存返回: transaction=${promotedData.id}, ` +
@@ -264,7 +269,8 @@ export class OrdinaryStoreImportOperation {
               url: promotedData.url,
             },
             entries,
-            promotedData.removeStoreKeys
+            promotedData.removeStoreKeys,
+            'restore'
           )
         );
       }
@@ -314,7 +320,8 @@ export class OrdinaryStoreImportOperation {
             url: data.url,
           },
           entries,
-          data.removeStoreKeys
+          data.removeStoreKeys,
+          'restore'
         )
       );
     }

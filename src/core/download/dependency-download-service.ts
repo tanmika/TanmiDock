@@ -7,6 +7,7 @@ import { analyzeDownloadedArtifact } from './downloaded-artifact-analyzer.js';
 import { tryDownloadWithGit, generateTempDirName } from './git-lightweight-downloader.js';
 import { install } from './codepac-client.js';
 import { ProcessExecutionError } from './process-runner.js';
+import { normalizeRepositoryMetadata } from '../repository-url.js';
 
 export interface DependencyDownloadOptions {
   url: string;
@@ -95,6 +96,7 @@ async function removeDirectory(tempDir: string): Promise<DownloadFailureCleanup>
 
 /** 唯一负责一次依赖下载的方式选择、切换、临时目录和失败原因链。 */
 export async function downloadDependency(options: DependencyDownloadOptions): Promise<DependencyDownloadResult> {
+  options = normalizeRepositoryMetadata(options, `download:${options.libName}@${options.commit}`);
   const tempDir = path.join(os.tmpdir(), generateTempDirName());
   const libDir = path.join(tempDir, options.libName);
   const configPath = path.join(tempDir, 'codepac-dep.json');

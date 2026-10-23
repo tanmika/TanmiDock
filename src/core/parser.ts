@@ -4,6 +4,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { resolvePath } from './platform.js';
+import { normalizeRepositoryUrl } from './repository-url.js';
 import * as logger from '../utils/logger.js';
 import type {
   CodepacDep,
@@ -356,7 +357,10 @@ function normalizeRepoConfig(
   vars?: Record<string, string>,
   configPath?: string
 ): ParsedDependency {
-  const url = interpolateCodepacVars(repo.url, vars);
+  const url = normalizeRepositoryUrl(
+    interpolateCodepacVars(repo.url, vars),
+    `config:${configPath ?? 'unknown'}:repo:${repo.dir}:url`
+  );
   const commit = interpolateCodepacVars(repo.commit, vars);
   const branch = interpolateCodepacVars(repo.branch, vars);
   const dir = interpolateCodepacVars(repo.dir, vars);
@@ -424,7 +428,10 @@ function normalizeRepoSource(
 
   return {
     ...repo.source,
-    url: repo.source.url ? interpolateCodepacVars(repo.source.url, vars) : repo.source.url,
+    url: repo.source.url === undefined ? undefined : normalizeRepositoryUrl(
+      interpolateCodepacVars(repo.source.url, vars),
+      `config:${configPath ?? 'unknown'}:repo:${repo.dir}:source.url`
+    ),
     commit: repo.source.commit ? interpolateCodepacVars(repo.source.commit, vars) : repo.source.commit,
     branch: repo.source.branch ? interpolateCodepacVars(repo.source.branch, vars) : repo.source.branch,
     dir: interpolateCodepacVars(repo.source.dir, vars),

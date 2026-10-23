@@ -11,6 +11,7 @@ import { isPathMissingError } from '../utils/fs-utils.js';
 import { writeTextFileAtomic } from '../utils/atomic-file.js';
 import * as logger from '../utils/logger.js';
 import { createSafeResultLogger } from '../utils/result-logger.js';
+import { normalizeRepositoryMetadata, normalizeRepositoryUrl } from './repository-url.js';
 import type {
   Registry,
   ProjectInfo,
@@ -91,6 +92,7 @@ export interface RegistryMutationAuthorization {
 }
 
 type ResolvedLibraryInfoMetadata = LibraryInfoMetadata & Pick<LibraryInfo, 'lastAccess'>;
+type RegistryPreparationIntent = 'write' | 'restore';
 
 /**
  * LibraryInfo 是同版本 StoreEntry 的派生数据。所有调用方共用此函数，保证平台集合、
@@ -177,16 +179,18 @@ class RegistryManager {
   /** 从指定 Registry 状态重建库级派生数据。 */
   private rebuildLibraryFromStores(
     targetRegistry: Registry,
-    metadata: LibraryInfoMetadata
+    metadata: LibraryInfoMetadata,
+    intent: RegistryPreparationIntent = 'write'
   ): LibraryInfo | null {
     const key = this.getLibraryKey(metadata.libName, metadata.commit);
+    const existing = targetRegistry.libraries[key];
+    const resolved = { ...metadata, lastAccess: metadata.lastAccess ?? new Date().toISOString() };
     return deriveLibraryInfoFromStores(
       Object.values(targetRegistry.stores),
-      {
-        ...metadata,
-        lastAccess: metadata.lastAccess ?? new Date().toISOString(),
-      },
-      targetRegistry.libraries[key]
+      intent === 'write' ? normalizeRepositoryMetadata(resolved, 'registry:derive-library:metadata') : resolved,
+      existing && intent === 'write'
+        ? normalizeRepositoryMetadata(existing, 'registry:derive-library:existing')
+        : existing
     );
   }
 
@@ -214,11 +218,12 @@ class RegistryManager {
   private reconcileRegistryLibrary(
     targetRegistry: Registry,
     metadata: LibraryInfoMetadata,
-    options: RegistryMutationAuthorization = {}
+    options: RegistryMutationAuthorization = {},
+    intent: RegistryPreparationIntent = 'write'
   ): LibraryInfo | null {
     this.assertCommitMutationAllowed(targetRegistry, metadata.libName, metadata.commit, options);
     const key = this.getLibraryKey(metadata.libName, metadata.commit);
-    const rebuilt = this.rebuildLibraryFromStores(targetRegistry, metadata);
+    const rebuilt = this.rebuildLibraryFromStores(targetRegistry, metadata, intent);
     if (rebuilt) targetRegistry.libraries[key] = rebuilt;
     else delete targetRegistry.libraries[key];
     return rebuilt;
@@ -287,13 +292,31 @@ class RegistryManager {
   private prepareRegistryDraft(
     before: Registry,
     draft: Registry,
-    options: RegistryMutationAuthorization = {}
+    options: RegistryMutationAuthorization = {},
+    intent: RegistryPreparationIntent = 'write'
   ): void {
     validateRegistryDocument(draft);
     const changedCommits = this.changedCommitIdentities(before, draft);
     for (const { libName, commit } of changedCommits) {
       this.assertCommitMutationAllowed(before, libName, commit, options);
       this.assertCommitMutationAllowed(draft, libName, commit, options);
+      // 原子修改可直接编辑草案；正常保存只清理新增或改变的条目。
+      // 恢复仍执行登记校验，并保留原始快照中的地址，供后续事务精确比较。
+      if (intent === 'write') {
+        for (const [key, entry] of Object.entries(draft.stores)) {
+          if (
+            entry.libName === libName && entry.commit === commit &&
+            JSON.stringify(entry) !== JSON.stringify(before.stores[key])
+          ) {
+            draft.stores[key] = normalizeRepositoryMetadata(entry, 'registry:draft-store');
+          }
+        }
+        const libraryKey = this.getLibraryKey(libName, commit);
+        const library = draft.libraries[libraryKey];
+        if (library && JSON.stringify(library) !== JSON.stringify(before.libraries[libraryKey])) {
+          draft.libraries[libraryKey] = normalizeRepositoryMetadata(library, 'registry:draft-library');
+        }
+      }
       const metadata =
         draft.libraries[this.getLibraryKey(libName, commit)] ??
         before.libraries[this.getLibraryKey(libName, commit)] ??
@@ -312,7 +335,7 @@ class RegistryManager {
         metadata.size === 0 &&
         metadata.isGeneral !== true;
       if (!isAvailabilityOnly) {
-        this.reconcileRegistryLibrary(draft, metadata, options);
+        this.reconcileRegistryLibrary(draft, metadata, options, intent);
       }
     }
     logResultSafely(
@@ -541,11 +564,13 @@ class RegistryManager {
   /**
    * 只持久化已经完成完整性验证的 Store 缓存，不保存当前内存中尚未提交的项目与引用变化。
    * Store 导入和项目链接使用不同事务，因此项目失败后仍能保留合法的无引用缓存。
+   * 恢复既有日志时使用 restore，保留日志地址原值以保证快照比较一致。
    */
   async mergeImportedStoresAtomically(
     entries: StoreEntry[],
     libraries: LibraryInfo[],
-    removeStoreKeys: string[] = []
+    removeStoreKeys: string[] = [],
+    intent: RegistryPreparationIntent = 'write'
   ): Promise<void> {
     this.ensureLoaded();
     if (entries.length === 0 && libraries.length === 0 && removeStoreKeys.length === 0) return;
@@ -592,7 +617,7 @@ class RegistryManager {
     const mergeEntry = (existing: StoreEntry | undefined, imported: StoreEntry): StoreEntry => {
       const usedBy = [...(existing?.usedBy ?? imported.usedBy ?? [])];
       const merged: StoreEntry = {
-        ...imported,
+        ...(intent === 'write' ? normalizeRepositoryMetadata(imported, 'registry:import-store') : imported),
         usedBy,
         createdAt: existing?.createdAt ?? imported.createdAt,
         lastAccess: imported.lastAccess,
@@ -624,7 +649,7 @@ class RegistryManager {
         diskRegistry.stores[key] = mergeEntry(diskRegistry.stores[key], entry);
       }
       for (const metadata of diskMetadata.values()) {
-        this.reconcileRegistryLibrary(diskRegistry, metadata);
+        this.reconcileRegistryLibrary(diskRegistry, metadata, {}, intent);
       }
       await writeTextFileAtomic(registryPath, JSON.stringify(diskRegistry, null, 2));
       persistedAfterWrite = structuredClone(diskRegistry);
@@ -637,7 +662,7 @@ class RegistryManager {
       this.registry.stores[key] = mergeEntry(this.registry.stores[key], entry);
     }
     for (const metadata of metadataByCommit.values()) {
-      this.reconcileRegistryLibrary(this.registry, metadata);
+      this.reconcileRegistryLibrary(this.registry, metadata, {}, intent);
     }
     if (persistedAfterWrite) this.persistedRegistry = persistedAfterWrite;
     logger.debug(
@@ -711,7 +736,7 @@ class RegistryManager {
       for (const key of oldKeys) delete target.stores[key];
       const generalKey = this.getStoreKey(newEntry.libName, newEntry.commit, GENERAL_PLATFORM);
       target.stores[generalKey] = {
-        ...structuredClone(newEntry),
+        ...normalizeRepositoryMetadata(structuredClone(newEntry), 'registry:convert-to-general'),
         usedBy: [...migrationProjects],
         ...(migrationProjects.length > 0 ? { unlinkedAt: undefined } : {}),
       };
@@ -743,7 +768,7 @@ class RegistryManager {
 
     for (const key of oldKeys) delete this.registry.stores[key];
     this.registry.stores[this.getStoreKey(newEntry.libName, newEntry.commit, GENERAL_PLATFORM)] = {
-      ...structuredClone(newEntry),
+      ...normalizeRepositoryMetadata(structuredClone(newEntry), 'registry:convert-to-general'),
       usedBy: [...migrationProjects],
       ...(migrationProjects.length > 0 ? { unlinkedAt: undefined } : {}),
     };
@@ -878,7 +903,7 @@ class RegistryManager {
         ? []
         : [...new Set(usedByByKey.get(key) ?? [])].sort();
       return {
-        ...structuredClone(entry),
+        ...normalizeRepositoryMetadata(structuredClone(entry), 'registry:convert-to-platforms'),
         usedBy,
         ...(usedBy.length > 0 ? { unlinkedAt: undefined } : {}),
       };
@@ -1272,11 +1297,13 @@ class RegistryManager {
   /**
    * 预览一组 Store 变更提交后的 LibraryInfo。导入事务在写入日志、保存 Registry 和
    * 提交后复核时使用同一派生规则，removeStoreKeys 会先于新增条目应用。
+   * restore 使用既有日志和登记的原始地址，避免恢复期间改变快照。
    */
   previewLibraryFromStores(
     metadata: LibraryInfoMetadata,
     importedEntries: StoreEntry[] = [],
-    removeStoreKeys: string[] = []
+    removeStoreKeys: string[] = [],
+    intent: RegistryPreparationIntent = 'write'
   ): LibraryInfo | null {
     this.ensureLoaded();
     const stores = new Map(Object.entries(this.registry.stores));
@@ -1285,13 +1312,14 @@ class RegistryManager {
       stores.set(this.getStoreKey(entry.libName, entry.commit, entry.platform), entry);
     }
     const key = this.getLibraryKey(metadata.libName, metadata.commit);
+    const resolved = { ...metadata, lastAccess: metadata.lastAccess ?? new Date().toISOString() };
+    const existing = this.registry.libraries[key];
     const derived = deriveLibraryInfoFromStores(
       stores.values(),
-      {
-        ...metadata,
-        lastAccess: metadata.lastAccess ?? new Date().toISOString(),
-      },
-      this.registry.libraries[key]
+      intent === 'write' ? normalizeRepositoryMetadata(resolved, 'registry:preview-library:metadata') : resolved,
+      existing && intent === 'write'
+        ? normalizeRepositoryMetadata(existing, 'registry:preview-library:existing')
+        : existing
     );
     logger.debug(
       `[registry] 库级登记预览完成: lib=${metadata.libName}, commit=${metadata.commit}, ` +
@@ -1371,6 +1399,7 @@ class RegistryManager {
    */
   addLibrary(info: LibraryInfo): void {
     this.ensureLoaded();
+    info = normalizeRepositoryMetadata(info, 'registry:add-library');
     this.assertCommitMutationAllowed(this.registry, info.libName, info.commit);
     const key = this.getLibraryKey(info.libName, info.commit);
     const storeKeys = this.getLibraryStoreKeys(info.libName, info.commit);
@@ -1393,7 +1422,7 @@ class RegistryManager {
     this.ensureLoaded();
     const lib = this.registry.libraries[key];
     if (lib) {
-      const next = { ...lib, ...updates };
+      const next = normalizeRepositoryMetadata({ ...lib, ...updates }, 'registry:update-library');
       if (next.libName !== lib.libName || next.commit !== lib.commit) {
         throw new Error(`LibraryInfo 更新不能改变库版本身份: ${key}`);
       }
@@ -1440,7 +1469,8 @@ class RegistryManager {
         libName: metadata.libName,
         commit: metadata.commit,
         branch: existing?.branch || metadata.branch,
-        url: existing?.url || metadata.url,
+        url: normalizeRepositoryUrl(existing?.url ?? '', 'registry:set-availability:existing') ||
+          normalizeRepositoryUrl(metadata.url, 'registry:set-availability:metadata'),
         platforms: [],
         size: 0,
         isGeneral: false,
@@ -1750,7 +1780,7 @@ class RegistryManager {
       );
     }
     const key = this.getStoreKey(entry.libName, entry.commit, entry.platform);
-    const snapshot = structuredClone(entry);
+    const snapshot = normalizeRepositoryMetadata(structuredClone(entry), 'registry:add-store');
     this.registry.stores[key] = snapshot;
     this.reconcileRegistryLibrary(this.registry, snapshot);
   }
@@ -1777,7 +1807,7 @@ class RegistryManager {
             `${entry.platform}:v${next.integrityVersion}`
         );
       }
-      const snapshot = structuredClone(next);
+      const snapshot = normalizeRepositoryMetadata(structuredClone(next), 'registry:update-store');
       this.registry.stores[key] = snapshot;
       this.reconcileRegistryLibrary(this.registry, snapshot);
     }
@@ -2095,7 +2125,7 @@ class RegistryManager {
   restoreState(snapshot: Registry): void {
     this.ensureLoaded();
     const draft = structuredClone(snapshot);
-    this.prepareRegistryDraft(this.registry, draft);
+    this.prepareRegistryDraft(this.registry, draft, {}, 'restore');
     this.assertDiskUnknownIntegrityPreserved(this.registry, draft);
     this.registry = draft;
     this.persistedRegistry = structuredClone(draft);

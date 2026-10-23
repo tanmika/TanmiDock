@@ -2242,6 +2242,99 @@ describe('registry', () => {
     });
 
     describe('library operations', () => {
+      it('新增和更新登记时清理仓库地址并同步库级元数据', async () => {
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+        const { getRegistry } = await import('../../src/core/registry.js');
+        const registry = getRegistry();
+        await registry.load();
+        const entry = {
+          libName: 'mylib', commit: 'abc123', platform: 'macOS', branch: 'main',
+          url: ' git@example.com:team/mylib.git \t', size: 1000, usedBy: [],
+          createdAt: '2026-01-05', lastAccess: '2026-01-05',
+        };
+        const key = registry.getStoreKey('mylib', 'abc123', 'macOS');
+        const libraryKey = registry.getLibraryKey('mylib', 'abc123');
+
+        registry.addStore(entry);
+        expect(registry.getStore(key)?.url).toBe('git@example.com:team/mylib.git');
+        expect(registry.getLibrary(libraryKey)?.url).toBe('git@example.com:team/mylib.git');
+        expect(entry.url).toBe(' git@example.com:team/mylib.git \t');
+
+        registry.updateStore(key, { url: '\nhttps://example.com/mylib.git ' });
+        expect(registry.getStore(key)?.url).toBe('https://example.com/mylib.git');
+
+        registry.setLibraryAvailability({
+          libName: 'unavailable', commit: 'abc123', branch: 'main', url: ' https://example.com/unavailable.git ',
+        }, ['macOS']);
+        expect(registry.getLibrary(registry.getLibraryKey('unavailable', 'abc123'))?.url).toBe('https://example.com/unavailable.git');
+
+        const library = {
+          libName: 'empty', commit: 'abc123', branch: 'main', url: ' https://example.com/empty.git ',
+          platforms: [], size: 0, referencedBy: [], createdAt: entry.createdAt, lastAccess: entry.lastAccess,
+        };
+        registry.addLibrary(library);
+        const emptyKey = registry.getLibraryKey('empty', 'abc123');
+        expect(registry.getLibrary(emptyKey)?.url).toBe('https://example.com/empty.git');
+        registry.updateLibrary(emptyKey, { url: ' git@example.com:team/empty.git\n' });
+        expect(registry.getLibrary(emptyKey)?.url).toBe('git@example.com:team/empty.git');
+      });
+
+      it.each(['import', 'atomic'] as const)('%s 登记入口将清理后的地址同步保存到内存和文件', async (mode) => {
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+        const { getRegistry } = await import('../../src/core/registry.js');
+        const registry = getRegistry();
+        await registry.load();
+        const entry = {
+          libName: 'mylib', commit: 'abc123', platform: 'macOS', branch: 'main',
+          url: ' git@example.com:team/mylib.git\t', size: 1000, usedBy: [],
+          createdAt: '2026-01-05', lastAccess: '2026-01-05',
+        };
+        const key = registry.getStoreKey('mylib', 'abc123', 'macOS');
+
+        if (mode === 'import') {
+          await registry.mergeImportedStoresAtomically([entry], []);
+        } else {
+          await registry.mutateAtomically((draft) => { draft.stores[key] = entry; });
+        }
+
+        expect(registry.getStore(key)?.url).toBe('git@example.com:team/mylib.git');
+        expect(registry.getLibrary(registry.getLibraryKey('mylib', 'abc123'))?.url).toBe('git@example.com:team/mylib.git');
+        const persisted = JSON.parse(String(fsMock.writeFile.mock.calls.at(-1)?.[0]));
+        expect(persisted.stores[key].url).toBe('git@example.com:team/mylib.git');
+        expect(persisted.libraries['mylib:abc123'].url).toBe('git@example.com:team/mylib.git');
+        expect(entry.url).toBe(' git@example.com:team/mylib.git\t');
+      });
+
+      it('事务恢复按日志中的原始地址补全登记，并恢复相同的内存快照', async () => {
+        fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+        const { getRegistry } = await import('../../src/core/registry.js');
+        const registry = getRegistry();
+        await registry.load();
+        const entry = {
+          libName: 'mylib', commit: 'abc123', platform: 'macOS', branch: 'main',
+          url: ' git@example.com:team/mylib.git\t', size: 1000, usedBy: [],
+          createdAt: '2026-01-05', lastAccess: '2026-01-05',
+        };
+        const key = registry.getStoreKey('mylib', 'abc123', 'macOS');
+        const libraryKey = registry.getLibraryKey('mylib', 'abc123');
+        const library = registry.previewLibraryFromStores(entry, [entry], [], 'restore');
+        expect(library?.url).toBe(entry.url);
+
+        await registry.mergeImportedStoresAtomically([entry], library ? [library] : [], [], 'restore');
+        expect(registry.getStore(key)?.url).toBe(entry.url);
+        expect(registry.getLibrary(libraryKey)?.url).toBe(entry.url);
+        const persisted = JSON.parse(String(fsMock.writeFile.mock.calls.at(-1)?.[0]));
+        expect(persisted.stores[key].url).toBe(entry.url);
+        expect(persisted.libraries[libraryKey].url).toBe(entry.url);
+
+        const snapshot = registry.snapshotState();
+        registry.updateStore(key, { size: 2000 });
+        registry.restoreState(snapshot);
+        expect(registry.getStore(key)).toEqual(snapshot.stores[key]);
+        expect(registry.getLibrary(libraryKey)).toEqual(snapshot.libraries[libraryKey]);
+        expect(registry.snapshotPersistedState()).toEqual(snapshot);
+      });
+
       it('should add and get library', async () => {
         fsMock.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 

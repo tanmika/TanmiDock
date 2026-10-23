@@ -15,6 +15,7 @@ import {
 } from './platform.js';
 import { findSubmoduleConfigs } from '../utils/git.js';
 import { debug } from '../utils/logger.js';
+import { normalizeRepositoryUrl } from './repository-url.js';
 import type { OptionalConfigInfo } from './parser.js';
 import type {
   ActionConfig,
@@ -277,7 +278,7 @@ export function dependencyRequestIdentity(
     sparse = normalizeSparseIdentityItems(selected);
   }
   return stableJson({
-    url: dependency.url,
+    url: normalizeRepositoryUrl(dependency.url, 'dependency-request-identity'),
     branch: dependency.branch,
     sparse,
     excludeDeleteDirs: [...new Set(dependency.excludeDeleteDirs ?? [])].sort(),

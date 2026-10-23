@@ -19,6 +19,24 @@ vi.mock('fs/promises', () => ({
 
 describe('parser', () => {
   describe('extractDependencies', () => {
+    it('变量替换后清除仓库和来源地址两端的空白', () => {
+      const config: CodepacDep = {
+        version: '1.0.0',
+        vars: { REPO: ' git@example.com:team/lib.git \t', SOURCE: '\nhttps://example.com/source.git ' },
+        repos: { common: [{
+          url: '${REPO}', commit: 'abc123', branch: 'main', dir: 'lib',
+          source: { url: '${SOURCE}', dir: 'lib' },
+        }] },
+      };
+
+      const [dependency] = extractDependencies(config);
+
+      expect(dependency.url).toBe('git@example.com:team/lib.git');
+      expect(dependency.source.url).toBe('https://example.com/source.git');
+      expect(config.vars?.REPO).toBe(' git@example.com:team/lib.git \t');
+      expect(config.repos.common[0].url).toBe('${REPO}');
+    });
+
     it('should preserve and normalize exclude_delete_dir', () => {
       const config: CodepacDep = {
         version: '1.0.0',

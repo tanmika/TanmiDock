@@ -4,7 +4,7 @@
 import { getAppVersion } from './app-version.js';
 
 export function createSafeResultLogger(
-  scope: 'check' | 'space' | 'migrate' | 'registry' | 'store' | 'journal' | 'reset' | 'unlink'
+  scope: 'check' | 'space' | 'migrate' | 'registry' | 'store' | 'journal' | 'reset' | 'unlink' | 'repository-url'
 ): (log: () => void, context: string) => void {
   return (log, context): void => {
     try {

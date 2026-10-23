@@ -3,6 +3,7 @@ import path from 'path';
 import { getDirectoryIntegrity } from '../utils/fs-utils.js';
 import { debug, error, warn } from '../utils/logger.js';
 import type { LibraryInfo, StoreEntry } from '../types/index.js';
+import { normalizeRepositoryMetadata } from './repository-url.js';
 import {
   GENERAL_PLATFORM,
   SHARED_PLATFORM,
@@ -140,7 +141,7 @@ export class StorePlatformToGeneralConversion {
       }
       const newIntegrity = await getDirectoryIntegrity(data.stagingPath);
       const now = new Date().toISOString();
-      const newEntry: StoreEntry = {
+      const newEntry: StoreEntry = normalizeRepositoryMetadata({
         libName: options.libName,
         commit: options.commit,
         platform: GENERAL_PLATFORM,
@@ -150,7 +151,7 @@ export class StorePlatformToGeneralConversion {
         usedBy: [...data.migratedProjectHashes],
         createdAt: oldLibrary?.createdAt ?? oldEntries[0]?.createdAt ?? now,
         lastAccess: now,
-      };
+      }, `store-layout-conversion:${data.id}`);
       const newLibrary = this.registry.previewLibraryFromStores(
         {
           libName: options.libName,

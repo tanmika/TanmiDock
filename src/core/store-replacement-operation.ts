@@ -9,6 +9,7 @@ import {
 } from './platform.js';
 import type RegistryManager from './registry.js';
 import { classifyIntegrityVersion } from './store-integrity.js';
+import { normalizeRepositoryMetadata } from './repository-url.js';
 import type {
   PlannedStoreImport,
   PlannedStoreImportTarget,
@@ -185,14 +186,14 @@ export class StoreReplacementOperation {
         }
         const integrity = await getDirectoryIntegrity(target.stagingPath);
         const usedBy = [...(target.oldEntry.usedBy ?? [])];
-        const newEntry = {
+        const newEntry = normalizeRepositoryMetadata({
           ...target.oldEntry,
           ...integrity,
           usedBy,
           ...(usedBy.length > 0
             ? { unlinkedAt: undefined }
             : { unlinkedAt: target.oldEntry.unlinkedAt ?? Date.now() }),
-        };
+        }, `store-replacement:${id}`);
         await journal.updateTarget(index, { state: 'staged', integrity, newEntry });
         debug(
           `[store-replacement] 暂存验证完成: transaction=${id}, platform=${target.platform}, ` +

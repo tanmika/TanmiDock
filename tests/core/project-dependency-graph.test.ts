@@ -3,12 +3,14 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  DependencyRequestTracker,
+  dependencyRequestIdentity,
   hasGraphErrors,
   resolveDependencyAction,
   resolveDependencyScope,
   resolveProjectDependencyGraph,
 } from '../../src/core/project-dependency-graph.js';
-import type { DependencyScopeAction } from '../../src/core/project-dependency-graph.js';
+import type { DependencyScopeAction, ProjectDependencyNode } from '../../src/core/project-dependency-graph.js';
 import type { CodepacDep, RepoConfig } from '../../src/types/index.js';
 
 function repo(dir: string, commit: string = `${dir}-commit`): RepoConfig {
@@ -21,6 +23,32 @@ function repo(dir: string, commit: string = `${dir}-commit`): RepoConfig {
 }
 
 describe('project dependency graph', () => {
+  it('同一配置重复登记时忽略仓库地址两端的空白并保留真实地址差异', () => {
+    const url = 'git@example.com:team/libFusionImage.git';
+    const node: ProjectDependencyNode = {
+      dependency: {
+        libName: 'libFusionImage', commit: 'same-commit', branch: 'feature/feature-CI',
+        dir: 'libFusionImage', url: `${url} `, source: { dir: 'libFusionImage' },
+        sparse: { mac: ['macOS', 'macOS-asan'] },
+      },
+      source: 'nested', configPath: '/project/dependencies/codepac-dep.json',
+      targetDir: '/project/dependencies', linkedPath: 'dependencies/libFusionImage',
+      effectiveCodepacPlatforms: ['mac'], effectiveLinkPlatforms: ['macOS'],
+      effectiveVars: {}, effectiveDownloadOptions: { fullGit: false, unshallow: false, disableSparse: false },
+    };
+    const cleaned = { ...node, dependency: { ...node.dependency, url } };
+    const tracker = new DependencyRequestTracker();
+
+    expect(tracker.register(node)).toBeUndefined();
+    expect(tracker.register(cleaned)).toBeUndefined();
+    expect(dependencyRequestIdentity(node.dependency, {}, ['mac'])).toBe(
+      dependencyRequestIdentity(cleaned.dependency, {}, ['mac'])
+    );
+    expect(tracker.register({ ...cleaned, dependency: { ...cleaned.dependency, url: 'git@example.com:another/libFusionImage.git' } })).toMatchObject({
+      code: 'dependency-request-conflict', severity: 'error',
+    });
+  });
+
   let tempDir: string;
   let projectRoot: string;
   let thirdPartyDir: string;
