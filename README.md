@@ -43,6 +43,9 @@ Store/opencv/abc123/       →  500MB  （唯一存储）
 # npm 安装
 npm install -g tanmi-dock
 
+# 测试版
+npm install -g tanmi-dock@beta
+
 # 或从源码
 git clone https://github.com/tanmika/TanmiDock.git
 cd tanmi-dock && npm install && npm run build && npm link
