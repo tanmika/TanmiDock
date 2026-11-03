@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-beta11] - 2026-11-02
+
 ### Added
 
 - 新增 `downloadTimeout` 配置，设置单个库 Git 与 CodePac 下载命令的时限（分钟），支持 `unlimited` 不限时；默认保持 10 分钟。下载超时的错误信息附带调整命令。
