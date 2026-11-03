@@ -19,6 +19,8 @@ import {
   type OptionalConfigInfo,
 } from '../parser.js';
 import { setProxyConfig } from '../codepac.js';
+import { setDownloadTimeoutMinutes } from '../download/process-runner.js';
+import { DEFAULT_DOWNLOAD_TIMEOUT_MINUTES } from '../../types/index.js';
 import {
   getBaseKeyForCodepac,
   KNOWN_PLATFORM_VALUES,
@@ -268,6 +270,8 @@ export interface LinkCoordinatorOperations {
   checkConfigVersion: typeof config.checkConfigVersion;
   applyLogLevel(level: Parameters<typeof setLogLevel>[0]): void;
   applyProxy(proxy: Parameters<typeof setProxyConfig>[0]): void;
+  /** 设置本次命令的下载时限（分钟），0 表示不限时。 */
+  applyDownloadTimeout(minutes: number): void;
   getStorePath: typeof store.getStorePath;
   listPendingTransactions: typeof Transaction.getPendingTransactions;
   openRegistryReadOnly: typeof openRegistryReadOnly;
@@ -304,6 +308,7 @@ export const defaultLinkCoordinatorOperations: LinkCoordinatorOperations = {
   checkConfigVersion: (...args) => config.checkConfigVersion(...args),
   applyLogLevel: (level) => setLogLevel(level),
   applyProxy: (proxy) => setProxyConfig(proxy),
+  applyDownloadTimeout: (minutes) => setDownloadTimeoutMinutes(minutes),
   getStorePath: (...args) => store.getStorePath(...args),
   listPendingTransactions: () => Transaction.getPendingTransactions(),
   openRegistryReadOnly: (...args) => openRegistryReadOnly(...args),
@@ -389,12 +394,15 @@ export class LinkCoordinator {
       }
       if (cfg?.logLevel) this.operations.applyLogLevel(cfg.logLevel);
       if (cfg?.proxy) this.operations.applyProxy(cfg.proxy);
+      const downloadTimeout = cfg?.downloadTimeout ?? DEFAULT_DOWNLOAD_TIMEOUT_MINUTES;
+      this.operations.applyDownloadTimeout(downloadTimeout);
       const concurrency = cfg?.concurrency ?? 5;
       const gitLightweightDownload = cfg?.gitLightweightDownload ?? true;
       debug(
         `[link-coordinator] 运行配置加载完成: requestId=${request.requestId}, project=${root.normalizedPath}, ` +
           `stage=load-config, config=${cfg ? 'loaded' : 'missing'}, migrate=${!options.dryRun}, ` +
           `concurrency=${concurrency}, gitLightweightDownload=${gitLightweightDownload}, ` +
+          `downloadTimeoutMinutes=${downloadTimeout === 0 ? 'unlimited' : downloadTimeout}, ` +
           `proxy=${cfg?.proxy ? 'configured' : 'none'}`
       );
 

@@ -6,7 +6,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { run } = vi.hoisted(() => ({ run: vi.fn() }));
 vi.mock('../../src/core/download/process-runner.js', () => ({
   processRunner: { run },
-  DOWNLOAD_PROCESS_TIMEOUT_MS: 600_000,
+  getDownloadProcessTimeoutMs: () => 600_000,
+  describeDownloadTimeout: (timeoutMs: number | undefined) => `下载超时：执行超过时限（${timeoutMs}ms）`,
   sanitizeProcessLogText: (value: string) => value,
 }));
 vi.mock('../../src/core/download/codepac-environment.js', () => ({

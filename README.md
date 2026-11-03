@@ -147,6 +147,7 @@ td config set <key> <value>  # 设置配置
 | `autoDownload` | 自动下载缺失库 | `true` |
 | `sharedSymlinkFolders` | `_shared` 一级目录优先使用符号链接 | `true` |
 | `gitLightweightDownload` | Git 非完整拉取，可有效降低空间消耗 | `true` |
+| `downloadTimeout` | 单个库下载时限（分钟），`unlimited` 表示不限时 | `10` |
 | `concurrency` | 并发下载数 | `3` |
 | `logLevel` | 日志级别 | `info` |
 | `proxy` | 代理设置 | - |
@@ -200,6 +201,8 @@ td config set <key> <value>  # 设置配置
 TanmiDock 会按 CodePac 配置规则解析 `repos`、`actions`、`vars`、平台分组、`name`、`source` 和 `dir`，并把主配置、可选配置、嵌套 action 配置同步到各自的 `.cache/<配置文件名>`。本地 Git 库优先通过 `.git/commit_hash` 判断 commit，和 CodePac 的完成标记保持一致。
 
 `gitLightweightDownload` 默认值为 `true`。开启后下载阶段优先使用 Git 非完整拉取，只获取指定平台和必要共享内容，并在成功后保留 CodePac minisize 所需的 `commit_hash` 标记，可有效降低临时下载空间消耗。关闭该配置只表示不使用 TanmiDock 的 Git 非完整拉取；CodePac 自身默认也会倾向 minisize 下载。
+
+`downloadTimeout` 控制单个库的 Git 或 CodePac 下载命令最长运行时间，默认 10 分钟。大库或慢速线路下载超时时，可用 `td config set downloadTimeout 30` 延长到 30 分钟，或用 `td config set downloadTimeout unlimited` 取消时限；不限时的下载可通过 Ctrl+C 中断。
 
 ## 常见问题
 

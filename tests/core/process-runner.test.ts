@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { processRunner } from '../../src/core/download/process-runner.js';
+import {
+  getDownloadProcessTimeoutMs,
+  processRunner,
+  setDownloadTimeoutMinutes,
+} from '../../src/core/download/process-runner.js';
 import { setProxyConfig } from '../../src/core/download/proxy-environment.js';
 import * as logger from '../../src/utils/logger.js';
 
@@ -155,5 +159,13 @@ describe('ProcessRunner', () => {
     expect(output).not.toContain('super-secret');
     expect(output).not.toContain('another-secret');
     debug.mockRestore();
+  });
+
+  it('applies configured download timeout minutes and unlimited', () => {
+    setDownloadTimeoutMinutes(30);
+    expect(getDownloadProcessTimeoutMs()).toBe(30 * 60_000);
+    setDownloadTimeoutMinutes(0);
+    expect(getDownloadProcessTimeoutMs()).toBeUndefined();
+    setDownloadTimeoutMinutes(10);
   });
 });

@@ -695,6 +695,7 @@ tanmi-dock config set <key> <value> # 设置配置项
 | `maxStoreSize` | number | 最大存储大小，保留旧配置兼容 | 是 |
 | `autoDownload` | boolean | 自动下载 | 是 |
 | `gitLightweightDownload` | boolean | Git 非完整拉取，可有效降低空间消耗 | 是 |
+| `downloadTimeout` | number | 单个库下载时限（分钟），设置时可填 `unlimited` 表示不限时，保存为 `0`；默认 `10` | 是 |
 | `sharedSymlinkFolders` | boolean | `_shared` 一级目录是否优先使用符号链接 | 是 |
 | `concurrency` | number | 并发下载数 | 是 |
 | `logLevel` | string | 日志级别 | 是 |
@@ -756,13 +757,19 @@ $ tanmi-dock config set gitLightweightDownload false
 [ok] 配置已更新: gitLightweightDownload = false
 ```
 
+```bash
+$ tanmi-dock config set downloadTimeout unlimited
+
+[ok] 配置已更新: downloadTimeout = unlimited
+```
+
 #### 4. 无效配置项
 
 ```bash
 $ tanmi-dock config get invalidKey
 
 [err] 无效的配置项: invalidKey
-[info] 有效的配置项: version, initialized, storePath, cleanStrategy, unusedDays, unreferencedThreshold, maxStoreSize, autoDownload, gitLightweightDownload, sharedSymlinkFolders, concurrency, logLevel, proxy, unverifiedLocalStrategy
+[info] 有效的配置项: version, initialized, storePath, cleanStrategy, unusedDays, unreferencedThreshold, maxStoreSize, autoDownload, gitLightweightDownload, downloadTimeout, sharedSymlinkFolders, concurrency, logLevel, proxy, unverifiedLocalStrategy
 ```
 
 ---

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 新增 `downloadTimeout` 配置，设置单个库 Git 与 CodePac 下载命令的时限（分钟），支持 `unlimited` 不限时；默认保持 10 分钟。下载超时的错误信息附带调整命令。
+
 ### Fixed
 
 - 自更新根据运行中软件包的实际安装目录选择 npm 安装位置，修复跨 Node 版本链接命令入口时的同名文件冲突；从源码运行时继续使用当前 npm 的全局目录。

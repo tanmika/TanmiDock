@@ -1,7 +1,7 @@
 import path from 'path';
 import fs from 'fs/promises';
 import os from 'os';
-import { DOWNLOAD_PROCESS_TIMEOUT_MS, processRunner, sanitizeProcessLogText } from './process-runner.js';
+import { describeDownloadTimeout, getDownloadProcessTimeoutMs, processRunner, sanitizeProcessLogText } from './process-runner.js';
 import { isCodepacInstalled } from './codepac-environment.js';
 import * as logger from '../../utils/logger.js';
 
@@ -49,13 +49,14 @@ interface CodepacCommandOptions {
 }
 
 async function runCodepacCommand(options: CodepacCommandOptions): Promise<void> {
+  const timeoutMs = getDownloadProcessTimeoutMs();
   const result = await processRunner.run({
     command: CODEPAC_CMD,
     args: options.args,
     cwd: options.cwd,
     mode: 'argv',
     stdio: options.silent ? 'ignore' : 'pipe',
-    timeoutMs: DOWNLOAD_PROCESS_TIMEOUT_MS,
+    timeoutMs,
     onProgress: options.silent ? undefined : options.onProgress,
     onHeartbeat: options.onHeartbeat,
   });
@@ -72,7 +73,7 @@ async function runCodepacCommand(options: CodepacCommandOptions): Promise<void> 
   }
   if (result.timedOut || result.exitCode !== 0 || result.signal) {
     const detail = result.stderrTail.trim()
-      || (result.timedOut ? `执行超过 ${DOWNLOAD_PROCESS_TIMEOUT_MS}ms` : result.signal ? `终止信号: ${result.signal}` : `退出码: ${result.exitCode ?? 'null'}`);
+      || (result.timedOut ? describeDownloadTimeout(timeoutMs) : result.signal ? `终止信号: ${result.signal}` : `退出码: ${result.exitCode ?? 'null'}`);
     throw new Error(`${options.failurePrefix}: ${sanitizeProcessLogText(detail)}`);
   }
 }

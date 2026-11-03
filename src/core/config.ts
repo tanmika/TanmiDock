@@ -215,6 +215,7 @@ export function isValidConfigKey(key: string): key is keyof DockConfig {
     'unverifiedLocalStrategy',
     'sharedSymlinkFolders',
     'gitLightweightDownload',
+    'downloadTimeout',
   ];
   return validKeys.includes(key as keyof DockConfig);
 }
@@ -304,6 +305,13 @@ export function parseConfigValue(
         throw new Error(`无效的 unverifiedLocalStrategy 值: ${value}，有效值: download, absorb`);
       }
       return value;
+    case 'downloadTimeout':
+      // 单位为分钟；unlimited 表示不限时，保存为 0
+      if (value === 'unlimited') return 0;
+      if (!/^[1-9]\d*$/.test(value)) {
+        throw new Error(`无效的 downloadTimeout 值: ${value}，格式: <正整数分钟> 或 unlimited，如: 30`);
+      }
+      return parseInt(value, 10);
     case 'proxy':
       // proxy 需要 JSON 格式
       try {

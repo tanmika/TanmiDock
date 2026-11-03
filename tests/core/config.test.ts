@@ -79,6 +79,13 @@ describe('config', () => {
       );
     });
 
+    it('should parse downloadTimeout minutes and unlimited', () => {
+      expect(parseConfigValue('downloadTimeout', '30')).toBe(30);
+      expect(parseConfigValue('downloadTimeout', 'unlimited')).toBe(0);
+      expect(() => parseConfigValue('downloadTimeout', '0')).toThrow('<正整数分钟> 或 unlimited');
+      expect(() => parseConfigValue('downloadTimeout', '30m')).toThrow('<正整数分钟> 或 unlimited');
+    });
+
     it('should parse number values correctly', () => {
       expect(parseConfigValue('maxStoreSize', '100')).toBe(100);
       expect(parseConfigValue('maxStoreSize', '0')).toBe(0);

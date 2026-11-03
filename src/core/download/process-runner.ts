@@ -2,6 +2,7 @@ import { exec, execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import * as logger from '../../utils/logger.js';
 import { getProxyEnvironmentSnapshot, isProxyConfigured } from './proxy-environment.js';
+import { DEFAULT_DOWNLOAD_TIMEOUT_MINUTES } from '../../types/index.js';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -9,8 +10,31 @@ const OUTPUT_TAIL_LIMIT = 64 * 1024;
 const HEARTBEAT_INTERVAL_MS = 10_000;
 const TERMINATION_GRACE_INTERVAL_MS = 2_000;
 const SHUTDOWN_WAIT_TIMEOUT_MS = 5_000;
-/** Git 和 CodePac 下载命令共享的总时限，避免外部传输异常造成无限等待。 */
-export const DOWNLOAD_PROCESS_TIMEOUT_MS = 10 * 60 * 1000;
+/**
+ * Git 和 CodePac 下载命令共享的总时限，避免外部传输异常造成无限等待。
+ * 与代理配置相同，按命令进程生效：link 加载配置后通过 setDownloadTimeoutMinutes 设置，
+ * 下载调用在启动外部命令时读取当前值。undefined 表示不限时。
+ */
+let downloadProcessTimeoutMs: number | undefined = DEFAULT_DOWNLOAD_TIMEOUT_MINUTES * 60_000;
+
+/**
+ * 设置下载命令时限。
+ * @param minutes 时限分钟数；0 表示不限时，由配置项 downloadTimeout 提供
+ */
+export function setDownloadTimeoutMinutes(minutes: number): void {
+  downloadProcessTimeoutMs = minutes > 0 ? minutes * 60_000 : undefined;
+}
+
+/** 返回当前下载命令时限（毫秒）；undefined 表示不限时。 */
+export function getDownloadProcessTimeoutMs(): number | undefined {
+  return downloadProcessTimeoutMs;
+}
+
+/** 生成下载超时说明并附带调整时限的配置命令，供 Git 与 CodePac 错误信息共用。 */
+export function describeDownloadTimeout(timeoutMs: number | undefined): string {
+  return `下载超时：执行超过时限 ${Math.round((timeoutMs ?? 0) / 60_000)} 分钟（${timeoutMs}ms），` +
+    '可通过 td config set downloadTimeout <分钟数|unlimited> 调整';
+}
 
 export interface ProcessRequest {
   command: string;

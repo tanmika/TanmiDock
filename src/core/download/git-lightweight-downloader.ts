@@ -12,7 +12,7 @@ import {
 } from '../platform.js';
 import { inspectDownloadedArtifact } from './downloaded-artifact-analyzer.js';
 import { getProxyEnvironmentSnapshot } from './proxy-environment.js';
-import { DOWNLOAD_PROCESS_TIMEOUT_MS, ProcessExecutionError, processRunner, sanitizeProcessLogText } from './process-runner.js';
+import { describeDownloadTimeout, getDownloadProcessTimeoutMs, ProcessExecutionError, processRunner, sanitizeProcessLogText } from './process-runner.js';
 
 export interface GitLightweightDownloadOptions {
   url: string;
@@ -413,18 +413,19 @@ async function readSmallTextFile(filePath: string): Promise<string | null> {
 }
 
 async function runGit(args: string[], cwd: string, onProgress?: (msg: string) => void, onHeartbeat?: (msg: string) => void, extraEnv?: NodeJS.ProcessEnv, forwardStdout = true): Promise<CommandResult> {
+  const timeoutMs = getDownloadProcessTimeoutMs();
   const result = await processRunner.run({
     command: 'git',
     args,
     cwd,
     mode: 'argv',
     env: { ...getProxyEnvironmentSnapshot(), ...extraEnv },
-    timeoutMs: DOWNLOAD_PROCESS_TIMEOUT_MS,
+    timeoutMs,
     onProgress: forwardStdout ? onProgress : undefined,
     onHeartbeat,
   });
   if (!result.started) throw new ProcessExecutionError(`无法执行 git 命令: ${result.startError?.message ?? '启动失败'}`, result);
-  if (result.timedOut) throw new ProcessExecutionError(`git 命令超时（${DOWNLOAD_PROCESS_TIMEOUT_MS}ms）`, result);
+  if (result.timedOut) throw new ProcessExecutionError(`git 命令${describeDownloadTimeout(timeoutMs)}`, result);
   if (result.signal) throw new ProcessExecutionError(`git 命令被信号终止: ${result.signal}`, result);
   if (result.exitCode !== 0) throw new ProcessExecutionError(result.stderrTail.trim() || `git 命令执行失败，退出码: ${result.exitCode ?? '未知'}`, result);
   return { stdout: result.stdoutTail, stderr: result.stderrTail };
@@ -432,18 +433,19 @@ async function runGit(args: string[], cwd: string, onProgress?: (msg: string) =>
 
 async function runGitLines(args: string[], cwd: string, onHeartbeat?: (msg: string) => void): Promise<string[]> {
   const lines: string[] = [];
+  const timeoutMs = getDownloadProcessTimeoutMs();
   const result = await processRunner.run({
     command: 'git',
     args,
     cwd,
     mode: 'argv',
     env: getProxyEnvironmentSnapshot(),
-    timeoutMs: DOWNLOAD_PROCESS_TIMEOUT_MS,
+    timeoutMs,
     onHeartbeat,
     onStdoutLine: (line) => lines.push(line),
   });
   if (!result.started) throw new ProcessExecutionError(`无法执行 git 命令: ${result.startError?.message ?? '启动失败'}`, result);
-  if (result.timedOut) throw new ProcessExecutionError(`git 命令超时（${DOWNLOAD_PROCESS_TIMEOUT_MS}ms）`, result);
+  if (result.timedOut) throw new ProcessExecutionError(`git 命令${describeDownloadTimeout(timeoutMs)}`, result);
   if (result.signal) throw new ProcessExecutionError(`git 命令被信号终止: ${result.signal}`, result);
   if (result.exitCode !== 0) throw new ProcessExecutionError(result.stderrTail.trim() || `git 命令执行失败，退出码: ${result.exitCode ?? '未知'}`, result);
   // 兼容只返回尾部输出的测试替身；真实 ProcessRunner 会通过逐行回调提供完整结果。

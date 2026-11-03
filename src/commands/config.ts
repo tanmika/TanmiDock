@@ -13,6 +13,7 @@ import {
   PROMPT_CANCELLED,
 } from '../utils/prompt.js';
 import type { DockConfig, CleanStrategy, LogLevel, ProxyConfig, UnverifiedLocalStrategy } from '../types/index.js';
+import { DEFAULT_DOWNLOAD_TIMEOUT_MINUTES } from '../types/index.js';
 
 /**
  * 创建 config 命令
@@ -33,6 +34,7 @@ export function createConfigCommand(): Command {
   maxStoreSize             最大存储大小，兼容旧配置使用
   autoDownload             缺失依赖时是否自动下载: true/false
   gitLightweightDownload   Git 非完整拉取，可有效降低空间消耗: true/false
+  downloadTimeout          单个库下载时限（分钟），unlimited 表示不限时，默认 10
   sharedSymlinkFolders     _shared 一级目录是否使用符号链接: true/false
   concurrency              并发下载数: 1/2/3/5/99(不限制)
   logLevel                 日志级别: debug/verbose/info/warn/error
@@ -45,6 +47,8 @@ export function createConfigCommand(): Command {
   td config get sharedSymlinkFolders     获取 _shared 目录链接策略
   td config set concurrency 5            设置并发数
   td config set gitLightweightDownload false  使用完整拉取
+  td config set downloadTimeout 30       单个库下载最多 30 分钟
+  td config set downloadTimeout unlimited  下载不限时
   td config set sharedSymlinkFolders false  临时切换为复制模式
   td config set proxy '{"http":"http://127.0.0.1:7890"}'`
     );
@@ -84,7 +88,7 @@ interface ConfigMeta {
   label: string;
   description: string;
   editable: boolean;
-  type: 'string' | 'number' | 'boolean' | 'select' | 'proxy';
+  type: 'string' | 'number' | 'boolean' | 'select' | 'proxy' | 'timeout';
   options?: { value: string; name: string }[];
   showWhen?: (cfg: DockConfig) => boolean; // 条件显示
 }
@@ -99,6 +103,7 @@ const READABLE_CONFIG_KEYS = [
   'maxStoreSize',
   'autoDownload',
   'gitLightweightDownload',
+  'downloadTimeout',
   'sharedSymlinkFolders',
   'concurrency',
   'logLevel',
@@ -156,6 +161,13 @@ const CONFIG_META: ConfigMeta[] = [
     description: '使用 Git 非完整拉取，可有效降低空间消耗',
     editable: true,
     type: 'boolean',
+  },
+  {
+    key: 'downloadTimeout',
+    label: '下载时限',
+    description: '单个库 Git/CodePac 下载的最长时间',
+    editable: true,
+    type: 'timeout',
   },
   {
     key: 'sharedSymlinkFolders',
@@ -239,6 +251,11 @@ const UNVERIFIED_LOCAL_STRATEGY_LABELS: Record<UnverifiedLocalStrategy, string> 
  * 格式化配置值用于显示
  */
 function formatValue(key: keyof DockConfig, value: unknown): string {
+  if (key === 'downloadTimeout') {
+    // 旧配置没有该项时按默认时限运行，显示实际生效值
+    const minutes = (value as number | undefined) ?? DEFAULT_DOWNLOAD_TIMEOUT_MINUTES;
+    return minutes === 0 ? '不限时' : `${minutes} 分钟`;
+  }
   if (value === undefined || value === null) {
     return colorize('(未设置)', 'dim');
   }
@@ -424,6 +441,25 @@ async function editConfigValue(meta: ConfigMeta, currentValue: unknown): Promise
       return await editProxyConfig(currentValue as ProxyConfig | undefined);
     }
 
+    case 'timeout': {
+      // 输入分钟数或 unlimited，校验规则与 td config set 共用
+      const current = (currentValue as number | undefined) ?? DEFAULT_DOWNLOAD_TIMEOUT_MINUTES;
+      const result = await inputWithCancel({
+        message: `输入新的 ${meta.label} (分钟，unlimited 表示不限时):`,
+        default: current === 0 ? 'unlimited' : String(current),
+        validate: (val) => {
+          try {
+            config.parseConfigValue(meta.key, val);
+            return true;
+          } catch (err) {
+            return (err as Error).message;
+          }
+        },
+      });
+      if (result === PROMPT_CANCELLED) return PROMPT_CANCELLED;
+      return config.parseConfigValue(meta.key, result);
+    }
+
     default:
       return undefined;
   }
@@ -483,7 +519,9 @@ async function getConfigValue(key: string): Promise<void> {
     process.exit(1);
   }
 
-  const value = await config.get(key as keyof import('../types/index.js').DockConfig);
+  let value = await config.get(key as keyof import('../types/index.js').DockConfig);
+  // 旧配置没有下载时限时按默认值运行，读取结果与实际生效值一致
+  if (value === undefined && key === 'downloadTimeout') value = DEFAULT_DOWNLOAD_TIMEOUT_MINUTES;
 
   if (value === undefined) {
     error(`配置项 ${key} 未设置`);
