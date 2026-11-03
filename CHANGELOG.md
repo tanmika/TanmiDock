@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 自更新根据运行中软件包的实际安装目录选择 npm 安装位置，修复跨 Node 版本链接命令入口时的同名文件冲突；从源码运行时继续使用当前 npm 的全局目录。
+- 自更新输出安装目标、npm 执行结果及更新前后版本，并在安装完成后读取目标软件包核验实际版本。
+
 ## [1.1.0-beta10] - 2026-10-23
 
 ### Fixed

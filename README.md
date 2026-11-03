@@ -85,9 +85,12 @@ td status
 | `td reset <lib>` | 重置指定库的 Store 缓存和登记信息 |
 | `td unavailable` | 管理手动平台缺失规则 |
 | `td update` | 更新到最新版本 |
+| `td update --beta` | 更新到最新测试版本 |
 | `td migrate <path>` | 迁移 Store 位置 |
 
 **别名**: `td` = `tanmidock` = `tanmi-dock`
+
+自更新以程序实际安装目录为目标，支持命令入口链接到另一套 Node 安装的情况；完成后显示更新前后的实际版本。从源码运行时使用当前 npm 的全局安装目录。
 
 ### 缓存更新与保留目录
 
