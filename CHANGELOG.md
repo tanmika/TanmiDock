@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-dev.12] - 2026-11-17
+
+### Added
+
+- `td link` 新增 `--soft <库...>` 与 `--hard <库...>`，按库选择 General 依赖在项目中使用指向 Store 的符号链接或受管实体副本，`all` 表示全部（含嵌套依赖），具体库名优先于 `all`。参数只对本次执行生效；未指定时已有的正确链接或副本保持不变，新建的使用实体副本。
+- `td link` 新增 `--force`：General 依赖目录有本地修改时，先备份到 `~/.tanmi-dock/backups` 再覆盖；交互执行时会列出第一处不一致并询问，`--yes` 或非终端执行时保留目录并停止。
+- `td update` 支持直接写发布标签（`td update beta`、`td update dev`），新增 `--registry <url>` 从指定 npm 源安装；`td update --beta` 继续可用。
+
+### Changed
+
+- 旧版 td 创建的 General 符号链接不再自动转换为实体副本，需要转换时使用 `--hard`。
+
+### Fixed
+
+- 依赖已由其他工具（如 codepac）检出、内容与 Store 一致但缺少物化标记的 General 目录，`td link` 会核对 commit 与内容后接管，不再提示"未受管内容"并整体回滚；内容不一致时提示中写明第一处差异。
+
 ## [1.1.0-beta11] - 2026-11-02
 
 ### Added
