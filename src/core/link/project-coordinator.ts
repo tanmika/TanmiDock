@@ -237,14 +237,22 @@ export async function classifyLinkStatus(
         return 'relink';
       case 'missing':
         return 'link_new';
+      case 'unmanaged-identical-copy':
+        debug(
+          `[link-project] General 项目目录与 Store 一致但缺少标记: local=${localPath}, ` +
+            `source=${expectedTarget}, classification=relink, action=adopt-via-transaction`
+        );
+        return 'relink';
       case 'physical-directory':
       case 'other-node':
         error(
           `[link-project] General 项目目录分类冲突: local=${localPath}, ` +
-            `source=${expectedTarget}, state=${inspection.state}, action=keep-and-stop`
+            `source=${expectedTarget}, state=${inspection.state}, ` +
+            `reason=${inspection.reason ?? 'none'}, action=keep-and-stop`
         );
         throw new Error(
-          `项目依赖路径包含未受管内容，已保留并停止 General 链接: ${localPath}`
+          `项目依赖路径包含未受管内容，已保留并停止 General 链接: ${localPath}` +
+            (inspection.reason ? `（${inspection.reason}）` : '')
         );
     }
   }
@@ -371,7 +379,8 @@ export class LinkProjectCoordinator {
           request.replacementAuthorization !== 'verified-local-absorb'
         ) {
           throw new Error(
-            `项目依赖路径包含未受管内容，已保留并停止 General 链接: ${request.targetPath}`
+            `项目依赖路径包含未受管内容，已保留并停止 General 链接: ${request.targetPath}` +
+              (inspection.reason ? `（${inspection.reason}）` : '')
           );
         }
         if (inspection.state === 'other-node') {
@@ -623,6 +632,7 @@ export class LinkProjectCoordinator {
           if (
             inspection.state !== 'managed-copy' &&
             inspection.state !== 'legacy-store-link' &&
+            inspection.state !== 'unmanaged-identical-copy' &&
             inspection.state !== 'missing'
           ) {
             throw new Error(

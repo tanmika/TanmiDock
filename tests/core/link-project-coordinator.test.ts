@@ -308,6 +308,47 @@ describe('LinkProjectCoordinator', () => {
     await expect(fs.readFile(path.join(targetPath, 'user.txt'), 'utf8')).resolves.toBe('keep');
   });
 
+  it('接管内容与 Store 一致但缺少标记的 General 目录', async () => {
+    const sharedPath = await createGeneralStore('general-lib', 'commit-e');
+    const targetPath = path.join(projectRoot, '3rdparty', 'general-lib');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.copyFile(path.join(sharedPath, 'config.h'), path.join(targetPath, 'config.h'));
+
+    await expect(
+      classifyLinkStatus(targetPath, path.dirname(sharedPath), true, [])
+    ).resolves.toBe('relink');
+    const result = await coordinator.apply({
+      requestId: 'general-adopt',
+      stage: 'top-level-existing',
+      libName: 'general-lib',
+      commit: 'commit-e',
+      projectRoot,
+      targetPath,
+      layout: 'general',
+      storeSharedPath: sharedPath,
+    });
+
+    expect(result).toMatchObject({
+      status: 'completed',
+      previousState: 'unmanaged-identical-copy',
+      changed: true,
+    });
+    expect(transaction.prepared).toEqual([{ target: targetPath, source: sharedPath }]);
+    await expect(isMaterializedStoreDirectory(targetPath, sharedPath)).resolves.toBe(true);
+  });
+
+  it('未受管 General 目录内容不一致时报告原因', async () => {
+    const sharedPath = await createGeneralStore('general-lib', 'commit-f');
+    const targetPath = path.join(projectRoot, '3rdparty', 'general-lib');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'config.h'), 'edited');
+
+    await expect(
+      classifyLinkStatus(targetPath, path.dirname(sharedPath), true, [])
+    ).rejects.toThrow(`General 链接: ${targetPath}（共享项内容不匹配: config.h）`);
+    await expect(fs.readFile(path.join(targetPath, 'config.h'), 'utf8')).resolves.toBe('edited');
+  });
+
   it('本地 General 吸收完成后可以事务化替换原目录', async () => {
     const sharedPath = await createGeneralStore('absorbed-general', 'commit-d');
     const targetPath = path.join(projectRoot, '3rdparty', 'absorbed-general');

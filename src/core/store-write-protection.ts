@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { copyDir, getDirectoryContentIdentity } from '../utils/fs-utils.js';
+import { detectLocalCommit } from '../utils/git.js';
 import { debug, error, info } from '../utils/logger.js';
 import type { Transaction } from './transaction.js';
 import { PROJECT_MUTABLE_SHARED_DIRECTORIES } from './project-shared-content.js';
@@ -20,12 +21,16 @@ export type GeneralProjectDirectoryState =
   | 'managed-copy-other-source'
   | 'legacy-store-link'
   | 'foreign-link'
+  /** 没有物化标记，但 commit 与内容都和 Store `_shared` 一致，可由项目事务接管。 */
+  | 'unmanaged-identical-copy'
   | 'physical-directory'
   | 'other-node';
 
 export interface GeneralProjectDirectoryInspection {
   state: GeneralProjectDirectoryState;
   actualSourcePath?: string;
+  /** `physical-directory` 时说明与 Store 内容不一致的原因，便于用户定位本地改动。 */
+  reason?: string;
 }
 
 export type MaterializedStoreReferenceInspection =
@@ -583,12 +588,95 @@ export async function inspectGeneralProjectDirectory(
         actualSourcePath: marker.sourcePath,
       };
     }
+    const comparison = await compareUnmanagedGeneralDirectory(directoryPath, expectedSourcePath);
+    if (comparison.identical) {
+      return { state: 'unmanaged-identical-copy' };
+    }
     return {
       state: 'physical-directory',
+      reason: comparison.reason,
     };
   }
 
   return { state: 'other-node' };
+}
+
+/**
+ * 核对没有物化标记的 General 项目目录是否就是 Store `_shared` 的同一份内容。
+ * 这类目录通常由其它工具（如 codepac）直接检出，内容与 Store 相同但缺少 TanmiDock 标记。
+ * `.git` 只核对 commit，因为 git 运行时会改写 index、logs 等文件；其余条目逐项比较内容。
+ * 任一条目无法对应都按不一致处理，调用方继续保留目录并停止。
+ */
+async function compareUnmanagedGeneralDirectory(
+  directoryPath: string,
+  expectedSourcePath: string
+): Promise<{ identical: true } | { identical: false; reason: string }> {
+  const source = path.resolve(expectedSourcePath);
+  const expectedCommit = path.basename(path.dirname(source)).toLowerCase();
+  let sourceStat;
+  try {
+    sourceStat = await fs.lstat(source);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { identical: false, reason: `Store 来源不存在: ${source}` };
+    }
+    throw err;
+  }
+  if (!sourceStat.isDirectory() || sourceStat.isSymbolicLink()) {
+    return { identical: false, reason: `Store 来源不是实体目录: ${source}` };
+  }
+
+  const comparableEntries = async (dir: string): Promise<Map<string, import('fs').Dirent>> =>
+    new Map(
+      (await fs.readdir(dir, { withFileTypes: true }))
+        .filter((entry) =>
+          entry.name !== MATERIALIZATION_MARKER &&
+          !PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name)
+        )
+        .map((entry) => [entry.name, entry])
+    );
+  const [projectEntries, storeEntries] = await Promise.all([
+    comparableEntries(directoryPath),
+    comparableEntries(source),
+  ]);
+
+  for (const name of PROJECT_MUTABLE_SHARED_DIRECTORIES) {
+    const projectStat = await fs.lstat(path.join(directoryPath, name)).catch(
+      (err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return null;
+        throw err;
+      }
+    );
+    if (projectStat && !projectStat.isDirectory()) {
+      return { identical: false, reason: `项目可变共享项不是目录: ${name}` };
+    }
+  }
+  const extra = [...projectEntries.keys()].filter((name) => !storeEntries.has(name));
+  if (extra.length > 0) {
+    return { identical: false, reason: `项目目录多出条目: ${extra.sort().join(',')}` };
+  }
+  const missing = [...storeEntries.keys()].filter((name) => !projectEntries.has(name));
+  if (missing.length > 0) {
+    return { identical: false, reason: `项目目录缺少条目: ${missing.sort().join(',')}` };
+  }
+
+  for (const name of [...projectEntries.keys()].sort()) {
+    const projectEntry = path.join(directoryPath, name);
+    if (name === '.git') {
+      const actualCommit = (await detectLocalCommit(directoryPath))?.toLowerCase() ?? null;
+      if (!actualCommit || !actualCommit.startsWith(expectedCommit)) {
+        return {
+          identical: false,
+          reason: `.git commit 不匹配: expected=${expectedCommit}, actual=${actualCommit ?? 'unknown'}`,
+        };
+      }
+      continue;
+    }
+    if (!(await sharedEntriesEqual(projectEntry, path.join(source, name)))) {
+      return { identical: false, reason: `共享项内容不匹配: ${name}` };
+    }
+  }
+  return { identical: true };
 }
 
 /**
@@ -617,6 +705,11 @@ export async function createManagedGeneralProjectDirectory(
   if (inspection.state === 'managed-copy-other-source') {
     throw new Error(
       `General 项目受管副本来源不同，需要先由项目事务备份: ${target}`
+    );
+  }
+  if (inspection.state === 'unmanaged-identical-copy') {
+    throw new Error(
+      `General 项目目录与 Store 一致但缺少标记，需要先由项目事务备份后接管: ${target}`
     );
   }
   if (inspection.state === 'physical-directory' || inspection.state === 'other-node') {

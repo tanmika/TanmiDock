@@ -409,6 +409,92 @@ describe('Store action write protection', () => {
     );
   });
 
+  describe('unmarked General directories checked out by other tools', () => {
+    const commit = '8cbe8df1d8f5c4d7dde2a528841c77ab381468ce';
+    let sharedPath: string;
+    let projectPath: string;
+
+    /** 模拟 codepac 检出：Store 与项目各有一份浅克隆，git 运行时文件不同。 */
+    async function writeCheckout(dir: string, gitCommit: string, index: string): Promise<void> {
+      await fs.mkdir(path.join(dir, '.git', 'logs'), { recursive: true });
+      await fs.mkdir(path.join(dir, 'include'), { recursive: true });
+      await fs.writeFile(path.join(dir, '.git', 'HEAD'), `${gitCommit}\n`, 'utf-8');
+      await fs.writeFile(path.join(dir, '.git', 'commit_hash'), `${gitCommit}\n`, 'utf-8');
+      await fs.writeFile(path.join(dir, '.git', 'index'), index, 'utf-8');
+      await fs.writeFile(path.join(dir, '.git', 'logs', 'HEAD'), index, 'utf-8');
+      await fs.writeFile(path.join(dir, 'FindNvapi.cmake'), 'find_path(NVAPI)', 'utf-8');
+      await fs.writeFile(path.join(dir, 'include', 'nvapi.h'), '#pragma once', 'utf-8');
+    }
+
+    beforeEach(async () => {
+      sharedPath = path.join(storePath, 'libnvapi', commit, '_shared');
+      projectPath = path.join(projectRoot, '3rdparty', 'libnvapi');
+      await writeCheckout(sharedPath, commit, 'store-index');
+      await writeCheckout(projectPath, commit, 'project-index');
+    });
+
+    it('accepts a matching commit and content even when git runtime files differ', async () => {
+      await expect(inspectGeneralProjectDirectory(projectPath, sharedPath)).resolves.toEqual({
+        state: 'unmanaged-identical-copy',
+      });
+    });
+
+    it('ignores the project-only mutable cache directory', async () => {
+      await fs.mkdir(path.join(projectPath, '.cache'), { recursive: true });
+      await fs.writeFile(path.join(projectPath, '.cache', 'build.log'), 'local', 'utf-8');
+
+      await expect(inspectGeneralProjectDirectory(projectPath, sharedPath)).resolves.toEqual({
+        state: 'unmanaged-identical-copy',
+      });
+    });
+
+    it('keeps a directory whose file content changed', async () => {
+      await fs.writeFile(path.join(projectPath, 'include', 'nvapi.h'), '// edited', 'utf-8');
+
+      await expect(inspectGeneralProjectDirectory(projectPath, sharedPath)).resolves.toEqual({
+        state: 'physical-directory',
+        reason: '共享项内容不匹配: include',
+      });
+    });
+
+    it('keeps a directory with extra entries', async () => {
+      await fs.writeFile(path.join(projectPath, 'notes.txt'), 'mine', 'utf-8');
+
+      await expect(inspectGeneralProjectDirectory(projectPath, sharedPath)).resolves.toEqual({
+        state: 'physical-directory',
+        reason: '项目目录多出条目: notes.txt',
+      });
+    });
+
+    it('keeps a directory with missing entries', async () => {
+      await fs.rm(path.join(projectPath, 'FindNvapi.cmake'));
+
+      await expect(inspectGeneralProjectDirectory(projectPath, sharedPath)).resolves.toEqual({
+        state: 'physical-directory',
+        reason: '项目目录缺少条目: FindNvapi.cmake',
+      });
+    });
+
+    it('keeps a checkout at a different commit', async () => {
+      const otherCommit = '0123456789abcdef0123456789abcdef01234567';
+      await fs.writeFile(path.join(projectPath, '.git', 'commit_hash'), otherCommit, 'utf-8');
+
+      await expect(inspectGeneralProjectDirectory(projectPath, sharedPath)).resolves.toEqual({
+        state: 'physical-directory',
+        reason: `.git commit 不匹配: expected=${commit}, actual=${otherCommit}`,
+      });
+    });
+
+    it('requires a transaction backup before creating the managed copy', async () => {
+      await expect(
+        createManagedGeneralProjectDirectory(projectPath, sharedPath)
+      ).rejects.toThrow('需要先由项目事务备份后接管');
+      await expect(
+        fs.readFile(path.join(projectPath, '.git', 'index'), 'utf-8')
+      ).resolves.toBe('project-index');
+    });
+  });
+
   it('recognizes a platform link container whose shared entries still match Store', async () => {
     const commitPath = path.join(storePath, 'libPlatform', 'platformCommit');
     const platformPath = path.join(commitPath, 'macOS');
