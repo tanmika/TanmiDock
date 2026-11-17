@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-dev.13] - 2026-11-17
+
+### Fixed
+
+- 父库原地更新到 Store 中没有的版本后，`td link` 导入时会把 dependencies 下由 td 建好的嵌套依赖（平台目录是指向 Store 的链接）误判为 General 依赖，提示"Store 已登记平台内容，拒绝转换为 General"并整体回滚；现在链接与 Store 登记一致时直接复用，不一致时提示具体路径并停止。
+
 ## [1.1.0-dev.12] - 2026-11-17
 
 ### Added
