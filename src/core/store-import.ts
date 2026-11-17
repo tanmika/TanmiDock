@@ -1,3 +1,4 @@
+import type { Dirent } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import {
@@ -906,6 +907,44 @@ export class StoreImportService {
     const platforms = entries
       .filter((entry) => entry.isDirectory() && isPlatformDir(entry.name))
       .map((entry) => normalizePlatformValue(entry.name));
+    const storeLinkedPlatforms = await this.resolveStoreLinkedPlatforms(
+      options,
+      entries,
+      existingEntries
+    );
+
+    if (storeLinkedPlatforms.length > 0) {
+      if (platforms.length > 0) {
+        error(
+          `[store-import] 本地嵌套平台形态混合: lib=${options.libName}, commit=${options.commit}, ` +
+          `source=${options.libDir}, physicalPlatforms=${platforms.join(',')}, ` +
+          `storeLinkedPlatforms=${storeLinkedPlatforms.join(',')}, action=stop-before-import`
+        );
+        throw new Error(
+          `嵌套依赖同时包含实体平台目录和指向 Store 的平台链接: ` +
+          `${options.libName}@${options.commit} (${options.libDir})`
+        );
+      }
+      // 来源是 td 之前链接出的平台容器，内容已在 Store 中登记，直接复用登记结果。
+      this.extendImportAncestry(options, ancestry);
+      await assertImportDestination(this.storePath, options, storeLinkedPlatforms, true);
+      const reusedEntries = storeLinkedPlatforms.map(
+        (platform) => existingEntries.find((entry) => entry.platform === platform)!
+      );
+      const size = reusedEntries.reduce((sum, entry) => sum + entry.size, 0);
+      debug(
+        `[store-import] 本地嵌套导入复用 Store 链接: lib=${options.libName}, ` +
+        `commit=${options.commit}, source=${options.libDir}, sourceKind=${options.sourceKind}, ` +
+        `platforms=${storeLinkedPlatforms.join(',')}, size=${size}, isGeneral=false, ` +
+        'action=reuse-registered-store-content'
+      );
+      return {
+        isGeneral: false,
+        platforms: storeLinkedPlatforms,
+        size,
+        nestedLibraries: [],
+      };
+    }
 
     if (
       options.allowLegacyIntegrityUpgrade === false &&
@@ -1040,6 +1079,69 @@ export class StoreImportService {
       size,
       nestedLibraries: result.nestedLibraries,
     };
+  }
+
+  /**
+   * 找出来源中指向本 Store 同库同版本平台目录的符号链接。td 链接出的平台容器
+   * 会以这种形态出现在父库的 dependencies 下；只有链接目标与 Registry 登记都
+   * 对得上时才视为可复用，指向本 Store 其它位置或未登记时停止，避免误判库类型。
+   * 指向 Store 以外的链接保持原有处理。
+   */
+  private async resolveStoreLinkedPlatforms(
+    options: StoreImportOptions,
+    entries: Dirent[],
+    existingEntries: StoreEntry[]
+  ): Promise<string[]> {
+    const candidates = entries.filter(
+      (entry) => entry.isSymbolicLink() && isPlatformDir(entry.name)
+    );
+    if (candidates.length === 0) return [];
+    const storeRoot = await fs.realpath(this.storePath).catch(() => path.resolve(this.storePath));
+    const linked: string[] = [];
+    for (const entry of candidates) {
+      const platform = normalizePlatformValue(entry.name);
+      const linkPath = path.join(options.libDir, entry.name);
+      let target: string;
+      try {
+        target = await fs.realpath(linkPath);
+      } catch {
+        error(
+          `[store-import] 本地嵌套平台链接失效: lib=${options.libName}, ` +
+          `commit=${options.commit}, platform=${platform}, link=${linkPath}, ` +
+          'action=stop-before-import'
+        );
+        throw new Error(`嵌套依赖的平台链接已失效: ${linkPath}`);
+      }
+      const relative = path.relative(storeRoot, target);
+      if (relative.startsWith('..') || path.isAbsolute(relative)) {
+        debug(
+          `[store-import] 本地嵌套平台链接不在 Store 内，按原规则处理: lib=${options.libName}, ` +
+          `platform=${platform}, link=${linkPath}, target=${target}`
+        );
+        continue;
+      }
+      const expected = path.join(storeRoot, options.libName, options.commit, platform);
+      const registered = existingEntries.some((item) => item.platform === platform);
+      const usable = target === expected && registered && await directoryHasVisibleContent(target);
+      debug(
+        `[store-import] 本地嵌套平台 Store 链接核对: lib=${options.libName}, ` +
+        `commit=${options.commit}, platform=${platform}, link=${linkPath}, target=${target}, ` +
+        `expected=${expected}, registered=${registered}, usable=${usable}`
+      );
+      if (!usable) {
+        error(
+          `[store-import] 本地嵌套平台 Store 链接无法复用: lib=${options.libName}, ` +
+          `commit=${options.commit}, platform=${platform}, target=${target}, ` +
+          `expected=${expected}, registered=${registered}, action=stop-before-import`
+        );
+        throw new Error(
+          `嵌套依赖的平台链接与 Store 登记不一致: ${linkPath} -> ${target}` +
+          `（期望 ${expected}${registered ? '' : '，且 Registry 未登记'}）`
+        );
+      }
+      linked.push(platform);
+    }
+    return linked;
   }
 
   static async recoverPending(

@@ -1570,4 +1570,115 @@ describe('StoreImportService', () => {
     }
   );
 
+
+  describe('父库 dependencies 下保留 td 链接出的平台容器', () => {
+    const nestedCommit = 'b261c7f020044008f13624f60a96e1d2b7a1d386';
+
+    async function seedNestedStore(
+      context: Awaited<ReturnType<typeof createContext>>,
+      commit = nestedCommit
+    ): Promise<string> {
+      const commitRoot = path.join(context.storePath, 'glew', commit);
+      await fs.mkdir(path.join(commitRoot, 'macOS'), { recursive: true });
+      await fs.writeFile(path.join(commitRoot, 'macOS', 'libGLEW.a'), 'store-glew');
+      await writeGitMetadata(path.join(commitRoot, '_shared'), commit, '[core]\n');
+      await fs.writeFile(path.join(commitRoot, '_shared', 'glew-config.cmake'), 'cmake');
+      context.registry.stores.set(`glew:${commit}:macOS`, {
+        libName: 'glew',
+        commit,
+        platform: 'macOS',
+        branch: '',
+        url: '',
+        size: 42,
+        fileCount: 1,
+        usedBy: [],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        lastAccess: '2026-01-01T00:00:00.000Z',
+      });
+      return commitRoot;
+    }
+
+    async function writeLinkedContainer(
+      context: Awaited<ReturnType<typeof createContext>>,
+      commitRoot: string
+    ): Promise<string> {
+      const container = path.join(context.sourcePath, 'dependencies', 'glew');
+      await fs.mkdir(container, { recursive: true });
+      await fs.symlink(path.join(commitRoot, '_shared', '.git'), path.join(container, '.git'));
+      await fs.symlink(path.join(commitRoot, 'macOS'), path.join(container, 'macOS'));
+      await fs.writeFile(path.join(container, 'glew-config.cmake'), 'cmake');
+      return container;
+    }
+
+    it('复用已登记的 Store 内容，不把容器误判为 General', async () => {
+      const context = await createContext();
+      await writePlatform(context.sourcePath, 'parent-content');
+      const commitRoot = await seedNestedStore(context);
+      await writeLinkedContainer(context, commitRoot);
+      const storesBefore = structuredClone([...context.registry.stores.entries()]);
+
+      const result = await context.service.importLibrary({
+        libDir: context.sourcePath,
+        libName: 'libA',
+        commit: 'commitA',
+        platforms: ['macOS'],
+        sourceKind: 'local',
+      });
+
+      expect(result.nestedLibraries).toEqual([{
+        libName: 'glew',
+        commit: nestedCommit,
+        platforms: ['macOS'],
+        isGeneral: false,
+        size: 42,
+      }]);
+      expect(context.registry.stores.get(`glew:${nestedCommit}:general`)).toBeUndefined();
+      expect(context.registry.stores.get(`glew:${nestedCommit}:macOS`))
+        .toEqual(new Map(storesBefore).get(`glew:${nestedCommit}:macOS`));
+      await expect(fs.readFile(path.join(commitRoot, 'macOS', 'libGLEW.a'), 'utf8'))
+        .resolves.toBe('store-glew');
+      await expect(fs.access(
+        path.join(context.storePath, 'libA', 'commitA', '_shared', 'dependencies', 'glew')
+      )).rejects.toThrow();
+      expect(context.registry.stores.has('libA:commitA:macOS')).toBe(true);
+    });
+
+    it('平台链接指向 Store 中其它版本时停止且不写入父库', async () => {
+      const context = await createContext();
+      await writePlatform(context.sourcePath, 'parent-content');
+      await seedNestedStore(context);
+      const otherRoot = await seedNestedStore(context, 'cccccccc');
+      await writeLinkedContainer(context, otherRoot);
+      const container = path.join(context.sourcePath, 'dependencies', 'glew');
+      await fs.rm(path.join(container, '.git'));
+      await writeGitMetadata(container, nestedCommit, '[core]\n');
+
+      await expect(context.service.importLibrary({
+        libDir: context.sourcePath,
+        libName: 'libA',
+        commit: 'commitA',
+        platforms: ['macOS'],
+        sourceKind: 'local',
+      })).rejects.toThrow('嵌套依赖的平台链接与 Store 登记不一致');
+      expect(context.registry.stores.has('libA:commitA:macOS')).toBe(false);
+    });
+
+    it('同时含实体平台目录和 Store 链接时停止', async () => {
+      const context = await createContext();
+      await writePlatform(context.sourcePath, 'parent-content');
+      const commitRoot = await seedNestedStore(context);
+      const container = await writeLinkedContainer(context, commitRoot);
+      await fs.mkdir(path.join(container, 'Win'), { recursive: true });
+      await fs.writeFile(path.join(container, 'Win', 'glew.lib'), 'win');
+
+      await expect(context.service.importLibrary({
+        libDir: context.sourcePath,
+        libName: 'libA',
+        commit: 'commitA',
+        platforms: ['macOS'],
+        sourceKind: 'local',
+      })).rejects.toThrow('嵌套依赖同时包含实体平台目录和指向 Store 的平台链接');
+      expect(context.registry.stores.has('libA:commitA:macOS')).toBe(false);
+    });
+  });
 });
