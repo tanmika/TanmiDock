@@ -120,7 +120,8 @@ describe('LinkDependencyClassifier', () => {
       '/project/3rdparty/libA',
       `/custom-store/libA/${dependency.commit}`,
       false,
-      ['macOS']
+      ['macOS'],
+      undefined
     );
     expect(mocks.debug).toHaveBeenCalledWith(expect.stringContaining(
       '[link-classifier] 分类开始: config=/project/3rdparty/codepac-dep.json'

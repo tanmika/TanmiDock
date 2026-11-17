@@ -68,6 +68,10 @@ import {
   type LinkScopeCancellationContext,
 } from './scope-coordinator.js';
 import { LinkScopeExecutor, type LinkScopeRequest } from './scope-executor.js';
+import {
+  createGeneralLayoutPolicy,
+  type GeneralLayoutPolicy,
+} from './general-layout-policy.js';
 import type {
   LinkScopePresentation,
   LinkScopeProgressFactory,
@@ -84,6 +88,12 @@ export interface LinkCoordinatorOptions {
   skipAction?: string[];
   submodules: boolean;
   interactive: boolean;
+  /** 换成符号链接的 General 依赖，`all` 表示全部。 */
+  soft?: string[];
+  /** 换成实体副本的 General 依赖，`all` 表示全部。 */
+  hard?: string[];
+  /** 有本地修改时备份后覆盖。 */
+  force?: boolean;
 }
 
 export type LinkCoordinatorPresentationEvent =
@@ -283,7 +293,10 @@ export interface LinkCoordinatorOperations {
   stat(target: string): Promise<{ isDirectory(): boolean }>;
   createPlanningService(): LinkPlanningService;
   createTransaction(projectRoot: string, storePath: string): Transaction;
-  createProjectCoordinator(transaction: Transaction): LinkProjectCoordinator;
+  createProjectCoordinator(
+    transaction: Transaction,
+    generalLayoutPolicy?: GeneralLayoutPolicy
+  ): LinkProjectCoordinator;
   createLayoutCoordinator(): LinkLayoutConversionCoordinator;
   createScopeExecutor(): LinkScopeExecutor;
   executeScopes(
@@ -318,7 +331,8 @@ export const defaultLinkCoordinatorOperations: LinkCoordinatorOperations = {
   stat: (target) => fs.stat(target),
   createPlanningService: () => new LinkPlanningService(),
   createTransaction: (projectRoot, storePath) => new Transaction(projectRoot, storePath),
-  createProjectCoordinator: (transaction) => new LinkProjectCoordinator(transaction),
+  createProjectCoordinator: (transaction, generalLayoutPolicy) =>
+    new LinkProjectCoordinator(transaction, generalLayoutPolicy),
   createLayoutCoordinator: () => new LinkLayoutConversionCoordinator(),
   createScopeExecutor: () => new LinkScopeExecutor(),
   executeScopes: (request) => new LinkScopeCoordinator<LinkScopeRequest>().execute(request),
@@ -381,10 +395,31 @@ export class LinkCoordinator {
         `platforms=${options.platform?.join(',') ?? 'none'}, configSource=${options.config?.length ? 'arguments' : 'interactive'}, ` +
         `configs=${options.config?.join(',') ?? 'none'}, download=${options.download}, dryRun=${options.dryRun}, ` +
         `yes=${options.yes}, interactive=${options.interactive}, submodules=${options.submodules}, ` +
-        `skipActions=${options.skipAction?.join(',') ?? 'none'}`
+        `skipActions=${options.skipAction?.join(',') ?? 'none'}, ` +
+        `soft=${options.soft?.join(',') ?? 'none'}, hard=${options.hard?.join(',') ?? 'none'}, ` +
+        `force=${options.force === true}`
     );
 
     try {
+      const generalLayoutPolicy = createGeneralLayoutPolicy({
+        soft: options.soft,
+        hard: options.hard,
+        force: options.force,
+        yes: options.yes,
+        interactive: options.interactive,
+        dryRun: options.dryRun,
+        confirmOverwrite: request.interaction.confirmGeneralOverwrite
+          ? async (conflict) => {
+              const result = await request.interaction.confirmGeneralOverwrite!({
+                requestId: request.requestId,
+                projectRoot: trace.projectRoot,
+                stage: 'general-overwrite',
+                ...conflict,
+              });
+              return result === true;
+            }
+          : undefined,
+      });
       const root = await this.operations.resolveProjectRoot(request.projectPath);
       trace.projectRoot = root.normalizedPath;
       reportStage('load-config', 'load-runtime-config');
@@ -546,7 +581,7 @@ export class LinkCoordinator {
       let projectCoordinator: LinkProjectCoordinator | undefined;
       if (!options.dryRun) {
         tx = this.operations.createTransaction(root.normalizedPath, storePath);
-        projectCoordinator = this.operations.createProjectCoordinator(tx);
+        projectCoordinator = this.operations.createProjectCoordinator(tx, generalLayoutPolicy);
         reportStage('start-project-transaction', 'begin-project-transaction');
         await tx.begin();
         debug(
@@ -597,6 +632,7 @@ export class LinkCoordinator {
         optionalConfigs,
         scope,
         skipActions: options.skipAction ?? [],
+        generalLayoutPolicy,
         generalLayoutConversions: generalQueue,
         platformLayoutConversions: platformQueue,
         dependencyRequests,

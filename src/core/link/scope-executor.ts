@@ -70,6 +70,7 @@ import {
   LinkDependencyClassifier,
   type RequestedPlatformStoreState,
 } from './dependency-classifier.js';
+import type { GeneralLayoutPolicy } from './general-layout-policy.js';
 import { NestedDependencyCoordinator } from './nested-dependency-coordinator.js';
 import {
   LinkPlatformSupplementCoordinator,
@@ -125,6 +126,8 @@ export interface LinkScopeRequest {
   optionalConfigs?: OptionalConfigInfo[];
   scope?: string;
   skipActions?: string[];
+  /** 本次命令的 General 布局策略（--soft/--hard/--force）；省略时保持已有形态。 */
+  generalLayoutPolicy?: GeneralLayoutPolicy;
   generalLayoutConversions: GeneralLayoutConversionQueue;
   platformLayoutConversions: PlatformLayoutConversionQueue;
   dependencyRequests: DependencyRequestTracker;
@@ -1105,6 +1108,7 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
     repairStore: !dryRun,
     upgradeLegacy: download && !dryRun,
     presentation,
+    generalLayoutPolicy: params.generalLayoutPolicy,
     operations: {
       assertRepairAllowed: (dependency, stage) =>
         assertNoUnknownIntegrityVersionsBeforeRepair(registry, dependency, stage),
@@ -3045,6 +3049,7 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
       dependencyRequests,
       planningService,
       presentation,
+      generalLayoutPolicy: params.generalLayoutPolicy,
     });
 
     // 10. 同步 cache 文件

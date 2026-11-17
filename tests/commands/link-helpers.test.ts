@@ -1006,15 +1006,52 @@ describe('link helpers', () => {
 
     // --- General 库测试 ---
 
-    it('should migrate a correct legacy General symlink', async () => {
+    it('should keep a correct General symlink unless --hard is requested', async () => {
       inspectGeneralMock.mockResolvedValue({ state: 'legacy-store-link' });
 
       const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
-      const result = await classifyLinkStatus(
-        '/project/3rdParty/eigen', '/store/eigen/abc123', true, []
+      const { createGeneralLayoutPolicy } = await import(
+        '../../src/core/link/general-layout-policy.js'
       );
+      await expect(
+        classifyLinkStatus('/project/3rdParty/eigen', '/store/eigen/abc123', true, [])
+      ).resolves.toBe('linked');
+      await expect(
+        classifyLinkStatus(
+          '/project/3rdParty/eigen', '/store/eigen/abc123', true, [],
+          createGeneralLayoutPolicy({ soft: ['eigen'] })
+        )
+      ).resolves.toBe('linked');
+      await expect(
+        classifyLinkStatus(
+          '/project/3rdParty/eigen', '/store/eigen/abc123', true, [],
+          createGeneralLayoutPolicy({ hard: ['eigen'] })
+        )
+      ).resolves.toBe('relink');
+    });
 
-      expect(result).toBe('relink');
+    it('should convert a managed General copy only when --soft is requested', async () => {
+      inspectGeneralMock.mockResolvedValue({ state: 'managed-copy' });
+
+      const { classifyLinkStatus } = await import('../../src/core/link/project-coordinator.js');
+      const { createGeneralLayoutPolicy } = await import(
+        '../../src/core/link/general-layout-policy.js'
+      );
+      await expect(
+        classifyLinkStatus('/project/3rdParty/eigen', '/store/eigen/abc123', true, [])
+      ).resolves.toBe('linked');
+      await expect(
+        classifyLinkStatus(
+          '/project/3rdParty/eigen', '/store/eigen/abc123', true, [],
+          createGeneralLayoutPolicy({ soft: ['all'] })
+        )
+      ).resolves.toBe('relink');
+      await expect(
+        classifyLinkStatus(
+          '/project/3rdParty/eigen', '/store/eigen/abc123', true, [],
+          createGeneralLayoutPolicy({ soft: ['all'], hard: ['eigen'] })
+        )
+      ).resolves.toBe('linked');
     });
 
     it('should return relink for General lib with broken symlink', async () => {

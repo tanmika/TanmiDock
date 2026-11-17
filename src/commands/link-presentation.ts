@@ -14,6 +14,7 @@ import type {
   LinkCapacityCleanupSelection,
   LinkDownloadConfirmationRequest,
   LinkExtraPlatformSelectionRequest,
+  LinkGeneralOverwriteConfirmationRequest,
   LinkInteraction,
   LinkInteractionContext,
   LinkInteractionResult,
@@ -132,6 +133,19 @@ export function createLinkPresentation(options: LinkPresentationOptions = {}): L
     confirmDownloads(request: LinkDownloadConfirmationRequest) {
       return run(request, { optionCount: request.items.length, items: request.items }, () =>
         confirmAction(`是否下载以上 ${request.items.length} 个库?`, request.defaultValue)
+      );
+    },
+    confirmGeneralOverwrite(request: LinkGeneralOverwriteConfirmationRequest) {
+      return run(
+        request,
+        { libName: request.libName, commit: request.commit, localPath: request.localPath, reason: request.reason },
+        () => {
+          info(
+            `${request.libName} 的目录内容与 Store 不一致${request.reason ? `（${request.reason}）` : ''}: ` +
+              request.localPath
+          );
+          return confirmAction('是否备份到 ~/.tanmi-dock/backups 后覆盖?', false);
+        }
       );
     },
     selectCapacityCleanup(request: LinkCapacityCleanupSelectionRequest) {

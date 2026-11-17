@@ -39,6 +39,13 @@ export interface LinkDownloadConfirmationRequest extends LinkInteractionContext 
   defaultValue: boolean;
 }
 
+export interface LinkGeneralOverwriteConfirmationRequest extends LinkInteractionContext {
+  libName: string;
+  commit: string;
+  localPath: string;
+  reason?: string;
+}
+
 export interface LinkCapacityCleanupSelectionRequest extends LinkInteractionContext {
   halfBytes: number;
   allBytes: number;
@@ -57,6 +64,10 @@ export interface LinkInteraction {
   selectExtraPlatforms(request: LinkExtraPlatformSelectionRequest): Promise<LinkInteractionResult<string[]>>;
   selectSubmodules(request: LinkSubmoduleSelectionRequest): Promise<LinkInteractionResult<string[]>>;
   confirmDownloads(request: LinkDownloadConfirmationRequest): Promise<LinkInteractionResult<boolean>>;
+  /** General 依赖目录有本地修改时，询问是否备份后覆盖；未实现时视为不覆盖。 */
+  confirmGeneralOverwrite?(
+    request: LinkGeneralOverwriteConfirmationRequest
+  ): Promise<LinkInteractionResult<boolean>>;
   selectCapacityCleanup(
     request: LinkCapacityCleanupSelectionRequest
   ): Promise<LinkInteractionResult<LinkCapacityCleanupSelection>>;

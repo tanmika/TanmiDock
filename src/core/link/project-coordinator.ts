@@ -10,10 +10,15 @@ import {
   GENERAL_PLATFORM,
   KNOWN_PLATFORM_VALUES,
   SHARED_PLATFORM,
+  getConfigDir,
   pathsEqual,
 } from '../platform.js';
-import { isPathMissingError } from '../../utils/fs-utils.js';
-import { debug, error } from '../../utils/logger.js';
+import { copyDir, isPathMissingError } from '../../utils/fs-utils.js';
+import {
+  DEFAULT_GENERAL_LAYOUT_POLICY,
+  type GeneralLayoutPolicy,
+} from './general-layout-policy.js';
+import { debug, error, info } from '../../utils/logger.js';
 import { CommandFailure, EXIT_CODES } from '../../utils/exit-codes.js';
 import {
   StaleLinkedDependencyError,
@@ -219,20 +224,27 @@ export async function classifyLinkStatus(
   localPath: string,
   storeCommitPath: string,
   isGeneral: boolean,
-  existingPlatforms: string[]
+  existingPlatforms: string[],
+  generalLayoutPolicy: GeneralLayoutPolicy = DEFAULT_GENERAL_LAYOUT_POLICY
 ): Promise<LinkProjectDirectoryStatus> {
   if (isGeneral) {
     const expectedTarget = path.join(storeCommitPath, SHARED_PLATFORM);
+    const libName = path.basename(path.dirname(storeCommitPath));
+    const commit = path.basename(storeCommitPath);
+    const mode = generalLayoutPolicy.modeFor(libName);
     const inspection = await inspectGeneralProjectDirectory(localPath, expectedTarget);
     debug(
       `[link-project] General 项目目录分类: local=${localPath}, source=${expectedTarget}, ` +
-        `state=${inspection.state}, actualSource=${inspection.actualSourcePath ?? 'none'}`
+        `state=${inspection.state}, actualSource=${inspection.actualSourcePath ?? 'none'}, ` +
+        `layoutMode=${mode}`
     );
     switch (inspection.state) {
       case 'managed-copy':
-        return 'linked';
-      case 'managed-copy-other-source':
+        return mode === 'soft' ? 'relink' : 'linked';
       case 'legacy-store-link':
+        // 指向当前 Store 的符号链接只有在显式要求 --hard 时才转成实体副本。
+        return mode === 'hard' ? 'relink' : 'linked';
+      case 'managed-copy-other-source':
       case 'foreign-link':
         return 'relink';
       case 'missing':
@@ -244,16 +256,31 @@ export async function classifyLinkStatus(
         );
         return 'relink';
       case 'physical-directory':
-      case 'other-node':
+      case 'other-node': {
+        if (
+          inspection.state === 'physical-directory' &&
+          (await generalLayoutPolicy.resolveConflict({
+            libName,
+            commit,
+            localPath,
+            reason: inspection.reason,
+          }))
+        ) {
+          return 'relink';
+        }
         error(
           `[link-project] General 项目目录分类冲突: local=${localPath}, ` +
             `source=${expectedTarget}, state=${inspection.state}, ` +
             `reason=${inspection.reason ?? 'none'}, action=keep-and-stop`
         );
+        const hint =
+          inspection.state === 'physical-directory' ? generalLayoutPolicy.conflictHint() : undefined;
         throw new Error(
           `项目依赖路径包含未受管内容，已保留并停止 General 链接: ${localPath}` +
-            (inspection.reason ? `（${inspection.reason}）` : '')
+            (inspection.reason ? `（${inspection.reason}）` : '') +
+            (hint ? `；${hint}` : '')
         );
+      }
     }
   }
 
@@ -310,7 +337,40 @@ function batchTargetMatchesDirection(
 export class LinkProjectCoordinator {
   private writeTail: Promise<void> = Promise.resolve();
 
-  constructor(private readonly transaction: LinkProjectTransaction) {}
+  constructor(
+    private readonly transaction: LinkProjectTransaction,
+    private readonly generalLayoutPolicy: GeneralLayoutPolicy = DEFAULT_GENERAL_LAYOUT_POLICY
+  ) {}
+
+  /**
+   * 覆盖有本地修改的目录前，复制一份到 `~/.tanmi-dock/backups`。事务备份会随提交删除，
+   * 这里的备份不随事务清理，供用户事后找回。
+   */
+  private async backupLocalModifications(request: {
+    requestId: string;
+    libName: string;
+    commit: string;
+    projectRoot: string;
+    targetPath: string;
+  }): Promise<void> {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const relative = path.relative(request.projectRoot, request.targetPath);
+    const projectLabel = path.basename(request.projectRoot) || 'project';
+    const backupPath = path.join(
+      getConfigDir(),
+      'backups',
+      `${stamp}-${this.transaction.id}`,
+      projectLabel,
+      relative.startsWith('..') || path.isAbsolute(relative) ? request.libName : relative
+    );
+    await copyDir(request.targetPath, backupPath, { preserveSymlinks: true });
+    info(`已备份本地修改: ${request.libName} -> ${backupPath}`);
+    debug(
+      `[link-project] 本地修改备份完成: request=${request.requestId}, lib=${request.libName}, ` +
+        `commit=${request.commit}, local=${request.targetPath}, backup=${backupPath}, ` +
+        'output=backed-up'
+    );
+  }
 
   private enqueueWrite<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.writeTail.then(operation, operation);
@@ -358,11 +418,16 @@ export class LinkProjectCoordinator {
             `local=${request.targetPath}, source=${request.storeSharedPath}, ` +
             `state=${inspection.state}, actualSource=${inspection.actualSourcePath ?? 'none'}`
         );
-        if (inspection.state === 'managed-copy') {
+        const mode = this.generalLayoutPolicy.modeFor(request.libName);
+        const retained =
+          (inspection.state === 'managed-copy' && mode !== 'soft') ||
+          (inspection.state === 'legacy-store-link' && mode !== 'hard');
+        if (retained) {
           debug(
             `[link-project] 单目标保持不变: request=${request.requestId}, layout=general, ` +
               `lib=${request.libName}, commit=${request.commit}, local=${request.targetPath}, ` +
-              `linkedPlatforms=${GENERAL_PLATFORM}, output=managed-copy`
+              `linkedPlatforms=${GENERAL_PLATFORM}, layoutMode=${mode}, ` +
+              `output=${inspection.state === 'managed-copy' ? 'managed-copy' : 'store-link'}`
           );
           return {
             status: 'completed',
@@ -374,9 +439,13 @@ export class LinkProjectCoordinator {
             changed: false,
           };
         }
+        const overwriteAuthorized =
+          inspection.state === 'physical-directory' &&
+          this.generalLayoutPolicy.isOverwriteAuthorized(request.targetPath);
         if (
           (inspection.state === 'physical-directory' || inspection.state === 'other-node') &&
-          request.replacementAuthorization !== 'verified-local-absorb'
+          request.replacementAuthorization !== 'verified-local-absorb' &&
+          !overwriteAuthorized
         ) {
           throw new Error(
             `项目依赖路径包含未受管内容，已保留并停止 General 链接: ${request.targetPath}` +
@@ -386,11 +455,18 @@ export class LinkProjectCoordinator {
         if (inspection.state === 'other-node') {
           throw new Error(`本地吸收结果不是目录，拒绝创建 General 项目副本: ${request.targetPath}`);
         }
+        if (overwriteAuthorized && request.replacementAuthorization !== 'verified-local-absorb') {
+          await this.backupLocalModifications(request);
+        }
         await this.transaction.preparePathReplacement(
           request.targetPath,
           request.storeSharedPath
         );
-        await linker.linkGeneral(request.targetPath, request.storeSharedPath);
+        if (mode === 'soft') {
+          await linker.linkGeneralSoft(request.targetPath, request.storeSharedPath);
+        } else {
+          await linker.linkGeneral(request.targetPath, request.storeSharedPath);
+        }
         const storeCommitPath = path.dirname(request.storeSharedPath);
         const linkedPlatforms = await resolveLinkedDependencyPlatforms({
           libName: request.libName,
@@ -401,8 +477,9 @@ export class LinkProjectCoordinator {
         });
         debug(
           `[link-project] 单目标处理完成: request=${request.requestId}, layout=general, ` +
-            `local=${request.targetPath}, previousState=${inspection.state}, ` +
-            `linkedPlatforms=${linkedPlatforms.join(',')}, output=managed-copy`
+            `local=${request.targetPath}, previousState=${inspection.state}, layoutMode=${mode}, ` +
+            `linkedPlatforms=${linkedPlatforms.join(',')}, ` +
+            `output=${mode === 'soft' ? 'store-link' : 'managed-copy'}`
         );
         return {
           status: 'completed',

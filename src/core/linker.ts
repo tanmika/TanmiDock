@@ -1087,6 +1087,29 @@ export async function linkGeneral(localPath: string, storeSharedPath: string): P
 }
 
 /**
+ * 为 General 类型库创建指向 Store `_shared` 的符号链接（`--soft`）。调用方必须先用项目事务
+ * 移走原路径；目标仍存在时拒绝处理，避免覆盖未备份内容。
+ */
+export async function linkGeneralSoft(localPath: string, storeSharedPath: string): Promise<void> {
+  try {
+    await fs.lstat(localPath);
+    throw new Error(`General 链接目标仍然存在，需要先由项目事务备份: ${localPath}`);
+  } catch (err) {
+    if (!isPathMissingError(err)) throw err;
+  }
+  const sourceStat = await fs.lstat(storeSharedPath);
+  if (!sourceStat.isDirectory() || sourceStat.isSymbolicLink()) {
+    throw new Error(`General Store 来源不是实体目录: ${storeSharedPath}`);
+  }
+  await fs.mkdir(path.dirname(localPath), { recursive: true });
+  await fs.symlink(storeSharedPath, localPath, isWindows() ? 'junction' : 'dir');
+  logger.debug(
+    `[link-general] General 符号链接创建完成: local=${localPath}, source=${storeSharedPath}, ` +
+      'output=store-link'
+  );
+}
+
+/**
  * 清理本地目录中不属于目标平台集合的历史平台残留
  * 包括有效/无效符号链接与普通目录
  */
@@ -1141,5 +1164,6 @@ export default {
   linkMultiPlatform,
   linkLib,
   linkGeneral,
+  linkGeneralSoft,
   cleanupLocalExtraPlatforms,
 };

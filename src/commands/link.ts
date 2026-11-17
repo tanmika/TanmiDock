@@ -62,6 +62,9 @@ export function createLinkCommand(): Command {
     .option('--config <names...>', '指定可选配置名称 (如 inner，可多选)')
     .option('--skip-action, --skip_action, -sa <names...>', '按 action.name 跳过指定嵌套 action')
     .option('--no-submodules', '不检测 git submodule 依赖')
+    .option('--soft <libs...>', 'General 依赖改用符号链接 (库名可多选或逗号分隔，all 表示全部)')
+    .option('--hard <libs...>', 'General 依赖改用实体副本 (库名可多选或逗号分隔，all 表示全部)')
+    .option('--force', 'General 依赖目录有本地修改时，备份到 ~/.tanmi-dock/backups 后覆盖')
     .addHelpText(
       'after',
       `${getPlatformHelpText()}
@@ -75,7 +78,14 @@ export function createLinkCommand(): Command {
   td link -y                    跳过确认，自动执行
   td link --config inner          使用 codepac-dep-inner.json
   td link --skip-action prepareNested       跳过指定 action.name
-  td link --no-submodules       跳过 git submodule 检测`
+  td link --no-submodules       跳过 git submodule 检测
+  td link --soft libnvapi libQtAV  指定 General 依赖改用符号链接
+  td link --soft all            全部 General 依赖改用符号链接
+  td link --hard libnvapi       指定 General 依赖改回实体副本
+  td link --soft all --force    有本地修改时备份后覆盖
+
+General 依赖形态:
+  未指定 --soft/--hard 时，已是正确符号链接或实体副本的保持不变，新建的使用实体副本`
     )
     .action(async (projectPath: string, options) => {
       try {
@@ -103,6 +113,9 @@ interface LinkOptions {
   config?: string[];
   skipAction?: string[];
   submodules: boolean; // commander --no-xxx 自动为 boolean，默认 true
+  soft?: string[];
+  hard?: string[];
+  force?: boolean;
 }
 
 /**
@@ -115,7 +128,9 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       `resolvedInput=${path.resolve(projectPath)}, platforms=${options.platform?.join(',') ?? 'interactive'}, ` +
       `configs=${options.config?.join(',') ?? 'interactive'}, download=${options.download !== false}, ` +
       `dryRun=${options.dryRun === true}, yes=${options.yes === true}, ` +
-      `submodules=${options.submodules !== false}, skipActions=${options.skipAction?.join(',') ?? 'none'}`
+      `submodules=${options.submodules !== false}, skipActions=${options.skipAction?.join(',') ?? 'none'}, ` +
+      `soft=${options.soft?.join(',') ?? 'none'}, hard=${options.hard?.join(',') ?? 'none'}, ` +
+      `force=${options.force === true}`
   );
   try {
     const result = await new LinkCoordinator().execute({
@@ -130,6 +145,9 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
         skipAction: options.skipAction,
         submodules: options.submodules !== false,
         interactive: process.stdout.isTTY === true,
+        soft: options.soft,
+        hard: options.hard,
+        force: options.force === true,
       },
       interaction: defaultLinkPresentation,
       presentation: defaultLinkCoordinatorPresentation,
