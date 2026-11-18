@@ -17,7 +17,7 @@ function sameCommit(commit: StoreCommitSpace, id: { libName: string; commit: str
   return commit.id.libName === id.libName && commit.id.commit === id.commit;
 }
 
-function combineAmounts(amounts: SpaceAmount[]): SpaceAmount {
+export function combineAmounts(amounts: SpaceAmount[]): SpaceAmount {
   const bytes = amounts.reduce((sum, amount) => sum + amount.bytes, 0);
   const quality = amounts.some((amount) => amount.quality === 'partial')
     ? 'partial'

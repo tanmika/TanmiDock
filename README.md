@@ -76,6 +76,7 @@ td status
 | `td status` | 查看当前项目状态 |
 | `td projects` | 列出所有已链接项目 |
 | `td clean` | 清理无引用的库 |
+| `td cache prune` | 一次性清理所有可安全删除的缓存（失效项目与依赖登记、未登记内容、无引用的库、本地修改备份），`--dry-run` 预览，`--force` 跳过确认 |
 | `td calibrate` | 按 Store 实际状态校准空间登记 |
 | `td unlink` | 解除链接，恢复为目录 |
 | `td config` | 交互式配置 |
@@ -211,6 +212,7 @@ TanmiDock 会按 CodePac 配置规则解析 `repos`、`actions`、`vars`、平�
 
 ```bash
 td clean                     # 清理无引用的库
+td cache prune --dry-run     # 预览可回收的全部缓存
 td config set cleanStrategy capacity
 td config set unreferencedThreshold 5GB  # 设置阈值
 ```

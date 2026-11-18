@@ -77,7 +77,7 @@ describe('LinkPostCommitCommandPresentation', () => {
     });
 
     expect(logger.info).toHaveBeenCalledWith('Store 总计: 4.0 KB');
-    expect(logger.hint).toHaveBeenCalledWith('无引用: 2 个 (约 2.0 KB) - 可用 td clean 清理');
+    expect(logger.hint).toHaveBeenCalledWith('无引用: 2 个 (约 2.0 KB) - 可用 td clean 或 td cache prune 清理');
     expect(logger.warn).toHaveBeenCalledWith('无引用库容量 (约 2.0 KB) 已超过阈值 (1.0 KB)');
     expect(logger.hint).toHaveBeenCalledWith('使用 td clean 手动清理');
     expect(logger.warn).toHaveBeenCalledWith('[space] 计划提示');

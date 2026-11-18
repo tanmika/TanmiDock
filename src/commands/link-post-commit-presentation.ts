@@ -51,7 +51,7 @@ export class LinkPostCommitCommandPresentation implements LinkPostCommitPresenta
       case 'unreferenced-summary':
         hint(
           `无引用: ${event.count} 个 (约 ${formatSize(event.registeredBytes)}) - ` +
-            '可用 td clean 清理'
+            '可用 td clean 或 td cache prune 清理'
         );
         return;
       case 'capacity-threshold-exceeded':

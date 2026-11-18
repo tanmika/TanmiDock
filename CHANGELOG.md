@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 新增 `td cache prune`：一次性清理所有可安全删除的缓存，不受 `cleanStrategy` 影响。按磁盘实际状态核对项目登记（项目目录已删除、依赖被删除或替换为其它内容、依赖全部失效时移除对应登记与引用，父依赖失效时一并移除其嵌套引用），删除 Store 中未登记的版本目录和平台目录（被项目链接引用的保留）、所有无引用的库，以及 `td link --force` 留下的本地修改备份。`--dry-run` 只预览，`--force` 跳过确认；非交互环境未加 `--force` 时停止。
+
+### Changed
+
+- `td check` 的失效引用检查改为按项目依赖在磁盘上的实际状态和 Store 引用登记判断，与 `td cache prune` 共用同一判定；原先依据的历史字段已不再维护，导致依赖被删除或替换后无法发现。
+- 项目所在卷（macOS `/Volumes/<名>`、Linux `/mnt`、`/media`、Windows 盘符）未挂载时，`td clean`、`td check` 与 `td cache prune` 将项目视为无法确认并保留登记，不再当作已删除。
+
 ## [1.1.0-dev.13] - 2026-11-17
 
 ### Fixed

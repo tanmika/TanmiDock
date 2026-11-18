@@ -81,7 +81,7 @@ function validateRegistryDocument(value: unknown): Partial<Registry> {
   return value as Partial<Registry>;
 }
 
-type ProjectPathState = 'available' | 'missing' | 'uncertain';
+export type ProjectPathState = 'available' | 'missing' | 'uncertain';
 
 export type LibraryInfoMetadata = Pick<LibraryInfo, 'libName' | 'commit' | 'branch' | 'url'> &
   Partial<Pick<LibraryInfo, 'referencedBy' | 'createdAt' | 'lastAccess' | 'unavailablePlatforms'>>;
@@ -142,7 +142,34 @@ export function deriveLibraryInfoFromStores(
  * 只有操作系统明确报告目录不存在时，项目登记才可以参与清理。
  * 权限、离线卷和其他 I/O 异常都保留登记，避免把仍在使用的 Store 误判为无引用。
  */
-async function inspectProjectPath(
+/**
+ * 找出项目路径所在的可移除卷挂载点（macOS /Volumes/<名>、Linux /media、/mnt、
+ * Windows 盘符根）。挂载点本身不存在时说明卷未挂载，不能据此判定项目已删除。
+ */
+export function findVolumeMountRoot(
+  projectPath: string,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (platform === 'win32') {
+    const root = /^[A-Za-z]:[\\/]/.exec(projectPath)?.[0];
+    return root ?? null;
+  }
+  const parts = projectPath.split('/');
+  if (platform === 'darwin' && parts[1] === 'Volumes' && parts[2]) {
+    return `/Volumes/${parts[2]}`;
+  }
+  if (platform === 'linux') {
+    if (parts[1] === 'mnt' && parts[2]) return `/mnt/${parts[2]}`;
+    if (parts[1] === 'media' && parts[2] && parts[3]) return `/media/${parts[2]}/${parts[3]}`;
+    if (parts[1] === 'run' && parts[2] === 'media' && parts[3] && parts[4]) {
+      return `/run/media/${parts[3]}/${parts[4]}`;
+    }
+  }
+  return null;
+}
+
+/** 判断项目目录状态。暂时无法访问或所在卷未挂载的项目不视为已删除。 */
+export async function inspectProjectPath(
   projectHash: string,
   projectPath: string
 ): Promise<ProjectPathState> {
@@ -152,6 +179,21 @@ async function inspectProjectPath(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (isPathMissingError(err)) {
+      const mountRoot = findVolumeMountRoot(projectPath);
+      if (mountRoot && mountRoot !== projectPath) {
+        let mounted = true;
+        try {
+          await fs.access(mountRoot);
+        } catch (mountErr) {
+          mounted = !isPathMissingError(mountErr);
+        }
+        if (!mounted) {
+          logger.warn(
+            `[registry] 项目所在卷未挂载，保留项目和引用: project=${projectHash}, path=${projectPath}, mount=${mountRoot}`
+          );
+          return 'uncertain';
+        }
+      }
       logger.debug(
         `[registry] 项目目录明确缺失: project=${projectHash}, path=${projectPath}, code=${code}`
       );
