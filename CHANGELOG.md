@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-dev.14] - 2026-11-18
+
 ### Added
 
 - 新增 `td cache prune`：一次性清理所有可安全删除的缓存，不受 `cleanStrategy` 影响。按磁盘实际状态核对项目登记（项目目录已删除、依赖被删除或替换为其它内容、依赖全部失效时移除对应登记与引用，父依赖失效时一并移除其嵌套引用），删除 Store 中未登记的版本目录和平台目录（被项目链接引用的保留）、所有无引用的库，以及 `td link --force` 留下的本地修改备份。`--dry-run` 只预览，`--force` 跳过确认；非交互环境未加 `--force` 时停止。
