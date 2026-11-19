@@ -15,14 +15,90 @@ import {
 } from '../core/prune/coordinator.js';
 import type { CleanupPlan, SpaceAmount } from '../core/space/types.js';
 import { formatSize } from '../utils/disk.js';
-import { blank, error, hint, info, separator, success, title, warn } from '../utils/logger.js';
+import {
+  blank,
+  error,
+  hint,
+  info,
+  separator,
+  success,
+  title,
+  warn,
+  withStdoutLogsSuppressed,
+} from '../utils/logger.js';
 import { withGlobalLock } from '../utils/global-lock.js';
 import { confirmAction, PROMPT_CANCELLED } from '../utils/prompt.js';
+import { CommandFailure, EXIT_CODES, toCommandFailure } from '../utils/exit-codes.js';
 import { createSpaceProgressRenderer } from './check-presentation.js';
+import { amountJson, cleanupExecutionJson, cleanupPlanJson } from './cleanup-json.js';
 
-interface PruneOptions {
+export interface PruneOptions {
   dryRun?: boolean;
   force?: boolean;
+  /** 在标准输出写入机器可读结果，其他日志不写标准输出。 */
+  json?: boolean;
+}
+
+/**
+ * cache prune 的机器可读状态：nothing-to-prune 没有可清理内容；planned dry-run 计划；
+ * completed / partial 执行结果（partial 时退出码为 1）。
+ */
+type PruneJsonStatus = 'nothing-to-prune' | 'planned' | 'completed' | 'partial';
+
+function assertPruneOptions(options: PruneOptions): void {
+  if (options.json && !options.dryRun && !options.force) {
+    throw new CommandFailure({
+      exitCode: EXIT_CODES.MISUSE,
+      message: '--json 需要配合 --dry-run 或 --force 使用',
+    });
+  }
+}
+
+/** 供 Grove 等程序读取的清理计划，字段含义见 docs/CLI.md。 */
+export function buildPrunePlanJson(plan: PrunePlan): Record<string, unknown> {
+  const { references } = plan;
+  const backupBytes = plan.backups.targets.reduce((sum, target) => sum + target.bytes, 0);
+  return {
+    references: {
+      removedProjects: references.removedProjects,
+      abandonedProjects: references.abandonedProjects,
+      prunedProjects: references.prunedProjects,
+      uncertainProjects: references.uncertainProjects,
+      uncertainDependencyCount: references.uncertainDependencyCount,
+      staleReferenceCount: references.staleReferenceCount,
+    },
+    unregistered: {
+      commits: cleanupPlanJson(plan.orphanPlan),
+      platforms: cleanupPlanJson(plan.unregisteredPlan),
+      protectedPlatformCount: plan.protectedUnregisteredCount,
+    },
+    unreferenced: cleanupPlanJson(plan.unreferencedPlan),
+    backups: {
+      root: plan.backups.root,
+      targets: plan.backups.targets,
+      ignored: plan.backups.ignored,
+      // 备份大小来自 du -sk，按磁盘分配块计算。
+      expectedRelease: { bytes: backupBytes, quality: 'exact', basis: 'allocated' },
+    },
+    protectedIntegrityCommits: plan.protectedIntegrityCommits,
+    unknownContentCommits: plan.unknownContentCommits,
+    expectedRelease: amountJson(plan.expectedRelease),
+  };
+}
+
+export function buildPruneResultJson(result: PruneExecutionResult): Record<string, unknown> {
+  return {
+    registrySaved: result.registrySaved,
+    unregisteredCommits: result.orphan ? cleanupExecutionJson(result.orphan) : null,
+    unregisteredPlatforms: result.unregistered ? cleanupExecutionJson(result.unregistered) : null,
+    unreferenced: result.unreferenced ? cleanupExecutionJson(result.unreferenced) : null,
+    backups: {
+      removed: result.backups.removed,
+      failed: result.backups.failed.map((item) => ({ ...item.target, message: item.message })),
+    },
+    stoppedAt: result.stoppedAt ?? null,
+    released: amountJson(result.released),
+  };
 }
 
 function formatAmount(amount: SpaceAmount): string {
@@ -181,21 +257,48 @@ function isInteractiveTerminal(): boolean {
   return Boolean(process.stdin.isTTY && process.stdout.isTTY);
 }
 
+/** 执行 cache prune。非 dry-run 调用方必须持有全局锁；JSON 模式由公开入口建立输出上下文。 */
 export async function runCachePrune(options: PruneOptions): Promise<void> {
+  assertPruneOptions(options);
+  if (options.json) {
+    await withStdoutLogsSuppressed(() => runCachePruneInternal(options));
+    return;
+  }
+  await runCachePruneInternal(options);
+}
+
+async function runCachePruneInternal(options: PruneOptions): Promise<void> {
   const dryRun = options.dryRun === true;
+  const finish = (
+    status: PruneJsonStatus,
+    plan: PrunePlan,
+    result: PruneExecutionResult | null
+  ): void => {
+    if (!options.json) return;
+    console.log(JSON.stringify({
+      command: 'cache prune',
+      dryRun,
+      status,
+      recoveredCleanupGroups: plan.recoveredCleanupGroups,
+      plan: buildPrunePlanJson(plan),
+      result: result ? buildPruneResultJson(result) : null,
+    }, null, 2));
+  };
   info('扫描项目与 Store...');
-  const progress = createSpaceProgressRenderer('正在审计 Store 空间');
+  // 进度行直接写标准输出，JSON 模式下不显示。
+  const progress = options.json ? undefined : createSpaceProgressRenderer('正在审计 Store 空间');
   let plan: PrunePlan;
   try {
-    plan = await preparePrune({ dryRun, onProgress: progress.update });
+    plan = await preparePrune({ dryRun, onProgress: progress?.update });
   } finally {
-    progress.close();
+    progress?.close();
   }
   if (plan.recoveredCleanupGroups > 0) {
     info(`恢复了 ${plan.recoveredCleanupGroups} 个中断清理记录`);
   }
   if (isPrunePlanEmpty(plan)) {
     success('没有需要清理的内容');
+    finish('nothing-to-prune', plan, null);
     return;
   }
   renderPrunePlan(plan);
@@ -203,6 +306,7 @@ export async function runCachePrune(options: PruneOptions): Promise<void> {
   if (dryRun) {
     blank();
     hint('运行 td cache prune 执行清理');
+    finish('planned', plan, null);
     return;
   }
   if (!options.force) {
@@ -232,6 +336,7 @@ export async function runCachePrune(options: PruneOptions): Promise<void> {
       (item) => item !== undefined && item.status !== 'completed'
     );
   if (hasFailure) process.exitCode = 1;
+  finish(hasFailure ? 'partial' : 'completed', plan, result);
 }
 
 export function createCacheCommand(): Command {
@@ -241,6 +346,7 @@ export function createCacheCommand(): Command {
     .description('清理所有可以安全删除的缓存内容（不受 cleanStrategy 影响）')
     .option('--dry-run', '只显示将要清理的内容')
     .option('--force', '跳过确认')
+    .option('--json', '以 JSON 输出清理计划或结果（需配合 --dry-run 或 --force）')
     .addHelpText(
       'after',
       `
@@ -256,16 +362,19 @@ export function createCacheCommand(): Command {
 示例:
   td cache prune --dry-run   预览将要清理的内容
   td cache prune             确认后清理
-  td cache prune --force     跳过确认直接清理`
+  td cache prune --force     跳过确认直接清理
+  td cache prune --dry-run --json   输出清理计划 (程序调用)`
     )
     .action(async (options: PruneOptions) => {
-      await ensureInitialized();
       try {
+        assertPruneOptions(options);
+        await ensureInitialized();
         if (options.dryRun) await runCachePrune(options);
         else await withGlobalLock(() => runCachePrune(options));
       } catch (err) {
-        error((err as Error).message);
-        process.exit(1);
+        const failure = toCommandFailure(err);
+        error(failure.message);
+        process.exit(failure.exitCode);
       }
     });
   return cache;

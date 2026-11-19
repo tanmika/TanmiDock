@@ -10,6 +10,7 @@
 - [status - 查看状态](#status---查看状态)
 - [projects - 项目列表](#projects---项目列表)
 - [clean - 清理库](#clean---清理库)
+- [cache prune - 一次性清理缓存](#cache-prune---一次性清理缓存)
 - [calibrate - 空间校准](#calibrate---空间校准)
 - [unlink - 取消链接](#unlink---取消链接)
 - [config - 配置管理](#config---配置管理)
@@ -677,6 +678,100 @@ $ tanmi-dock clean --unused-days 14 --dry-run --json
 - `plan.groups[].deleteKind`：`commit` 整个版本、`platform` 单个平台、`shared` 共享目录、`registry-only` 仅登记记录
 - `result`：`status`、`released`、`succeeded[]`（含 `removedStoreKeys`）、`failed[]`（含 `message`）
 - 错误信息写入标准错误，退出码见[退出码](#退出码)；参数组合错误返回 `2`
+
+---
+
+## cache prune - 一次性清理缓存
+
+一次性回收所有可以安全删除的缓存内容，不受 `cleanStrategy` 影响。
+
+### 语法
+
+```bash
+tanmi-dock cache prune [options]
+```
+
+### 选项
+
+| 选项 | 说明 |
+|------|------|
+| `--dry-run` | 只显示将要清理的内容，不写入 Registry 与 Store |
+| `--force` | 跳过确认；非交互环境不加 `--force` 时停止 |
+| `--json` | 以 JSON 输出计划或结果，需配合 `--dry-run` 或 `--force` |
+
+### 清理范围
+
+1. 项目引用核对：项目目录已删除（`removedProjects`）、依赖全部失效（`abandonedProjects`）或部分依赖失效（`prunedProjects`）时移除对应登记与引用，并移除失效引用；无法确认的项目与依赖保留。
+2. Store 中未登记的版本目录（`unregistered.commits`）与已登记版本中未登记的平台目录（`unregistered.platforms`），被项目链接引用的平台目录保留。
+3. 所有无项目引用的库（`unreferenced`），不论无引用多久、有没有 `unlinkedAt`。
+4. `td link --force` 留在 `~/.tanmi-dock/backups` 下、按 td 命名规则生成的本地修改备份（`backups`）。
+
+不处理：项目内失效链接、Store 内容损坏、空间登记校准、无法识别的条目、未知完整性版本（使用 `td check`）。
+
+### JSON 输出
+
+```bash
+$ tanmi-dock cache prune --dry-run --json
+{
+  "command": "cache prune",
+  "dryRun": true,
+  "status": "planned",
+  "recoveredCleanupGroups": 0,
+  "plan": {
+    "references": {
+      "removedProjects": [{ "hash": "1a2b3c4d5e6f", "path": "/Users/dev/old-project" }],
+      "abandonedProjects": [],
+      "prunedProjects": [
+        {
+          "hash": "85ea140a28dd",
+          "path": "/Users/dev/my-project",
+          "dependencies": [
+            { "libName": "boost", "commit": "e4f5g6h...", "linkedPath": "3rdparty/boost", "state": "missing" }
+          ]
+        }
+      ],
+      "uncertainProjects": [],
+      "uncertainDependencyCount": 0,
+      "staleReferenceCount": 2
+    },
+    "unregistered": {
+      "commits": { "id": "...", "reason": "repair", "expectedRelease": { "bytes": 1048576, "quality": "exact", "basis": "allocated" }, "groups": [ ... ], "warnings": [] },
+      "platforms": { "id": "...", "reason": "repair", "expectedRelease": { ... }, "groups": [], "warnings": [] },
+      "protectedPlatformCount": 0
+    },
+    "unreferenced": { "id": "...", "reason": "unreferenced", "expectedRelease": { ... }, "groups": [ ... ], "warnings": [] },
+    "backups": {
+      "root": "/Users/dev/.tanmi-dock/backups",
+      "targets": [{ "name": "2026-11-18T01-02-03-004Z-ab12cd34", "path": "...", "bytes": 4096 }],
+      "ignored": [],
+      "expectedRelease": { "bytes": 4096, "quality": "exact", "basis": "allocated" }
+    },
+    "protectedIntegrityCommits": 0,
+    "unknownContentCommits": 0,
+    "expectedRelease": { "bytes": 2101248, "quality": "exact", "basis": "allocated" }
+  },
+  "result": null
+}
+```
+
+- `status`：`planned`（dry-run）、`nothing-to-prune`（没有可清理内容）、`completed`、`partial`（有步骤失败，退出码 `1`）
+- `unregistered.commits`、`unregistered.platforms`、`unreferenced` 与 `clean --json` 的 `plan` 结构相同
+- `--force --json` 时 `result` 为 `{registrySaved, unregisteredCommits, unregisteredPlatforms, unreferenced, backups: {removed, failed}, stoppedAt, released}`，其中三个 Store 步骤与 `clean --json` 的 `result` 结构相同，未执行的步骤为 `null`
+- `--json` 未配合 `--dry-run` 或 `--force` 时返回退出码 `2`
+
+### clean、cache prune 与 unlink --release 的分工
+
+| 命令 | 作用对象 | 删除范围 | 典型用途 |
+|------|----------|----------|----------|
+| `td unlink --release` | 单个项目 | 只删项目内可重建的链接与受管副本，不删 Store；注销引用并记录 `unlinkedAt` | 工作区暂时不用依赖，以后还会 `td link` |
+| `td clean --unused-days N` | Store | 无引用超过 N 天的库；缺少 `unlinkedAt` 的条目不处理（列在 `unknownUnlinkedAt`） | 按时间保留近期可能复用的库 |
+| `td clean --strategy unreferenced` | Store | 全部无引用的库，含 `unknownUnlinkedAt` 中的条目 | 回收所有无引用的库 |
+| `td cache prune` | 项目登记、Store、备份 | 失效登记与引用、未登记内容、全部无引用的库、`td link --force` 备份 | 一次性彻底回收 |
+
+- 范围关系：`clean --unused-days N` ⊆ `clean --strategy unreferenced` 的库范围 ⊆ `cache prune` 的无引用库范围。`cache prune` 不看 `unlinkedAt`，`unknownUnlinkedAt` 中的条目也会被删除。
+- `unlink --release` 后被释放的库立即成为无引用，下一次 `cache prune` 或 `clean --strategy unreferenced` 会删除它们；需要保留一段时间再清理时用 `clean --unused-days`。
+- `unlink --release` 的删除通过项目事务完成：路径先改名为项目内 `.<名称>.tanmi-dock-<事务>-<序号>-path-backup`，提交后立即删除。这些事务备份不在 `~/.tanmi-dock/backups` 中，`cache prune` 不会把它们当作本地修改备份；命令中断时由下一次写命令按事务日志恢复。
+- 所有命令都只删除无引用的库；被项目引用的内容只能通过 `unlink`、`reset` 等命令先解除引用。
 
 ---
 
