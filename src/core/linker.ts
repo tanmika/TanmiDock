@@ -18,7 +18,12 @@ import { copyDir, isPathMissingError } from '../utils/fs-utils.js';
 import * as logger from '../utils/logger.js';
 import * as config from './config.js';
 import { createManagedGeneralProjectDirectory } from './store-write-protection.js';
-import { isManagedActionOutputDirectory } from './store-write-protection.js';
+import {
+  containsNestedDependencyEntries,
+  inspectNestedDependencyEntry,
+  isManagedActionOutputDirectory,
+  sharedEntryMatchesStore,
+} from './store-write-protection.js';
 import type { Transaction } from './transaction.js';
 import { PROJECT_MUTABLE_SHARED_DIRECTORIES } from './project-shared-content.js';
 
@@ -334,6 +339,76 @@ async function materializePlatformSharedEntry(
  * 只刷新平台容器中的共享视图。平台链接和项目可变目录保持原位；每个被替换或新增
  * 的共享条目都先进入项目事务，后续 action 失败时能够恢复刷新前状态。
  */
+async function copySharedEntry(sourcePath: string, destPath: string): Promise<void> {
+  const stat = await fs.lstat(sourcePath);
+  if (stat.isSymbolicLink()) {
+    await fs.symlink(await fs.readlink(sourcePath), destPath);
+  } else if (stat.isDirectory()) {
+    await copyDir(sourcePath, destPath, { preserveSymlinks: true });
+  } else {
+    await fs.copyFile(sourcePath, destPath);
+  }
+}
+
+/**
+ * 按项刷新装有嵌套依赖的共享目录：与 Store 不一致的条目经事务备份后替换，Store 中没有的
+ * 嵌套依赖与可变缓存目录保留，避免整目录替换丢掉嵌套依赖（含其本地修改）。
+ */
+async function refreshSharedDirectoryAroundNested(
+  localDir: string,
+  storeDir: string,
+  ownerStoreCommitPath: string,
+  transaction: Pick<Transaction, 'preparePathReplacement' | 'getActiveArtifactPaths'>
+): Promise<void> {
+  const reserved = new Set(transaction.getActiveArtifactPaths(localDir));
+  const [localEntries, storeEntries] = await Promise.all([
+    fs.readdir(localDir, { withFileTypes: true }),
+    fs.readdir(storeDir, { withFileTypes: true }),
+  ]);
+  const storeNames = new Set(storeEntries.map((entry) => entry.name));
+  const handled = new Set<string>();
+  for (const entry of localEntries) {
+    const localEntry = path.join(localDir, entry.name);
+    const storeEntry = path.join(storeDir, entry.name);
+    if (reserved.has(path.resolve(localEntry))) {
+      handled.add(entry.name);
+      continue;
+    }
+    if (PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name) && entry.isDirectory()) {
+      handled.add(entry.name);
+      continue;
+    }
+    if (!storeNames.has(entry.name)) {
+      if ((await inspectNestedDependencyEntry(localEntry, ownerStoreCommitPath)).nested) continue;
+      await transaction.preparePathReplacement(localEntry, storeEntry);
+      continue;
+    }
+    handled.add(entry.name);
+    if (await containsNestedDependencyEntries(localEntry, storeEntry, ownerStoreCommitPath)) {
+      await refreshSharedDirectoryAroundNested(localEntry, storeEntry, ownerStoreCommitPath, transaction);
+      continue;
+    }
+    if (await sharedEntryMatchesStore(localEntry, storeEntry)) continue;
+    await transaction.preparePathReplacement(localEntry, storeEntry);
+    await copySharedEntry(storeEntry, localEntry);
+  }
+  for (const entry of storeEntries) {
+    if (handled.has(entry.name)) continue;
+    const localEntry = path.join(localDir, entry.name);
+    if (PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name)) {
+      // 项目中没有可变缓存目录时从 Store 展开一份副本（不保留链接），与共享视图创建一致。
+      await transaction.preparePathReplacement(localEntry, path.join(storeDir, entry.name));
+      await copyDir(path.join(storeDir, entry.name), localEntry, { preserveSymlinks: false });
+      continue;
+    }
+    await transaction.preparePathReplacement(localEntry, path.join(storeDir, entry.name));
+    await copySharedEntry(path.join(storeDir, entry.name), localEntry);
+  }
+  logger.debug(
+    `[link-lib] 共享目录按项刷新完成: local=${localDir}, store=${storeDir}, reason=nested-dependency`
+  );
+}
+
 export async function refreshPlatformSharedContent(
   localPath: string,
   storeCommitPath: string,
@@ -353,6 +428,10 @@ export async function refreshPlatformSharedContent(
   const localNames = new Set(localEntries.map((entry) => entry.name));
   const reservedArtifacts = new Set(transaction.getActiveArtifactPaths(localPath));
   const prepared = new Set<string>();
+  const merged = new Set<string>();
+  const localNamesInStore = new Set(
+    sharedEntries.map((entry) => entry.name).filter((name) => localNames.has(name))
+  );
 
   logger.debug(
     `[link-lib] 共享视图刷新开始: local=${localPath}, store=${storeCommitPath}, ` +
@@ -377,6 +456,19 @@ export async function refreshPlatformSharedContent(
     }
     const targetPath = path.join(localPath, entry.name);
     const sourcePath = path.join(sharedPath, entry.name);
+    if (!localNamesInStore.has(entry.name)) {
+      if ((await inspectNestedDependencyEntry(targetPath, storeCommitPath)).nested) {
+        logger.debug(
+          `[link-lib] 保留嵌套依赖: local=${targetPath}, store=${storeCommitPath}, reason=nested-dependency`
+        );
+        continue;
+      }
+    } else if (await containsNestedDependencyEntries(targetPath, sourcePath, storeCommitPath)) {
+      // 装有嵌套依赖的共享目录按项刷新，嵌套依赖保持原样，由各自的链接流程处理。
+      await refreshSharedDirectoryAroundNested(targetPath, sourcePath, storeCommitPath, transaction);
+      merged.add(entry.name);
+      continue;
+    }
     await transaction.preparePathReplacement(targetPath, sourcePath);
     prepared.add(entry.name);
   }
@@ -384,6 +476,7 @@ export async function refreshPlatformSharedContent(
   for (const entry of sharedEntries) {
     const sourcePath = path.join(sharedPath, entry.name);
     const destPath = path.join(localPath, entry.name);
+    if (merged.has(entry.name)) continue;
     if (
       !prepared.has(entry.name) &&
       localNames.has(entry.name) &&
