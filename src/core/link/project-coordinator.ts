@@ -3,6 +3,7 @@ import path from 'path';
 import * as linker from '../linker.js';
 import {
   inspectGeneralProjectDirectory,
+  compareManagedGeneralCopy,
   inspectMaterializedStoreReference,
   inspectPlatformProjectDirectory,
 } from '../store-write-protection.js';
@@ -239,8 +240,32 @@ export async function classifyLinkStatus(
         `layoutMode=${mode}`
     );
     switch (inspection.state) {
-      case 'managed-copy':
-        return mode === 'soft' ? 'relink' : 'linked';
+      case 'managed-copy': {
+        if (mode !== 'soft') return 'linked';
+        // 换成 Store 链接会丢弃副本内容；有本地修改或新增文件时按冲突处理，需授权后先备份。
+        const comparison = await compareManagedGeneralCopy(localPath, expectedTarget);
+        if (comparison.identical) return 'relink';
+        if (
+          await generalLayoutPolicy.resolveConflict({
+            libName,
+            commit,
+            localPath,
+            reason: comparison.reason,
+          })
+        ) {
+          return 'relink';
+        }
+        error(
+          `[link-project] General 受管副本有本地修改: local=${localPath}, source=${expectedTarget}, ` +
+            `reason=${comparison.reason}, layoutMode=soft, action=keep-and-stop`
+        );
+        const hint = generalLayoutPolicy.conflictHint();
+        throw new Error(
+          `${libName} 的项目副本有本地修改，已保留并停止换成 Store 链接: ${localPath}` +
+            `（${comparison.reason}）` +
+            (hint ? `；${hint}` : '')
+        );
+      }
       case 'legacy-store-link':
         // 指向当前 Store 的符号链接只有在显式要求 --hard 时才转成实体副本。
         return mode === 'hard' ? 'relink' : 'linked';
@@ -439,9 +464,22 @@ export class LinkProjectCoordinator {
             changed: false,
           };
         }
+        const softReplacesManagedCopy = inspection.state === 'managed-copy' && mode === 'soft';
         const overwriteAuthorized =
-          inspection.state === 'physical-directory' &&
+          (inspection.state === 'physical-directory' || softReplacesManagedCopy) &&
           this.generalLayoutPolicy.isOverwriteAuthorized(request.targetPath);
+        if (softReplacesManagedCopy && !overwriteAuthorized) {
+          const comparison = await compareManagedGeneralCopy(
+            request.targetPath,
+            request.storeSharedPath
+          );
+          if (!comparison.identical) {
+            throw new Error(
+              `${request.libName} 的项目副本有本地修改，已保留并停止换成 Store 链接: ` +
+                `${request.targetPath}（${comparison.reason}）`
+            );
+          }
+        }
         if (
           (inspection.state === 'physical-directory' || inspection.state === 'other-node') &&
           request.replacementAuthorization !== 'verified-local-absorb' &&

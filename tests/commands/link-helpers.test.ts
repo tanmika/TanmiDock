@@ -172,6 +172,7 @@ vi.mock('../../src/core/transaction.js', () => ({
 }));
 vi.mock('../../src/core/store-write-protection.js', () => ({
   assertPathOutsideStore: vi.fn(),
+  compareManagedGeneralCopy: vi.fn().mockResolvedValue({ identical: true }),
   inspectGeneralProjectDirectory: vi.fn(),
   inspectPlatformProjectDirectory: vi.fn().mockResolvedValue({
     state: 'managed-platform-container',

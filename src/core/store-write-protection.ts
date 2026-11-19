@@ -613,6 +613,17 @@ export async function inspectGeneralProjectDirectory(
 }
 
 /**
+ * 核对 General 受管副本是否仍与 Store `_shared` 一致。物化标记只说明目录由 TanmiDock 创建，
+ * 换成 Store 链接（--soft）会丢弃目录内容，因此替换前必须确认没有本地修改或新增文件。
+ */
+export async function compareManagedGeneralCopy(
+  directoryPath: string,
+  expectedSourcePath: string
+): Promise<{ identical: true } | { identical: false; reason: string }> {
+  return compareUnmanagedGeneralDirectory(directoryPath, expectedSourcePath);
+}
+
+/**
  * 核对没有物化标记的 General 项目目录是否就是 Store `_shared` 的同一份内容。
  * 这类目录通常由其它工具（如 codepac）直接检出，内容与 Store 相同但缺少 TanmiDock 标记。
  * `.git` 只核对 commit，因为 git 运行时会改写 index、logs 等文件；其余条目逐项比较内容。

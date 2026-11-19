@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `td link --soft`：不分平台的依赖（General 依赖）已是 td 生成的实体副本、且用户改过或新增了文件时，此前直接换成指向 Store 的链接，修改内容被丢弃且没有备份。现在先与 Store 核对：有差异时非交互（`-y` 或非终端）保留目录并停止，提示加 `--force`；终端中询问是否备份到 `~/.tanmi-dock/backups` 后覆盖（默认否）；`--force` 先备份再替换。内容一致时照常直接替换。
+
 ## [1.1.0-dev.16] - 2026-11-18
 
 ### Fixed
