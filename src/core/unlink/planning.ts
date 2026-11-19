@@ -69,17 +69,14 @@ export async function resolveUnlinkProjectRegistration(
   };
 }
 
-/** 在任何项目写入前完成依赖路径分组和全部链接来源检查。 */
-export async function inspectUnlinkProjectLinks(
-  registration: UnlinkProjectRegistration,
-  storePath: string
-): Promise<UnlinkProjectPlan> {
-  const { absolutePath, normalizedPath, projectHash } = registration;
+export type UnlinkDependencyGroup = Omit<UnlinkDependencyPlan, 'restoration'>;
 
-  const groupedDependencies = new Map<
-    string,
-    Omit<UnlinkDependencyPlan, 'restoration'>
-  >();
+/** 按项目内路径合并同一依赖的多个平台登记；同一路径登记了不同依赖时停止。 */
+export function groupUnlinkDependencies(
+  registration: UnlinkProjectRegistration
+): UnlinkDependencyGroup[] {
+  const { normalizedPath } = registration;
+  const groupedDependencies = new Map<string, UnlinkDependencyGroup>();
   for (const dependency of registration.dependencies) {
     const localPath = resolveProjectDependencyPath(normalizedPath, dependency.linkedPath);
     const existing = groupedDependencies.get(localPath);
@@ -108,9 +105,18 @@ export async function inspectUnlinkProjectLinks(
       localPath,
     });
   }
+  return [...groupedDependencies.values()];
+}
+
+/** 在任何项目写入前完成依赖路径分组和全部链接来源检查。 */
+export async function inspectUnlinkProjectLinks(
+  registration: UnlinkProjectRegistration,
+  storePath: string
+): Promise<UnlinkProjectPlan> {
+  const { absolutePath, normalizedPath, projectHash } = registration;
 
   const dependencies: UnlinkDependencyPlan[] = [];
-  for (const dependency of groupedDependencies.values()) {
+  for (const dependency of groupUnlinkDependencies(registration)) {
     dependencies.push({
       ...dependency,
       restoration: await inspectProjectLinkRestoration(

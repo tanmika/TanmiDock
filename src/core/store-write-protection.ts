@@ -9,6 +9,9 @@ import { isPlatformDir } from './platform.js';
 
 const MATERIALIZATION_MARKER = '.tanmi-dock-materialized.json';
 
+/** General 项目受管副本根目录中的物化标记文件名。 */
+export const MATERIALIZATION_MARKER_FILE = MATERIALIZATION_MARKER;
+
 interface MaterializationMarker {
   version: 1;
   kind: 'store-shared-root';
@@ -549,6 +552,14 @@ export async function hasMaterializationMarkerForSource(
 ): Promise<boolean> {
   const marker = await readMaterializationMarker(directoryPath);
   return marker ? pathsEqual(marker.sourcePath, expectedSourcePath) : false;
+}
+
+/**
+ * 读取物化标记记录的 Store 来源；标记缺失或格式无效时返回 null。
+ * 只说明目录曾由 TanmiDock 创建，不代表内容仍与来源一致，调用方需要自行核对内容。
+ */
+export async function readMaterializationSource(directoryPath: string): Promise<string | null> {
+  return (await readMaterializationMarker(directoryPath))?.sourcePath ?? null;
 }
 
 /** 统一分类 General 项目目录，所有链接、状态和清理流程共享同一目录语义。 */

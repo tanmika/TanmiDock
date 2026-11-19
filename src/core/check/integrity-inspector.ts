@@ -394,6 +394,8 @@ export async function inspectIntegrity(
       pushStaleReference(registry.getLibraryKey(entry.libName, entry.commit), projectHash, '(项目已删除)');
     }
   }
+  // LibraryInfo.referencedBy 已废弃，写命令前的历史迁移会把它合并进 usedBy 并清空；
+  // 这里只为尚未迁移的旧 Registry（只读 check）报告其中的失效项目。
   for (const lib of registry.listLibraries()) {
     for (const projectHash of lib.referencedBy ?? []) {
       if (registry.getProject(projectHash)) continue;

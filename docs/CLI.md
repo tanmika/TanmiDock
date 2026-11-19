@@ -710,7 +710,7 @@ $ tanmi-dock calibrate
 
 ## unlink - 取消链接
 
-取消项目的链接，将符号链接还原为普通目录。
+取消项目的链接，将符号链接还原为普通目录；`--release` 只释放链接与引用，不复制内容。
 
 ### 语法
 
@@ -729,6 +729,20 @@ tanmi-dock unlink [path] [options]
 | 选项 | 说明 |
 |------|------|
 | `--remove` | 同时从 Store 删除无其他引用的库 |
+| `--release` | 释放模式：只删除项目中 td 生成的链接与受管副本并注销引用，不复制内容；不能与 `--remove` 同时使用 |
+| `--dry-run` | 只显示 `--release` 将要执行的操作，不获取写锁、不写任何文件 |
+| `--json` | 以 JSON 输出 `--release` 的计划或结果 |
+
+### 释放模式（--release）
+
+默认的 `unlink` 会把链接复制还原为普通目录，用于让项目脱离 td。`--release` 用于"这个工作区暂时不需要依赖了，但以后还会 `td link`"：
+
+- 删除项目中可由 `td link` 重建的依赖路径：指向 Store 的符号链接、平台库目录（平台链接与 `_shared` 共享项）、带物化标记且内容与 Store 一致的 General 受管副本。CodePac 在项目内维护的可变缓存目录（`.cache`）随所在依赖一起删除，在输出的 `rebuildablePaths` 中列出。
+- 删除通过项目事务把路径移动到同目录备份、提交后再删除备份，全程不复制项目或 Store 内容。
+- 依赖路径中有任何无法确认可重建的内容时（文件与 Store 不一致、Store 中没有的文件、指向 Store 外的链接、`.git` commit 不一致），整个依赖保留不动并报告第一处差异。嵌套依赖被保留时，所在的父依赖也一并保留；父依赖被保留时其中的嵌套依赖同样保留。
+- 全部依赖都释放（或路径已不存在）时移除项目登记；各 StoreEntry 的 `usedBy` 去掉该项目，变成无引用的条目记录 `unlinkedAt`，开始按 `unused` 策略计时。
+- 有依赖被保留时项目登记保留，只保留这些依赖及其嵌套隐式引用，其余引用照常注销；此时退出码为 `1`，JSON 中 `status` 为 `partial`。处理掉本地修改后可再次执行 `--release`。
+- 之后对该项目执行 `td link` 会重新创建链接与副本；Store 中的内容已被 `td clean` 删除时按常规流程重新下载。
 
 ### 交互流程
 
@@ -762,6 +776,91 @@ $ tanmi-dock unlink --remove
 [ok] 完成: 还原 2 个链接
 [info] 从 Store 删除 1 个库
 ```
+
+#### 3. 释放链接
+
+```bash
+$ tanmi-dock unlink --release ~/my-project
+
+[info] 释放链接: ~/my-project
+
+[ok] opencv (a1b2c3d) - 已删除 3rdparty/opencv
+[ok] eigen (9df21dc) - 已删除 3rdparty/eigen
+[warn] boost (e4f5g6h) - 已跳过: 文件内容与 Store 不一致: 3rdparty/boost/include/config.hpp
+
+────────────────────
+[ok] 完成: 删除 2 个路径，注销 3 个 Store 引用（2 个变为无引用）
+[warn] 1 个依赖含本地修改或非 td 管理内容，已保留；项目登记与这些依赖的引用保持不变
+[hint] 之后运行 td link 可重新链接该项目
+```
+
+#### 4. 释放计划（JSON）
+
+```bash
+$ tanmi-dock unlink --release --dry-run --json ~/my-project
+{
+  "command": "unlink --release",
+  "dryRun": true,
+  "status": "planned",
+  "project": "/Users/dev/my-project",
+  "projectHash": "85ea140a28dd",
+  "projectRegistration": "removed",
+  "summary": {
+    "dependencies": 3,
+    "release": 2,
+    "missing": 1,
+    "skip": 0,
+    "removedPaths": 1,
+    "releasedStoreKeys": 4,
+    "retainedStoreKeys": 0,
+    "unreferencedStoreKeys": 1
+  },
+  "removedPaths": ["3rdparty/libPixPie"],
+  "dependencies": [
+    {
+      "libName": "libPixPie",
+      "commit": "a9f5faa...",
+      "platforms": ["macOS"],
+      "path": "3rdparty/libPixPie",
+      "action": "release",
+      "layout": "directory",
+      "rebuildablePaths": ["3rdparty/libPixPie/dependencies/.cache"]
+    },
+    {
+      "libName": "eigen",
+      "commit": "9df21dc...",
+      "platforms": ["general"],
+      "path": "3rdparty/libPixPie/dependencies/eigen",
+      "action": "release",
+      "layout": "directory",
+      "rebuildablePaths": []
+    },
+    {
+      "libName": "glew",
+      "commit": "b261c7f...",
+      "platforms": ["macOS"],
+      "path": "3rdparty/libPixPie/dependencies/glew",
+      "action": "missing",
+      "layout": "missing",
+      "rebuildablePaths": []
+    }
+  ],
+  "storeReferences": {
+    "released": ["eigen:9df21dc...:general", "libPixPie:a9f5faa...:_shared", "libPixPie:a9f5faa...:macOS", "glew:b261c7f...:macOS"],
+    "retained": [],
+    "unreferenced": ["eigen:9df21dc...:general"]
+  }
+}
+```
+
+字段说明：
+
+- `status`：`planned`（dry-run）、`completed`（全部释放）、`partial`（有依赖被保留，退出码 `1`）
+- `projectRegistration`：`removed` 移除项目登记；`retained` 因有依赖被保留而保留登记
+- `removedPaths`：实际删除的最外层路径（相对项目根目录）；嵌套依赖随父路径一起删除，不重复列出
+- `dependencies[].action`：`release` 删除、`missing` 项目路径已不存在（或位于父依赖的 Store 链接内）只注销引用、`skip` 保留；`skip` 时 `reason` 写明第一处差异
+- `dependencies[].layout`：`store-link` 指向 Store 的链接、`directory` 实体目录（平台库目录或 General 受管副本）、`missing`、`other`
+- `storeReferences`：`released` 将从 `usedBy` 移除该项目的 Store key，`retained` 继续保留的 Store key（被保留依赖或未知完整性版本），`unreferenced` 释放后不再有任何项目引用、会记录 `unlinkedAt` 的 Store key
 
 ---
 

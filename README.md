@@ -80,6 +80,7 @@ td status
 | `td cache prune` | 一次性清理所有可安全删除的缓存（失效项目与依赖登记、未登记内容、无引用的库、本地修改备份），`--dry-run` 预览，`--force` 跳过确认 |
 | `td calibrate` | 按 Store 实际状态校准空间登记 |
 | `td unlink` | 解除链接，恢复为目录 |
+| `td unlink --release` | 只删除项目中的 td 链接与受管副本并注销引用，不复制内容；之后可再 `td link`（支持 `--dry-run`、`--json`） |
 | `td config` | 交互式配置 |
 | `td check` | 环境诊断和数据一致性检查 |
 | `td check --fix` | 修复检查发现的问题 |
