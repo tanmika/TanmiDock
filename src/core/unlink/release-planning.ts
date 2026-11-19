@@ -270,11 +270,25 @@ async function inspectDependency(
       // 父依赖是指向 Store 的链接时，嵌套路径实际位于 Store 内，只随父链接一起解除。
       return { ...base, action: 'missing', layout: 'missing', rebuildablePaths: [] };
     }
+    const ancestorShown = displayPath(context.projectRoot, symlinkAncestor);
+    const ancestorTarget = path.resolve(path.dirname(symlinkAncestor), await fs.readlink(symlinkAncestor));
+    const ancestorInsideDependency = [...context.dependencies.values()].some(
+      (candidate) =>
+        pathKey(candidate.localPath) !== pathKey(group.localPath) &&
+        isInsideOrEqual(candidate.localPath, symlinkAncestor)
+    );
+    if (ancestorInsideDependency && (await isStoreTarget(context.storeRoots, ancestorTarget))) {
+      // 父依赖目录内指向 Store 的链接（如旧版布局的 dependencies），项目中没有嵌套依赖的内容，
+      // 随父依赖删除或保留；链接悬空时同样只剩链接本身。
+      return { ...base, action: 'missing', layout: 'missing', rebuildablePaths: [] };
+    }
     return {
       ...base,
       action: 'skip',
       layout: 'other',
-      reason: `依赖路径位于非 td 管理的符号链接内: ${displayPath(context.projectRoot, symlinkAncestor)}`,
+      reason: ancestorInsideDependency
+        ? `依赖路径位于非 td 管理的符号链接内: ${ancestorShown}`
+        : `依赖路径位于不属于任何依赖的符号链接内: ${ancestorShown}`,
       rebuildablePaths: [],
     };
   }
@@ -312,9 +326,21 @@ async function inspectDependency(
     path.join(storePath, group.libName, group.commit, SHARED_PLATFORM),
     { ...context, rebuildablePaths }
   );
-  return verdict.releasable
-    ? { ...base, action: 'release', layout: 'directory', rebuildablePaths }
-    : { ...base, action: 'skip', layout: 'directory', reason: verdict.reason, rebuildablePaths: [] };
+  if (verdict.releasable) {
+    return { ...base, action: 'release', layout: 'directory', rebuildablePaths };
+  }
+  // Store 中整个版本都不存在时，逐个文件的差异没有意义，说明真正原因和恢复办法。
+  const versionMissing = !(await statOrNull(path.join(storePath, group.libName, group.commit)));
+  return {
+    ...base,
+    action: 'skip',
+    layout: 'directory',
+    reason: versionMissing
+      ? `Store 中已没有该版本 (${group.libName} ${group.commit.slice(0, 7)})，无法核对本地文件` +
+        `（首个无法核对: ${verdict.reason}）；执行 td link 重新下载后可再释放`
+      : verdict.reason,
+    rebuildablePaths: [],
+  };
 }
 
 function sameOwner(

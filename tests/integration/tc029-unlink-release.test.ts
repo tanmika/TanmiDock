@@ -420,6 +420,106 @@ describe('TC-029: unlink --release', () => {
       expect(registry.stores[`${PARENT.libName}:${PARENT.commit}:macOS`].usedBy).toEqual([projectHash]);
       expect(output.storeReferences.released).toEqual([]);
     });
+
+    /** 旧版布局：父库的 dependencies 整体是指向 Store 中父库 _shared/dependencies 的链接。 */
+    async function createLegacyLinkedDependenciesProject(
+      env: TestEnv
+    ): Promise<{ parentPath: string; parentStore: string; projectHash: string }> {
+      await createMockStoreDataV2(env, { ...PARENT, platforms: ['macOS'] });
+      await createMockGeneralStoreData(env, NESTED.libName, NESTED.commit, { registerInRegistry: true });
+      const parentStore = path.join(env.storeDir, PARENT.libName, PARENT.commit);
+      const parentPath = path.join(env.projectDir, '3rdparty', PARENT.libName);
+      await fs.mkdir(path.join(parentStore, '_shared', 'dependencies', NESTED.libName), { recursive: true });
+      await fs.mkdir(parentPath, { recursive: true });
+      await fs.symlink(path.join(parentStore, 'macOS'), path.join(parentPath, 'macOS'), 'dir');
+      await fs.symlink(
+        path.join(parentStore, '_shared', 'dependencies'),
+        path.join(parentPath, 'dependencies'),
+        'dir'
+      );
+      for (const name of ['codepac-dep.json', 'common.h']) {
+        await fs.copyFile(path.join(parentStore, '_shared', name), path.join(parentPath, name));
+      }
+
+      const projectHash = hashPath(env.projectDir);
+      const registry = await loadRegistry(env);
+      registry.projects[projectHash] = {
+        path: env.projectDir,
+        configPath: path.join(env.projectDir, '3rdparty', 'codepac-dep.json'),
+        lastLinked: new Date().toISOString(),
+        platforms: ['macOS'],
+        dependencies: [
+          { ...PARENT, platform: 'macOS', linkedPath: '3rdparty/libParent' },
+          { ...NESTED, platform: 'general', linkedPath: '3rdparty/libParent/dependencies/libNested' },
+        ],
+      };
+      for (const key of [
+        `${PARENT.libName}:${PARENT.commit}:macOS`,
+        `${PARENT.libName}:${PARENT.commit}:_shared`,
+        `${NESTED.libName}:${NESTED.commit}:general`,
+      ]) {
+        registry.stores[key].usedBy = [projectHash];
+      }
+      await saveRegistry(env, registry);
+      return { parentPath, parentStore, projectHash };
+    }
+
+    it('父库 dependencies 是指向 Store 的链接时，父库释放后嵌套依赖一并注销', async () => {
+      previousExitCode = process.exitCode;
+      env = await createTestEnv();
+      const { parentPath, parentStore, projectHash } = await createLegacyLinkedDependenciesProject(env);
+
+      const output = await captureReleaseJson(env, {});
+
+      expect(output).toMatchObject({
+        status: 'completed',
+        projectRegistration: 'removed',
+        removedPaths: ['3rdparty/libParent'],
+        summary: { release: 1, missing: 1, skip: 0, removedPaths: 1 },
+      });
+      const nested = output.dependencies.find((item) => item.libName === NESTED.libName)!;
+      expect(nested).toMatchObject({ action: 'missing', layout: 'missing' });
+      expect(await exists(parentPath)).toBe(false);
+      await expect(fs.access(path.join(parentStore, '_shared', 'dependencies', NESTED.libName))).resolves.toBeUndefined();
+      const registry = await loadRegistry(env);
+      expect(registry.projects[projectHash]).toBeUndefined();
+      expect(registry.stores[`${NESTED.libName}:${NESTED.commit}:general`].usedBy).toEqual([]);
+    });
+
+    it('Store 中已没有父库版本时保留父库及嵌套依赖，并说明原因', async () => {
+      previousExitCode = process.exitCode;
+      env = await createTestEnv();
+      const { parentPath, parentStore, projectHash } = await createLegacyLinkedDependenciesProject(env);
+      await fs.rm(parentStore, { recursive: true, force: true });
+      const registry = await loadRegistry(env);
+      for (const key of Object.keys(registry.stores)) {
+        if (key.startsWith(`${PARENT.libName}:`)) delete registry.stores[key];
+      }
+      for (const key of Object.keys(registry.libraries)) {
+        if (key.startsWith(`${PARENT.libName}:`)) delete registry.libraries[key];
+      }
+      await saveRegistry(env, registry);
+
+      process.exitCode = undefined;
+      const output = await captureReleaseJson(env, {});
+
+      expect(output).toMatchObject({
+        status: 'partial',
+        projectRegistration: 'retained',
+        removedPaths: [],
+        summary: { release: 0, skip: 2 },
+      });
+      const parent = output.dependencies.find((item) => item.libName === PARENT.libName)!;
+      expect(parent.reason).toContain('Store 中已没有该版本 (libParent parent1)');
+      expect(parent.reason).toContain('td link');
+      const nested = output.dependencies.find((item) => item.libName === NESTED.libName)!;
+      expect(nested.reason).toContain('所在父依赖已跳过: 3rdparty/libParent');
+      expect(await exists(path.join(parentPath, 'dependencies'))).toBe(true);
+      await expect(fs.readFile(path.join(parentPath, 'common.h'))).resolves.toBeDefined();
+      const after = await loadRegistry(env);
+      expect(after.projects[projectHash].dependencies).toHaveLength(2);
+      expect(after.stores[`${NESTED.libName}:${NESTED.commit}:general`].usedBy).toEqual([projectHash]);
+    });
   });
 
   it('--release 与 --remove 同时使用、或 --dry-run 未配合 --release 时返回 MISUSE', async () => {

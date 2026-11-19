@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `td unlink --release`：父库的 `dependencies` 是旧版 td 建立的指向 Store 的链接时，其中的嵌套依赖被误报为"位于非 td 管理的符号链接内"而保留；父库释放后这些嵌套依赖的登记仍留在项目中。现在它们随父库一起注销，父库被保留时以"所在父依赖已跳过"一并保留。
+- `td unlink --release`：Store 中已没有依赖版本的内容时，原因由第一个无法核对的文件（如 `.gitattributes`）改为说明版本缺失，并提示执行 `td link` 重新下载后再释放。
+
 ## [1.1.0-dev.15] - 2026-11-18
 
 ### Added
