@@ -7,10 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `td clean` 新增 `--strategy <名字>` 与 `--unused-days <N>`，本次执行使用指定策略或"无引用超过 N 天"阈值，不修改配置；`--unused-days` 隐含 `unused` 策略。可与 `--dry-run`、`--force` 组合。
+- `td clean` 新增 `--json`（需配合 `--dry-run` 或 `--force`），输出清理计划、尚未到期的条目、缺少无引用时间记录的条目及执行结果，供脚本和其他工具读取。
+
 ### Fixed
 
 - CLI 文档的信号处理说明与实际行为不符：中断时不会就地回滚，而是由下一次写命令按事务日志恢复；全局锁过期时间为 30 秒。
 - `td link` 等命令收到 SIGINT/SIGTERM（终端 Ctrl+C 或其他工具取消）退出时，删除本进程留在系统临时目录中的下载半成品（`tanmi-dock-<时间>-<随机>`）；此前这些目录不会被任何流程清理。项目事务与 Store 导入仍由日志在下一次写命令中恢复。
+
+### Changed
+
+- `unused` 清理策略的文本输出补充库名与版本，并单独列出缺少 `unlinkedAt`、因而不会被 `unused` 策略清理的旧数据。
 
 ## [1.1.0-dev.14] - 2026-11-18
 

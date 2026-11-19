@@ -517,6 +517,17 @@ tanmi-dock clean [options]
 |------|------|
 | `--dry-run` | 只显示将要清理的内容 |
 | `--force` | 跳过确认提示 |
+| `--strategy <name>` | 本次使用的清理策略：`unreferenced` / `unused` / `capacity` / `manual`，不修改配置 |
+| `--unused-days <N>` | 本次按"无引用超过 N 天"清理（正整数），隐含 `unused` 策略，不修改配置 |
+| `--json` | 以 JSON 输出计划或结果，需配合 `--dry-run` 或 `--force`；不能用于 `manual` 策略 |
+
+未指定 `--strategy` 与 `--unused-days` 时使用配置中的 `cleanStrategy` 与 `unusedDays`。`--unused-days` 只能单独使用或与 `--strategy unused` 一起使用。
+
+### unused 策略与 unlinkedAt
+
+`unused` 策略按 StoreEntry 的 `unlinkedAt`（最后一个项目引用被移除的时间）计时：`unlink`、`unlink --release`、`link` 更换版本和 `clean` 清理失效项目时会记录该时间，重新被引用时清除。
+
+没有 `unlinkedAt` 的无引用条目（早期版本写入的数据）无法判断无引用时长，`unused` 策略不会清理它们，文本输出会单独列出，JSON 输出放在 `unknownUnlinkedAt` 中。需要清理这些条目时使用 `td clean --strategy unreferenced`。
 
 ### 交互流程
 
@@ -565,6 +576,89 @@ $ tanmi-dock clean
 [info] 扫描 Store...
 [ok] 没有需要清理的库
 ```
+
+#### 4. 单次指定天数
+
+```bash
+$ tanmi-dock clean --unused-days 14 --dry-run
+
+[info] 扫描 Store...
+
+[info] 无引用但尚未达到清理条件的库 (1 个):
+[hint]   - boost/e4f5g6h/macOS - 还剩 9 天
+
+[info] 无引用但缺少无引用时间记录的库 (1 个)，unused 策略不会清理:
+[hint]   - zlib/m0n1o2p/macOS
+[hint] 需要清理时可运行: td clean --strategy unreferenced
+
+╭─ 将清理 (unused (超过 14 天) 策略): ─╮
+  - oldlib/q3r4s5t (完整版本) (120.8 MB)
+
+[info] 预计释放: 120.8 MB
+
+[hint] 运行 tanmi-dock clean 执行清理
+```
+
+#### 5. JSON 输出
+
+```bash
+$ tanmi-dock clean --unused-days 14 --dry-run --json
+{
+  "command": "clean",
+  "dryRun": true,
+  "strategy": "unused",
+  "strategySource": "cli",
+  "unusedDays": 14,
+  "unusedDaysSource": "cli",
+  "staleProjects": 0,
+  "pending": [
+    {
+      "libName": "boost",
+      "commit": "e4f5g6h...",
+      "platform": "macOS",
+      "storeKey": "boost:e4f5g6h...:macOS",
+      "registeredBytes": 838860800,
+      "unlinkedAt": 1763337600000,
+      "daysLeft": 9
+    }
+  ],
+  "unknownUnlinkedAt": [
+    {
+      "libName": "zlib",
+      "commit": "m0n1o2p...",
+      "platform": "macOS",
+      "storeKey": "zlib:m0n1o2p...:macOS",
+      "registeredBytes": 52743372
+    }
+  ],
+  "status": "planned",
+  "plan": {
+    "id": "a1b2c3d4",
+    "reason": "unused",
+    "expectedRelease": { "bytes": 126667571, "quality": "exact", "basis": "recorded" },
+    "groups": [
+      {
+        "libName": "oldlib",
+        "commit": "q3r4s5t...",
+        "deleteKind": "commit",
+        "storeKeys": ["oldlib:q3r4s5t...:macOS", "oldlib:q3r4s5t...:_shared"],
+        "expectedRelease": { "bytes": 126667571, "quality": "exact", "basis": "recorded" }
+      }
+    ],
+    "warnings": []
+  },
+  "result": null
+}
+```
+
+字段说明：
+
+- `status`：`planned`（dry-run 计划）、`nothing-to-clean`（没有符合策略的目标，`plan` 为 `null`）、`no-safe-target`（目标都被安全检查排除，原因见 `plan.warnings`）、`completed` / `partial`（`--force` 执行结果，详情见 `result`）
+- `strategySource` / `unusedDaysSource`：`cli` 表示来自本次参数，`config` 表示来自配置文件；`unusedDays`、`pending`、`unknownUnlinkedAt` 只在 `unused` 策略下输出
+- `staleProjects`：dry-run 时为将清理的失效项目记录数，执行时为已清理数；执行时另有 `staleReferences`
+- `plan.groups[].deleteKind`：`commit` 整个版本、`platform` 单个平台、`shared` 共享目录、`registry-only` 仅登记记录
+- `result`：`status`、`released`、`succeeded[]`（含 `removedStoreKeys`）、`failed[]`（含 `message`）
+- 错误信息写入标准错误，退出码见[退出码](#退出码)；参数组合错误返回 `2`
 
 ---
 

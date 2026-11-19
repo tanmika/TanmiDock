@@ -76,6 +76,7 @@ td status
 | `td status` | 查看当前项目状态 |
 | `td projects` | 列出所有已链接项目 |
 | `td clean` | 清理无引用的库 |
+| `td clean --unused-days 14 --dry-run` | 单次按"无引用超过 14 天"预览清理，不修改配置（`--strategy` 可单次指定策略，`--json` 输出计划） |
 | `td cache prune` | 一次性清理所有可安全删除的缓存（失效项目与依赖登记、未登记内容、无引用的库、本地修改备份），`--dry-run` 预览，`--force` 跳过确认 |
 | `td calibrate` | 按 Store 实际状态校准空间登记 |
 | `td unlink` | 解除链接，恢复为目录 |
@@ -162,6 +163,8 @@ td config set <key> <value>  # 设置配置
 | `unused` | 清理超过 N 天未使用的库 |
 | `capacity` | 无引用库超过阈值时提示清理 |
 | `manual` | 不自动清理 |
+
+`td clean --strategy <名字>` 与 `td clean --unused-days <N>` 只对本次执行生效。`unused` 策略依据库变成无引用的时间（`unlinkedAt`）计时，没有该记录的旧数据不会被 `unused` 清理，详见 [CLI 文档](docs/CLI.md#clean---清理库)。
 
 ### 空间数据含义
 
