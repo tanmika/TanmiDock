@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-dev.15] - 2026-11-18
+
 ### Added
 
 - `td clean` 新增 `--strategy <名字>` 与 `--unused-days <N>`，本次执行使用指定策略或"无引用超过 N 天"阈值，不修改配置；`--unused-days` 隐含 `unused` 策略。可与 `--dry-run`、`--force` 组合。
