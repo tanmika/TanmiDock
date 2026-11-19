@@ -8,7 +8,11 @@ vi.mock('../../src/core/download/git-lightweight-downloader.js', () => git);
 vi.mock('../../src/core/download/codepac-client.js', () => client);
 vi.mock('../../src/core/download/downloaded-artifact-analyzer.js', () => analyzer);
 
-import { downloadDependency, DependencyDownloadError } from '../../src/core/download/dependency-download-service.js';
+import {
+  cleanupActiveDownloadTempDirs,
+  downloadDependency,
+  DependencyDownloadError,
+} from '../../src/core/download/dependency-download-service.js';
 import { ProcessExecutionError } from '../../src/core/download/process-runner.js';
 
 const request = () => ({
@@ -157,5 +161,33 @@ describe('dependency download service', () => {
       onTempDirCreated: () => { throw new Error('temp callback'); },
       onProgress: () => { throw new Error('progress callback'); },
     })).resolves.toMatchObject({ platformDirs: ['macOS'] });
+  });
+
+  it('收到退出信号时删除仍在下载的临时目录', async () => {
+    const fsModule = (await import('fs/promises')).default;
+    const pathModule = (await import('path')).default;
+    const osModule = (await import('os')).default;
+    const tempName = `tanmi-service-shutdown-${Date.now()}`;
+    git.generateTempDirName.mockReturnValueOnce(tempName);
+    const tempDir = pathModule.join(osModule.tmpdir(), tempName);
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    // 模拟下载进程仍在写入：主流程停在 git 阶段，入口在 process.exit 前执行清理。
+    git.tryDownloadWithGit.mockImplementationOnce(async (_options: unknown, _temp: string, libDir: string) => {
+      await fsModule.mkdir(libDir, { recursive: true });
+      await fsModule.writeFile(pathModule.join(libDir, 'partial.bin'), 'partial');
+      markStarted();
+      return new Promise<boolean>(() => undefined);
+    });
+
+    void downloadDependency(request());
+    await started;
+    await expect(fsModule.access(tempDir)).resolves.toBeUndefined();
+
+    const result = await cleanupActiveDownloadTempDirs();
+
+    expect(result.removed).toContain(tempDir);
+    expect(result.failed).toEqual([]);
+    await expect(fsModule.access(tempDir)).rejects.toThrow();
   });
 });

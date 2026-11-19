@@ -68,6 +68,32 @@ export class DependencyDownloadError extends Error {
   }
 }
 
+/**
+ * 本进程创建过的下载临时目录。正常流程由下载失败处理或导入后的清理删除；
+ * 进程收到 SIGINT/SIGTERM 时 process.exit 会跳过这些清理，由入口在退出前调用
+ * cleanupActiveDownloadTempDirs 删除，避免在系统临时目录残留半成品。
+ */
+const activeDownloadTempDirs = new Set<string>();
+
+/** 删除本进程创建的全部下载临时目录。调用方必须先终止外部下载进程。 */
+export async function cleanupActiveDownloadTempDirs(): Promise<{ removed: string[]; failed: string[] }> {
+  const removed: string[] = [];
+  const failed: string[] = [];
+  for (const tempDir of [...activeDownloadTempDirs]) {
+    const result = await removeDirectory(tempDir);
+    if (result.status === 'completed') {
+      activeDownloadTempDirs.delete(tempDir);
+      removed.push(tempDir);
+    } else {
+      failed.push(tempDir);
+    }
+  }
+  logger.debug(
+    `[download-service] 退出前临时目录清理: removed=${removed.length}, failed=${failed.join(',') || 'none'}`
+  );
+  return { removed, failed };
+}
+
 function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
 function canFallbackAfterGitFailure(error: unknown): boolean {
@@ -98,6 +124,7 @@ async function removeDirectory(tempDir: string): Promise<DownloadFailureCleanup>
 export async function downloadDependency(options: DependencyDownloadOptions): Promise<DependencyDownloadResult> {
   options = normalizeRepositoryMetadata(options, `download:${options.libName}@${options.commit}`);
   const tempDir = path.join(os.tmpdir(), generateTempDirName());
+  activeDownloadTempDirs.add(tempDir);
   const libDir = path.join(tempDir, options.libName);
   const configPath = path.join(tempDir, 'codepac-dep.json');
   const behavior = {

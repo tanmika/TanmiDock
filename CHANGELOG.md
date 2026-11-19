@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- CLI 文档的信号处理说明与实际行为不符：中断时不会就地回滚，而是由下一次写命令按事务日志恢复；全局锁过期时间为 30 秒。
+- `td link` 等命令收到 SIGINT/SIGTERM（终端 Ctrl+C 或其他工具取消）退出时，删除本进程留在系统临时目录中的下载半成品（`tanmi-dock-<时间>-<随机>`）；此前这些目录不会被任何流程清理。项目事务与 Store 导入仍由日志在下一次写命令中恢复。
+
 ## [1.1.0-dev.14] - 2026-11-18
 
 ### Added
