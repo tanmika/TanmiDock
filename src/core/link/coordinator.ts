@@ -38,6 +38,7 @@ import type { SelectOptionalConfigsOptions } from '../../utils/prompt.js';
 import { CommandFailure, EXIT_CODES } from '../../utils/exit-codes.js';
 import { createSafeResultLogger } from '../../utils/result-logger.js';
 import { LinkPlanningService } from './planning-service.js';
+import { resolveLinkOnlySelection } from './only-selection.js';
 import { LinkProjectCoordinator } from './project-coordinator.js';
 import { recoverCancelledLink, type LinkCancellationRecoveryResult } from './cancellation-coordinator.js';
 import { LinkLayoutConversionCoordinator } from './layout-conversion-coordinator.js';
@@ -94,6 +95,8 @@ export interface LinkCoordinatorOptions {
   hard?: string[];
   /** 有本地修改时备份后覆盖。 */
   force?: boolean;
+  /** 只处理这些直接声明的库（含其目录内的嵌套依赖）；其他依赖与登记保持不变。 */
+  only?: string[];
 }
 
 export type LinkCoordinatorPresentationEvent =
@@ -566,6 +569,15 @@ export class LinkCoordinator {
           message: blockingTrackerConflicts.map((item) => item.message).join('; '),
         });
       }
+      const onlySelection = resolveLinkOnlySelection(options.only, preflight.nodes);
+      if (onlySelection) {
+        debug(
+          `[link-coordinator] --only 选择完成: requestId=${request.requestId}, ` +
+            `project=${root.normalizedPath}, libs=${[...onlySelection.libs].join(',')}, ` +
+            `roots=${onlySelection.roots.map((item) => `${item.scope ?? 'main'}:${item.linkedPath}`).join(',')}, ` +
+            `existingProject=${existingProject ? 'found' : 'none'}, action=link-selected-only`
+        );
+      }
 
       reportStage('prepare-project-registration', 'normalize-project-registration');
       const replacements = this.prepareProjectRegistration(
@@ -633,6 +645,7 @@ export class LinkCoordinator {
         scope,
         skipActions: options.skipAction ?? [],
         generalLayoutPolicy,
+        onlyLibs: onlySelection?.libs,
         generalLayoutConversions: generalQueue,
         platformLayoutConversions: platformQueue,
         dependencyRequests,
@@ -772,8 +785,21 @@ export class LinkCoordinator {
               ? selectedSubmodules.map((item) => item.relativePath)
               : undefined,
             submoduleOptionalConfigs: buildSubmoduleOptionalConfigState(selectedSubmodules),
+            // --only 不改变项目级选择：平台取并集，可选配置与 submodule 记忆保持原值。
+            ...(onlySelection && existingProject
+              ? {
+                  platforms: [...new Set([
+                    ...existingProject.platforms,
+                    ...scopeResult.mainResult.finalLinkPlatforms,
+                  ])],
+                  optionalConfigs: existingProject.optionalConfigs,
+                  submodules: existingProject.submodules,
+                  submoduleOptionalConfigs: existingProject.submoduleOptionalConfigs,
+                }
+              : {}),
           },
           existingProject,
+          onlySelection,
           replacements,
           scopes: [
             scopeReferences('主项目', scopeResult.mainResult),

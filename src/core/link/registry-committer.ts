@@ -12,6 +12,7 @@ import {
   LinkLayoutConversionCoordinator,
   type LinkLayoutConversionResult,
 } from './layout-conversion-coordinator.js';
+import { isWithinLinkOnlySelection, type LinkOnlySelection } from './only-selection.js';
 
 const logResultSafely = createSafeResultLogger('registry');
 
@@ -33,6 +34,8 @@ export interface LinkRegistryCommitRequest {
   projectHash: string;
   project: Omit<ProjectInfo, 'dependencies' | 'implicitStoreReferences'>;
   existingProject?: ProjectInfo;
+  /** `--only` 选择；选中库目录之外的已登记依赖原样保留，不重新核对磁盘。 */
+  onlySelection?: LinkOnlySelection;
   replacements: LinkRegistryReplacement[];
   scopes: LinkRegistryScopeReferences[];
   storePath: string;
@@ -209,6 +212,25 @@ async function retainHistoricalDependencies(
   const retained: DependencyRef[] = [];
   for (const dependencies of groups.values()) {
     const template = dependencies[0];
+    if (
+      request.onlySelection &&
+      !isWithinLinkOnlySelection(request.onlySelection, template) &&
+      dependencies.every((dependency) =>
+        request.registry.getStore(
+          request.registry.getStoreKey(dependency.libName, dependency.commit, dependency.platform)
+        )
+      )
+    ) {
+      // --only 没有处理这些依赖，登记原样保留；Store 条目缺失的仍按常规核对处理。
+      retained.push(...dependencies.map((dependency) => structuredClone(dependency)));
+      debug(
+        `[link-registry] 历史依赖核对跳过: requestId=${request.requestId}, ` +
+          `lib=${template.libName}, commit=${template.commit}, linkedPath=${template.linkedPath}, ` +
+          `classification=outside-only-selection, platforms=${dependencies.map((item) => item.platform).join(',')}, ` +
+          'action=retain-unchanged'
+      );
+      continue;
+    }
     const localPath = path.resolve(request.project.path, template.linkedPath);
     const storeCommitPath = path.join(request.storePath, template.libName, template.commit);
     const isGeneral =

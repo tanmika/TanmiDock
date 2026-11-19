@@ -147,6 +147,24 @@ tanmi-dock link [path] [options]
 | `--dry-run` | 只显示将要执行的操作 |
 | `--config <names...>` | 指定一个或多个可选配置名称，例如 `inner` |
 | `--no-submodules` | 不检测 git submodule 依赖 |
+| `--only <libs...>` | 只检查、下载、链接指定的库及其嵌套依赖，库名可多选或逗号分隔；其他库保持不变 |
+
+### 只处理指定库（--only）
+
+`--only` 只处理配置中直接声明的库（主项目、可选配置和 submodule 中的 `repos`）：
+
+```bash
+td link --only libPixCook
+td link -y -p ios android --only libA,libB
+```
+
+- 只对选中的库做分类、下载、链接；其他库不检查、不下载，项目中的链接与本地内容不动。
+- 选中库的嵌套依赖一并处理：配置目录位于选中库目录内的 action（如 `codepac install ... --configdir libPixPie`）会展开并链接，其他 action 跳过。嵌套依赖不能单独指定，指定时报错并提示其父库。
+- 登记表增量更新：选中库及其目录内的依赖按本次结果更新（版本变化时旧版本的 `usedBy` 去掉该项目并记录 `unlinkedAt`）；其他依赖条目和引用原样保留，不重新核对磁盘；项目的平台列表取原值与本次平台的并集，可选配置与 submodule 选择保持原值。
+- 不更新项目 `.cache` 中的 CodePac 配置快照（快照描述整份配置），下次完整 `td link` 时同步。
+- 指定的库不在依赖声明中时以退出码 `2` 报错并列出可选库名。
+- 可与 `--dry-run`、`--soft`/`--hard`、`--force`、`--no-download`、`-p`、`--config` 组合；`--soft all` 等布局参数只作用于本次处理的库。
+- `--only` 接收多个值，项目路径请写在选项之前（`td link ~/proj --only libA`）或使用逗号分隔，避免路径被当作库名。
 
 ### 可选配置
 

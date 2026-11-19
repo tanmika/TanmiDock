@@ -10,7 +10,7 @@ import {
   resolveSparseConfig,
   getBaseKeyForCodepac,
 } from '../platform.js';
-import type { OptionalConfigInfo } from '../parser.js';
+import { buildActionExecutionPlan, type OptionalConfigInfo } from '../parser.js';
 import {
   DependencyRequestTracker,
   type DependencyScopeAction,
@@ -128,6 +128,11 @@ export interface LinkScopeRequest {
   skipActions?: string[];
   /** 本次命令的 General 布局策略（--soft/--hard/--force）；省略时保持已有形态。 */
   generalLayoutPolicy?: GeneralLayoutPolicy;
+  /**
+   * `--only` 选中的顶层库名。设置后本 scope 只处理这些库及其目录内 action 展开的嵌套依赖，
+   * 其他库与 scope 级 CodePac 缓存快照保持不变。
+   */
+  onlyLibs?: ReadonlySet<string>;
   generalLayoutConversions: GeneralLayoutConversionQueue;
   platformLayoutConversions: PlatformLayoutConversionQueue;
   dependencyRequests: DependencyRequestTracker;
@@ -895,6 +900,46 @@ export function resolveUnavailablePlatforms(
   };
 }
 
+// ============ --only 范围筛选 ============
+
+/**
+ * 只保留选中的顶层库，以及配置目录位于这些库目录内的 action（即这些库自身的嵌套依赖）。
+ * 无法解析的 action 不属于任何选中库，按跳过处理，完整 link 时仍由原流程报告。
+ */
+export function selectOnlyLibraries(
+  onlyLibs: ReadonlySet<string>,
+  configPath: string,
+  dependencies: ParsedDependency[],
+  actions: DependencyScopeAction[]
+): { dependencies: ParsedDependency[]; actions: DependencyScopeAction[]; skippedActions: string[] } {
+  const selected = dependencies.filter((dependency) => onlyLibs.has(dependency.libName));
+  const thirdPartyDir = path.dirname(configPath);
+  const selectedRoots = selected.map((dependency) => path.join(thirdPartyDir, dependency.libName));
+  const keptActions: DependencyScopeAction[] = [];
+  const skippedActions: string[] = [];
+  for (const candidate of actions) {
+    let nestedConfigDir: string | null = null;
+    try {
+      nestedConfigDir = path.dirname(
+        buildActionExecutionPlan(candidate.action, {
+          parentConfigPath: candidate.parentConfigPath,
+          parentTargetDir: candidate.parentTargetDir,
+        })
+          .nestedConfigPath
+      );
+    } catch {
+      nestedConfigDir = null;
+    }
+    const owned = nestedConfigDir !== null && selectedRoots.some((root) => {
+      const relative = path.relative(root, nestedConfigDir!);
+      return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+    });
+    if (owned) keptActions.push(candidate);
+    else skippedActions.push(candidate.action.name ?? candidate.action.command);
+  }
+  return { dependencies: selected, actions: keptActions, skippedActions };
+}
+
 // ============ SubmoduleConfig 扩展（带选择的可选配置） ============
 
 
@@ -1068,6 +1113,24 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
     configVars = scopeResult.vars;
     selectedActions = scopeResult.actions;
     cacheConfigPaths = scopeResult.configPaths;
+    if (params.onlyLibs) {
+      const selection = selectOnlyLibraries(
+        params.onlyLibs,
+        configPath,
+        dependencies,
+        selectedActions
+      );
+      debug(
+        `[link] --only 范围筛选: project=${projectRoot}, scope=${scopeName}, ` +
+          `only=${[...params.onlyLibs].join(',')}, dependencies=${dependencies.length}->${selection.dependencies.length}, ` +
+          `actions=${selectedActions.length}->${selection.actions.length}, ` +
+          `skippedActions=${selection.skippedActions.join(',') || 'none'}, cacheSync=skipped`
+      );
+      dependencies = selection.dependencies;
+      selectedActions = selection.actions;
+      // 缓存快照描述整份配置；只处理部分库时写入会让未处理的库显示为已同步。
+      cacheConfigPaths = [];
+    }
     for (const optionalConfig of optionalConfigs ?? []) {
       const count = scopeResult.nodes.filter(
         (node) => node.configPath === optionalConfig.path

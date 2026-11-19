@@ -73,6 +73,7 @@ td status
 | `td link` | 链接项目依赖 |
 | `td link -p mac ios` | 指定平台链接 |
 | `td link --config inner` | 使用可选配置 `codepac-dep-inner.json` |
+| `td link --only libA,libB` | 只检查、下载、链接指定的库（含其嵌套依赖），其他库与登记保持不变 |
 | `td status` | 查看当前项目状态 |
 | `td projects` | 列出所有已链接项目 |
 | `td clean` | 清理无引用的库 |

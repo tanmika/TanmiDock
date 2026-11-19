@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `td clean` 新增 `--strategy <名字>` 与 `--unused-days <N>`，本次执行使用指定策略或"无引用超过 N 天"阈值，不修改配置；`--unused-days` 隐含 `unused` 策略。可与 `--dry-run`、`--force` 组合。
 - `td clean` 新增 `--json`（需配合 `--dry-run` 或 `--force`），输出清理计划、尚未到期的条目、缺少无引用时间记录的条目及执行结果，供脚本和其他工具读取。
+- `td link` 新增 `--only <库...>`：只检查、下载、链接指定的库及其目录内的嵌套依赖，其他库的链接、本地内容和登记保持不变，登记表按增量更新；指定的库不在依赖声明中时报错并列出可选库名。可与 `--dry-run`、`--soft`/`--hard`、`--force`、`--no-download`、`-p`、`--config` 组合。
 - `td unlink` 新增 `--release`：只删除项目中指向 Store 的链接、平台库目录和与 Store 一致的 General 受管副本，注销该项目的引用并为变成无引用的库记录 `unlinkedAt`，不复制任何内容；之后执行 `td link` 可重新链接。含本地修改或非 td 管理内容的依赖整体保留并报告，项目登记只保留这些依赖。支持 `--dry-run` 与 `--json`。
 
 ### Fixed
