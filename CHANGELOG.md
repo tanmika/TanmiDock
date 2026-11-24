@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-dev.18] - 2026-11-23
+
 ### Fixed
 
 - `td link --only`：改了配置里某个库的版本后只链接这个库，库已经链接到新版本，但项目 `.cache` 中的 CodePac 配置快照一直是旧内容，项目的依赖校验（如 CMake configure 时运行的 `checkValid.js`）报"请重新安装依赖"，必须再执行一次完整的 `td link`。现在选中的库处理完后，会只读核对其余依赖（含未选中库的嵌套依赖和嵌套配置快照）是否都已按声明的版本链接：都已同步时更新快照；有未同步的保持旧快照，并列出这些依赖、提示执行完整的 `td link`。请求的平台全部已知不可用的库（完整 `td link` 同样会跳过）不算未同步。核对不修改未选中的库；快照本来就与配置一致时不核对。不带 `--only` 的 `td link` 行为不变。
