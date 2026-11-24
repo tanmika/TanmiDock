@@ -1969,6 +1969,65 @@ describe('TC-017: link 命令测试', () => {
       ).toMatchObject(parentIntegrityBefore);
     });
 
+    it('嵌套 action 覆盖顶层依赖同一目录的版本后只核对并登记最终版本', async () => {
+      env = await createTestEnv();
+      process.env.TANMI_DOCK_HOME = env.homeDir;
+      const libName = 'libOverriddenByAction';
+      const topCommit = 'overridetop1234567890123456789012345678';
+      const finalCommit = 'overridefinal12345678901234567890123456';
+      const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+      await createMockStoreDataV2(env, { libName, commit: topCommit, platforms: ['macOS'] });
+      await createMockStoreDataV2(env, { libName, commit: finalCommit, platforms: ['macOS'] });
+
+      const repo = (commit: string) => ({
+        url: `https://github.com/test/${libName}.git`,
+        commit,
+        branch: 'main',
+        dir: libName,
+      });
+      await fs.mkdir(path.join(thirdPartyDir, 'nested'), { recursive: true });
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'nested', 'codepac-dep.json'),
+        JSON.stringify({ version: '1.0.0', vars: {}, repos: { common: [repo(finalCommit)] } }),
+        'utf-8'
+      );
+      await fs.writeFile(
+        path.join(thirdPartyDir, 'codepac-dep.json'),
+        JSON.stringify({
+          version: '1.0.0',
+          vars: {},
+          repos: { common: [repo(topCommit)] },
+          actions: {
+            common: [
+              {
+                name: 'overrideByNested',
+                command: `codepac install ${libName} --configdir nested --targetdir .`,
+              },
+            ],
+          },
+        }),
+        'utf-8'
+      );
+
+      await runCommand(
+        'link',
+        { platform: ['macOS'], yes: true, download: false },
+        env,
+        env.projectDir
+      );
+
+      await verifySymlink(
+        path.join(thirdPartyDir, libName, 'macOS'),
+        path.join(env.storeDir, libName, finalCommit, 'macOS')
+      );
+      const registry = await loadRegistry(env);
+      const linkedCommits = Object.values(registry.projects)
+        .flatMap((project) => project.dependencies)
+        .filter((dependency) => dependency.libName === libName)
+        .map((dependency) => dependency.commit);
+      expect(linkedCommits).toEqual([finalCommit]);
+    });
+
     it('should preserve copied shared folders when sharedSymlinkFolders is disabled', async () => {
       env = await createTestEnv();
       process.env.TANMI_DOCK_HOME = env.homeDir;

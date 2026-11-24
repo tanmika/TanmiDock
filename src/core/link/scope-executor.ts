@@ -3075,6 +3075,19 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
         continue;
       }
 
+      // 同一项目目录被后续 action 覆盖后，旧版本已不在该目录，
+      // 不能再核对或登记，否则会用旧提交的 Store 路径校验新版本的链接。
+      const finalCommit = dependencyRequests.getFinalCommit(item.localPath);
+      if (finalCommit !== undefined && finalCommit !== item.dependency.commit) {
+        debug(
+          `[link-registry] 跳过已被覆盖的依赖: lib=${item.dependency.libName}, ` +
+            `overriddenCommit=${item.dependency.commit}, finalCommit=${finalCommit}, ` +
+            `local=${item.localPath}, scope=${scope ?? 'main'}, ` +
+            'action=skip-verification-and-registration'
+        );
+        continue;
+      }
+
       const storeCommitPath = path.join(
         storePath,
         item.dependency.libName,

@@ -363,6 +363,16 @@ export class DependencyRequestTracker {
     };
   }
 
+  /**
+   * 查询项目目录按 CodePac action 顺序最终生效的提交。
+   *
+   * @param targetPath 依赖在项目中的绝对目录（targetDir 与库名拼接结果）
+   * @returns 最终生效的提交；该目录从未登记时返回 undefined
+   */
+  getFinalCommit(targetPath: string): string | undefined {
+    return this.targetRequests.get(path.resolve(targetPath))?.dependency.commit;
+  }
+
   registerAll(nodes: ProjectDependencyNode[]): DependencyDiagnostic[] {
     return nodes
       .map((node) => this.register(node))
