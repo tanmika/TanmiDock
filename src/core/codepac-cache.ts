@@ -65,6 +65,31 @@ async function filesEqual(leftPath: string, rightPath: string): Promise<boolean>
 }
 
 /**
+ * 配置在 `.cache` 中的快照是否已与配置逐字节一致。
+ *
+ * 只读判断：快照缺失、不是普通文件或无法读取时都按"未同步"返回 false。
+ */
+export async function isCodepacCacheCurrent(configPath: string): Promise<boolean> {
+  const resolvedConfigPath = path.resolve(configPath);
+  const cachePath = path.join(
+    path.dirname(resolvedConfigPath),
+    '.cache',
+    path.basename(resolvedConfigPath)
+  );
+  try {
+    const stat = await fs.lstat(cachePath);
+    if (!stat.isFile()) return false;
+    return await filesEqual(resolvedConfigPath, cachePath);
+  } catch (err) {
+    debug(
+      `[link-cache] 快照状态读取失败，按未同步处理: config=${resolvedConfigPath}, cache=${cachePath}, ` +
+        `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}`
+    );
+    return false;
+  }
+}
+
+/**
  * 将 CodePac 配置同步到项目 `.cache`。
  *
  * 目录级 Store 链接先转换为事务管理的项目副本；文件替换同样记录到事务，

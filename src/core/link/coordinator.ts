@@ -38,7 +38,7 @@ import type { SelectOptionalConfigsOptions } from '../../utils/prompt.js';
 import { CommandFailure, EXIT_CODES } from '../../utils/exit-codes.js';
 import { createSafeResultLogger } from '../../utils/result-logger.js';
 import { LinkPlanningService } from './planning-service.js';
-import { resolveLinkOnlySelection } from './only-selection.js';
+import { resolveLinkOnlyRemainder, resolveLinkOnlySelection } from './only-selection.js';
 import { LinkProjectCoordinator } from './project-coordinator.js';
 import { recoverCancelledLink, type LinkCancellationRecoveryResult } from './cancellation-coordinator.js';
 import { LinkLayoutConversionCoordinator } from './layout-conversion-coordinator.js';
@@ -578,6 +578,15 @@ export class LinkCoordinator {
             `existingProject=${existingProject ? 'found' : 'none'}, action=link-selected-only`
         );
       }
+      // --only 结束时用它核对未处理的依赖，全部已同步才更新 .cache 配置快照。
+      const onlyRemainder = onlySelection
+        ? resolveLinkOnlyRemainder(onlySelection, {
+            projectRoot: root.normalizedPath,
+            nodes: preflight.nodes,
+            diagnostics: preflight.deferredDiagnostics,
+            registered: existingProject?.dependencies ?? [],
+          })
+        : undefined;
 
       reportStage('prepare-project-registration', 'normalize-project-registration');
       const replacements = this.prepareProjectRegistration(
@@ -646,6 +655,7 @@ export class LinkCoordinator {
         skipActions: options.skipAction ?? [],
         generalLayoutPolicy,
         onlyLibs: onlySelection?.libs,
+        onlyRemainder,
         generalLayoutConversions: generalQueue,
         platformLayoutConversions: platformQueue,
         dependencyRequests,

@@ -92,7 +92,9 @@ General 依赖形态:
 
 --only:
   只接受配置中直接声明的库名；嵌套依赖随所在父库一起处理，不能单独指定。
-  其他库的链接、本地内容与登记保持不变，项目 .cache 中的 CodePac 配置快照不更新`
+  其他库的链接、本地内容与登记保持不变。
+  项目 .cache 中的 CodePac 配置快照只在其余依赖也都已按声明链接时更新；
+  否则保持旧快照并提示执行完整的 td link`
     )
     .action(async (projectPath: string, options) => {
       try {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { syncCodepacCache } from '../../src/core/codepac-cache.js';
+import { isCodepacCacheCurrent, syncCodepacCache } from '../../src/core/codepac-cache.js';
 import { Transaction } from '../../src/core/transaction.js';
 import { getDirectoryIntegrity } from '../../src/utils/fs-utils.js';
 
@@ -275,5 +275,26 @@ describe('CodePac cache synchronization', () => {
 
     expect(result.status).toBe('unchanged');
     await tx.commit();
+  });
+
+  it('reports whether the cache snapshot already matches the config without writing', async () => {
+    const cacheDir = path.join(path.dirname(configPath), '.cache');
+    const cachePath = path.join(cacheDir, 'codepac-dep.json');
+
+    await expect(isCodepacCacheCurrent(configPath)).resolves.toBe(false);
+    await expect(fs.access(cacheDir)).rejects.toThrow();
+
+    await fs.mkdir(cacheDir, { recursive: true });
+    await fs.writeFile(cachePath, '{"version":"old"}', 'utf-8');
+    await expect(isCodepacCacheCurrent(configPath)).resolves.toBe(false);
+    await expect(fs.readFile(cachePath, 'utf-8')).resolves.toBe('{"version":"old"}');
+
+    await fs.copyFile(configPath, cachePath);
+    await expect(isCodepacCacheCurrent(configPath)).resolves.toBe(true);
+
+    // 快照是指向配置的链接时，完整 link 仍会把它换成实体文件，因此不算已同步。
+    await fs.rm(cachePath);
+    await fs.symlink(configPath, cachePath);
+    await expect(isCodepacCacheCurrent(configPath)).resolves.toBe(false);
   });
 });

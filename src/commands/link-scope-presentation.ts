@@ -9,6 +9,7 @@ import {
 } from '../utils/logger.js';
 import { formatVersionedError } from '../utils/app-version.js';
 import type {
+  LinkOnlyUnsyncedReason,
   LinkScopeParallelProgress,
   LinkScopePresentation,
   LinkScopePresentationEvent,
@@ -35,6 +36,17 @@ function output(level: Level, text: string, manager?: LinkScopeParallelProgress)
   const writers = { info, success, hint, warn, error };
   writers[level](text);
 }
+
+const ONLY_CACHE_UNSYNCED_DISPLAY_LIMIT = 5;
+
+const ONLY_CACHE_UNSYNCED_REASONS: Record<LinkOnlyUnsyncedReason, string> = {
+  'selected-not-linked': '本次未链接成功',
+  'remainder-unknown': '无法核对',
+  'declaration-error': '依赖声明解析出错',
+  'not-registered': '未登记声明的版本',
+  'not-linked': '未链接到声明的版本',
+  'nested-cache-stale': '嵌套配置快照未同步',
+};
 
 function formatStats(
   event: Extract<LinkScopePresentationEvent, { kind: 'dry-run'; action: 'summary' }>
@@ -126,6 +138,26 @@ function renderScope(
     case 'nested-actions-found':
       output('info', `发现 ${event.dependencyCount} 个嵌套依赖配置`, manager);
       return;
+    case 'only-cache-refreshed':
+      output(
+        'info',
+        `其余依赖均已按声明同步，已更新 .cache 配置快照: ${event.configPaths.join(', ')}`,
+        manager
+      );
+      return;
+    case 'only-cache-skipped': {
+      const shown = event.unsynced
+        .slice(0, ONLY_CACHE_UNSYNCED_DISPLAY_LIMIT)
+        .map((item) => `${item.name}（${ONLY_CACHE_UNSYNCED_REASONS[item.reason]}）`);
+      const more = event.unsynced.length > shown.length ? ' 等' : '';
+      output(
+        'warn',
+        `.cache 配置快照未更新: ${event.unsynced.length} 项依赖未按声明同步 - ${shown.join('、')}${more}。` +
+          '依赖校验（如 checkValid.js）仍会提示重新安装依赖，请执行完整的 td link',
+        manager
+      );
+      return;
+    }
     case 'section-break':
       if (manager) manager.log('----------------------------------------');
       else separator();
