@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `td reset`：父库（如 libPixPie）的 `dependencies` 中装有嵌套依赖时，reset 只删除嵌套依赖目录里的平台链接，留下从 Store 复制的共享文件，同时没有清除其他项目里父库登记的同一版本引用，最后删除 Store 时报"目标仍被项目引用"并结束。此时项目链接和依赖登记已被删除、Store 却保留，之后 `td link` 把残留目录当成用户内容，报"项目共享内容刷新后状态异常 … 共享项内容不匹配: dependencies"；再次 reset 也一直报同样的错误。现在只剩 td 链接和 Store 共享副本的嵌套依赖目录整体删除，覆盖该路径的父库引用一并清除；旧版 reset 留下的残留目录和孤立引用，重新执行 `td reset` 即可自动清理并完成。Store 仍被其他项目引用时，reset 在修改任何项目之前停止，不再留下半完成状态。
+
 ## [1.1.0-dev.18] - 2026-11-23
 
 ### Fixed

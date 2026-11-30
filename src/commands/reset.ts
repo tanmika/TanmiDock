@@ -118,7 +118,9 @@ function presentResetEvent(event: ResetPresentationEvent): void {
       info(
         event.kind === 'general-copy'
           ? `清理 General 项目副本: ${shrinkHome(event.localPath)}`
-          : `清理项目链接: ${shrinkHome(event.localPath)}`
+          : event.kind === 'platform-container'
+            ? `清理项目平台目录: ${shrinkHome(event.localPath)}`
+            : `清理项目链接: ${shrinkHome(event.localPath)}`
       );
       return;
     case 'cancelled':

@@ -581,7 +581,7 @@ describe('tc025 reset command', () => {
     expect(await fs.readdir(path.join(env.homeDir, 'space-cleanups'))).toEqual([]);
   });
 
-  it('should preserve Store content that remains implicitly referenced after project reset', async () => {
+  it('should stop before any project change when an unrelated owner still implicitly references the target', async () => {
     const env = await createTestEnv();
     cleanups.push(env.cleanup);
     const libName = 'libResetImplicitReference';
@@ -611,15 +611,142 @@ describe('tc025 reset command', () => {
     ).catch((err: unknown) => err);
 
     expect(failure).toMatchObject({ exitCode: EXIT_CODES.IOERR });
+    expect((failure as Error).message).toContain('未修改项目');
     const registryAfter = await loadRegistry(env);
-    expect(registryAfter.projects[projectHash]?.dependencies).toEqual([]);
+    expect(registryAfter.projects[projectHash]?.dependencies).toEqual(
+      registry.projects[projectHash].dependencies
+    );
     expect(registryAfter.projects[projectHash]?.implicitStoreReferences).toEqual(
       registry.projects[projectHash].implicitStoreReferences
     );
     expect(registryAfter.stores[storeKey]).toBeDefined();
     await expect(fs.access(setup.storePath)).resolves.toBeUndefined();
-    await expect(fs.lstat(setup.localPaths[0])).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.readlink(setup.localPaths[0])).resolves.toBe(setup.storePath);
     expect(await fs.readdir(path.join(env.homeDir, 'space-cleanups')).catch(() => [])).toEqual([]);
+  });
+
+  it('should finish a reset left half-done by an older version: leftover copies and orphaned implicit reference', async () => {
+    const env = await createTestEnv();
+    cleanups.push(env.cleanup);
+    const libName = 'libResetResidual';
+    const commit = 'resetresidual12345678901234567890123456';
+    await createMockStoreDataV2(env, { libName, commit, platforms: ['macOS'] });
+    const storeCommitPath = path.join(env.storeDir, libName, commit);
+    const thirdPartyDir = path.join(env.projectDir, '3rdparty');
+    const ownerDependencies = path.join(thirdPartyDir, 'libResidualOwner', 'dependencies');
+    const localPath = path.join(ownerDependencies, libName);
+    await fs.mkdir(localPath, { recursive: true });
+    await fs.writeFile(
+      path.join(thirdPartyDir, 'codepac-dep.json'),
+      JSON.stringify({
+        version: '1.0.0',
+        repos: {},
+        actions: { common: [{ command: 'codepac install --configdir libResidualOwner/dependencies' }] },
+      }, null, 2),
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(ownerDependencies, 'codepac-dep.json'),
+      JSON.stringify({
+        version: '1.0.0',
+        repos: {
+          common: [{ url: `https://github.com/test/${libName}.git`, commit, branch: 'main', dir: libName }],
+        },
+      }, null, 2),
+      'utf-8'
+    );
+    // 旧版 reset 只删了平台链接，留下与 Store 一致的共享副本，并且已删除依赖登记。
+    for (const name of await fs.readdir(path.join(storeCommitPath, '_shared'))) {
+      await fs.copyFile(path.join(storeCommitPath, '_shared', name), path.join(localPath, name));
+    }
+    const projectHash = hashPath(env.projectDir);
+    const storeKey = `${libName}:${commit}:macOS`;
+    const registry = await loadRegistry(env);
+    registry.projects[projectHash] = {
+      path: env.projectDir,
+      configPath: path.join('3rdparty', 'codepac-dep.json'),
+      lastLinked: new Date().toISOString(),
+      platforms: ['macOS'],
+      dependencies: [],
+      implicitStoreReferences: [
+        {
+          owner: {
+            libName: 'libResidualOwner',
+            commit: 'residualowner123456789012345678901234',
+            linkedPath: path.join('3rdparty', 'libResidualOwner'),
+          },
+          storeKeys: [storeKey],
+        },
+      ],
+    };
+    registerCurrentStoreReferences(registry, libName, commit, [projectHash]);
+    await saveRegistry(env, registry);
+    resetRegistry();
+
+    await runCommand('reset', { libName, yes: true }, env, env.projectDir);
+
+    await expect(fs.lstat(localPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.access(path.join(ownerDependencies, 'codepac-dep.json'))).resolves.toBeUndefined();
+    await verifyDirectoryDeleted(storeCommitPath);
+    const registryAfter = await loadRegistry(env);
+    expect(registryAfter.projects[projectHash]?.implicitStoreReferences).toBeUndefined();
+    expect(registryAfter.stores[storeKey]).toBeUndefined();
+  });
+
+  it('should reset a nested platform container and drop the owner implicit reference covering it', async () => {
+    const env = await createTestEnv();
+    cleanups.push(env.cleanup);
+    const libName = 'libResetNestedContainer';
+    const commit = 'resetnestedcontainer1234567890123456789';
+    await createMockStoreDataV2(env, { libName, commit, platforms: ['macOS'] });
+    const storeCommitPath = path.join(env.storeDir, libName, commit);
+    const projectHash = hashPath(env.projectDir);
+    const ownerPath = path.join(env.projectDir, '3rdparty', 'libNestedOwner');
+    const localPath = path.join(ownerPath, 'dependencies', libName);
+    await fs.mkdir(localPath, { recursive: true });
+    await fs.writeFile(path.join(ownerPath, 'owner.cmake'), 'owner file', 'utf-8');
+    for (const name of await fs.readdir(path.join(storeCommitPath, '_shared'))) {
+      await fs.copyFile(path.join(storeCommitPath, '_shared', name), path.join(localPath, name));
+    }
+    await fs.symlink(path.join(storeCommitPath, 'macOS'), path.join(localPath, 'macOS'));
+    const storeKey = `${libName}:${commit}:macOS`;
+    const unrelatedKey = 'libOtherNested:othernested12345678901234567890123:macOS';
+    const owner = {
+      libName: 'libNestedOwner',
+      commit: 'nestedowner12345678901234567890123456',
+      linkedPath: path.join('3rdparty', 'libNestedOwner'),
+    };
+    const registry = await loadRegistry(env);
+    registry.projects[projectHash] = {
+      path: env.projectDir,
+      configPath: 'codepac-dep.json',
+      lastLinked: new Date().toISOString(),
+      platforms: ['macOS'],
+      dependencies: [
+        {
+          libName,
+          commit,
+          platform: 'macOS',
+          linkedPath: path.join('3rdparty', 'libNestedOwner', 'dependencies', libName),
+        },
+      ],
+      implicitStoreReferences: [{ owner, storeKeys: [storeKey, unrelatedKey] }],
+    };
+    registerCurrentStoreReferences(registry, libName, commit, [projectHash]);
+    await saveRegistry(env, registry);
+    resetRegistry();
+
+    await runCommand('reset', { libName, commit, yes: true }, env, env.tempDir);
+
+    await expect(fs.lstat(localPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.readFile(path.join(ownerPath, 'owner.cmake'), 'utf-8')).resolves.toBe('owner file');
+    await expect(fs.access(storeCommitPath)).rejects.toThrow();
+    const registryAfter = await loadRegistry(env);
+    expect(registryAfter.projects[projectHash]?.dependencies).toEqual([]);
+    expect(registryAfter.projects[projectHash]?.implicitStoreReferences).toEqual([
+      { owner, storeKeys: [unrelatedKey] },
+    ]);
+    expect(registryAfter.stores[storeKey]).toBeUndefined();
   });
 
   it('should report a returned partial cleanup as finished but incomplete', async () => {
