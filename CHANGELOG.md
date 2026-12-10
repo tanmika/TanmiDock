@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.1.0-beta12] - 2026-12-09
+## [1.1.0] - 2026-12-10
 
-包含 1.1.0-dev.12 至 1.1.0-dev.19 的全部改动，详见下方各版本记录。
+正式版，包含 1.1.0-beta 至 1.1.0-beta11 与 1.1.0-dev.12 至 1.1.0-dev.19 的全部改动，详见下方各版本记录。
 
 ### Fixed
 
