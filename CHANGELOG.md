@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0-beta12] - 2026-12-09
+
+### Fixed
+
+- 嵌套 action 把顶层依赖所在目录改为其他版本后，登记阶段只核对并登记最终生效的版本，修复用已被覆盖的版本校验链接而报"无法确认项目真实平台"并整体回滚的问题。
+- 依赖覆盖提示按 CodePac action 的实际执行顺序给出"被覆盖版本 → 最终版本"，修复事务前已登记完整依赖图后，顶层依赖重复登记导致提示方向相反的问题。
+
 ## [1.1.0-beta11] - 2026-11-02
 
 ### Added
