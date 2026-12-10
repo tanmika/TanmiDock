@@ -23,6 +23,43 @@ function repo(dir: string, commit: string = `${dir}-commit`): RepoConfig {
 }
 
 describe('project dependency graph', () => {
+  it('预登记最终节点后先处理被覆盖的顶层节点，覆盖提示方向与最终版本保持 CodePac 顺序', () => {
+    const makeNode = (
+      commit: string,
+      configPath: string,
+      source: ProjectDependencyNode['source']
+    ): ProjectDependencyNode => ({
+      dependency: {
+        libName: 'libtsnet', commit, branch: 'main', dir: 'libtsnet',
+        url: 'https://example.com/libtsnet.git', source: { dir: 'libtsnet' },
+      },
+      source, configPath,
+      targetDir: '/project/3rdparty', linkedPath: '3rdparty/libtsnet',
+      effectiveCodepacPlatforms: ['wasm'], effectiveLinkPlatforms: ['wasm'],
+      effectiveVars: {}, effectiveDownloadOptions: { fullGit: false, unshallow: false, disableSparse: false },
+    });
+    const top = makeNode('top-commit', '/project/3rdparty/codepac-dep.json', 'direct');
+    const nested = makeNode('nested-commit', '/project/3rdparty/libTSAI/codepac-dep.json', 'nested');
+    const tracker = new DependencyRequestTracker();
+
+    // 完整依赖图只保留每个目录的最终节点，被覆盖的顶层节点不在预登记中。
+    expect(tracker.seedAll([nested])).toEqual([]);
+    expect(tracker.getFinalCommit('/project/3rdparty/libtsnet')).toBe('nested-commit');
+
+    expect(tracker.registerAll([top])).toEqual([
+      expect.objectContaining({
+        code: 'dependency-path-conflict',
+        previousCommit: 'top-commit',
+        currentCommit: 'nested-commit',
+        configPath: nested.configPath,
+      }),
+    ]);
+    expect(tracker.getFinalCommit('/project/3rdparty/libtsnet')).toBe('nested-commit');
+
+    expect(tracker.registerAll([nested])).toEqual([]);
+    expect(tracker.getFinalCommit('/project/3rdparty/libtsnet')).toBe('nested-commit');
+  });
+
   it('同一配置重复登记时忽略仓库地址两端的空白并保留真实地址差异', () => {
     const url = 'git@example.com:team/libFusionImage.git';
     const node: ProjectDependencyNode = {

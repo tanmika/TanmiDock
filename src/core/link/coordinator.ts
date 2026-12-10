@@ -521,7 +521,7 @@ export class LinkCoordinator {
         });
       }
       const dependencyRequests = new DependencyRequestTracker();
-      const trackerConflicts = dependencyRequests.registerAll(preflight.nodes);
+      const trackerConflicts = dependencyRequests.seedAll(preflight.nodes);
       const blockingTrackerConflicts = trackerConflicts.filter(
         (conflict) => conflict.severity === 'error'
       );

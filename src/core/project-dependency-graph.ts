@@ -294,6 +294,15 @@ function dependencyTargetPath(node: ProjectDependencyNode): string {
   return path.resolve(node.targetDir, node.dependency.libName);
 }
 
+function dependencyNodeKey(node: ProjectDependencyNode): string {
+  return JSON.stringify([
+    dependencyTargetPath(node),
+    path.resolve(node.configPath),
+    node.scope ?? '',
+    node.dependency.commit,
+  ]);
+}
+
 /**
  * Store 内容由库名和提交共同复用；项目位置不同仍必须使用相同下载内容配置。
  * 完整图和 link 分步解析共用该跟踪器，避免两条链路形成不同冲突规则。
@@ -301,33 +310,55 @@ function dependencyTargetPath(node: ProjectDependencyNode): string {
 export class DependencyRequestTracker {
   private readonly requests = new Map<string, TrackedDependencyRequest>();
   private readonly targetRequests = new Map<string, ProjectDependencyNode>();
+  /**
+   * 事务前完整依赖图给出的各目录最终节点，作用域执行尚未处理到它们。
+   * 完整图只保留每个目录按 CodePac action 顺序的最终节点，被覆盖的节点不在其中。
+   */
+  private readonly pendingFinalNodes = new Set<string>();
+
+  /**
+   * 用事务前解析的完整依赖图预登记各项目目录的最终节点。
+   * 之后作用域执行先处理到的同目录其他版本必然排在最终节点之前，只提示覆盖、不改变最终版本。
+   */
+  seedAll(nodes: ProjectDependencyNode[]): DependencyDiagnostic[] {
+    const diagnostics = this.registerAll(nodes);
+    for (const node of nodes) this.pendingFinalNodes.add(dependencyNodeKey(node));
+    return diagnostics;
+  }
 
   register(node: ProjectDependencyNode): DependencyDiagnostic | undefined {
     const targetPath = dependencyTargetPath(node);
+    const nodeKey = dependencyNodeKey(node);
     const existingTarget = this.targetRequests.get(targetPath);
     let pathOverrideDiagnostic: DependencyDiagnostic | undefined;
-    if (existingTarget && existingTarget.dependency.commit !== node.dependency.commit) {
-      pathOverrideDiagnostic = {
-        code: 'dependency-path-conflict',
-        severity: 'warning',
-        message:
-          `同一项目目录的依赖版本将被后续 action 覆盖: ` +
-          `lib=${node.dependency.libName}, target=${targetPath}, ` +
-          `first=${existingTarget.dependency.libName}@${existingTarget.dependency.commit} ` +
-          `(config=${existingTarget.configPath}, scope=${existingTarget.scope ?? 'main'}, source=${existingTarget.source}), ` +
-          `current=${node.dependency.libName}@${node.dependency.commit} ` +
-          `(config=${node.configPath}, scope=${node.scope ?? 'main'}, source=${node.source}), ` +
-          `final=current, action=codepac-order-overwrite`,
-        configPath: node.configPath,
-        scope: node.scope,
-        targetPath,
-        libName: node.dependency.libName,
-        previousCommit: existingTarget.dependency.commit,
-        previousConfigPath: existingTarget.configPath,
-        currentCommit: node.dependency.commit,
-      };
+    if (this.pendingFinalNodes.has(nodeKey)) {
+      // 作用域执行处理到完整图的最终节点；覆盖提示已在先处理的旧版本节点上给出。
+      this.pendingFinalNodes.delete(nodeKey);
+      this.targetRequests.set(targetPath, node);
+      debug(
+        `[dependency-request] 处理到预登记的最终节点: lib=${node.dependency.libName}, ` +
+          `commit=${node.dependency.commit}, target=${targetPath}, config=${node.configPath}, ` +
+          'action=keep-final'
+      );
+    } else if (
+      existingTarget &&
+      existingTarget.dependency.commit !== node.dependency.commit &&
+      this.pendingFinalNodes.has(dependencyNodeKey(existingTarget))
+    ) {
+      // 最终节点尚未被处理，当前节点排在它之前，会被后续 action 覆盖。
+      pathOverrideDiagnostic = this.overrideDiagnostic(node, existingTarget, targetPath);
+      debug(
+        `[dependency-request] 依赖将被预登记的最终节点覆盖: lib=${node.dependency.libName}, ` +
+          `commit=${node.dependency.commit}, finalCommit=${existingTarget.dependency.commit}, ` +
+          `target=${targetPath}, config=${node.configPath}, finalConfig=${existingTarget.configPath}, ` +
+          'action=keep-final'
+      );
+    } else {
+      if (existingTarget && existingTarget.dependency.commit !== node.dependency.commit) {
+        pathOverrideDiagnostic = this.overrideDiagnostic(existingTarget, node, targetPath);
+      }
+      this.targetRequests.set(targetPath, node);
     }
-    this.targetRequests.set(targetPath, node);
 
     const storeIdentity = JSON.stringify([
       node.dependency.libName,
@@ -360,6 +391,32 @@ export class DependencyRequestTracker {
         `currentScope=${node.scope ?? 'main'}, currentRequest=${requestIdentity}`,
       configPath: node.configPath,
       scope: node.scope,
+    };
+  }
+
+  private overrideDiagnostic(
+    previous: ProjectDependencyNode,
+    current: ProjectDependencyNode,
+    targetPath: string
+  ): DependencyDiagnostic {
+    return {
+      code: 'dependency-path-conflict',
+      severity: 'warning',
+      message:
+        `同一项目目录的依赖版本将被后续 action 覆盖: ` +
+        `lib=${current.dependency.libName}, target=${targetPath}, ` +
+        `first=${previous.dependency.libName}@${previous.dependency.commit} ` +
+        `(config=${previous.configPath}, scope=${previous.scope ?? 'main'}, source=${previous.source}), ` +
+        `current=${current.dependency.libName}@${current.dependency.commit} ` +
+        `(config=${current.configPath}, scope=${current.scope ?? 'main'}, source=${current.source}), ` +
+        `final=current, action=codepac-order-overwrite`,
+      configPath: current.configPath,
+      scope: current.scope,
+      targetPath,
+      libName: current.dependency.libName,
+      previousCommit: previous.dependency.commit,
+      previousConfigPath: previous.configPath,
+      currentCommit: current.dependency.commit,
     };
   }
 
