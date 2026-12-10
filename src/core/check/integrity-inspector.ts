@@ -3,7 +3,7 @@ import path from 'path';
 import { getRegistry } from '../registry.js';
 import * as store from '../store.js';
 import { GENERAL_PLATFORM, KNOWN_PLATFORM_VALUES } from '../platform.js';
-import { isMaterializedStoreDirectory } from '../store-write-protection.js';
+import { inspectProjectDependencyReference } from '../project-dependency-reference.js';
 import {
   classifyIntegrityVersion,
   getUnknownIntegrityCommitKeys,
@@ -379,74 +379,55 @@ export async function inspectIntegrity(
     }
   }
 
+  // 失效引用：Store 登记指向已不存在的项目，或项目依赖已不再使用 Store 中该版本。
+  // 依赖判定与 td cache prune 的项目引用核对共用 inspectProjectDependencyReference。
+  const staleReferenceKeys = new Set<string>();
+  const pushStaleReference = (libKey: string, projectHash: string, projectPath: string): void => {
+    const key = `${libKey}\0${projectHash}`;
+    if (staleReferenceKeys.has(key)) return;
+    staleReferenceKeys.add(key);
+    result.staleReferences.push({ libKey, projectHash, projectPath });
+  };
+  for (const entry of stores) {
+    for (const projectHash of entry.usedBy ?? []) {
+      if (registry.getProject(projectHash)) continue;
+      pushStaleReference(registry.getLibraryKey(entry.libName, entry.commit), projectHash, '(项目已删除)');
+    }
+  }
+  // LibraryInfo.referencedBy 已废弃，写命令前的历史迁移会把它合并进 usedBy 并清空；
+  // 这里只为尚未迁移的旧 Registry（只读 check）报告其中的失效项目。
   for (const lib of registry.listLibraries()) {
-    const libKey = registry.getLibraryKey(lib.libName, lib.commit);
-    for (const projectHash of lib.referencedBy) {
-      const project = registry.getProject(projectHash);
-      if (!project) {
-        result.staleReferences.push({
-          libKey,
-          projectHash,
-          projectPath: '(项目已删除)',
-        });
-        continue;
+    for (const projectHash of lib.referencedBy ?? []) {
+      if (registry.getProject(projectHash)) continue;
+      pushStaleReference(registry.getLibraryKey(lib.libName, lib.commit), projectHash, '(项目已删除)');
+    }
+  }
+  for (const project of projects) {
+    const projectHash = registry.hashPath(project.path);
+    if (staleProjectHashes.has(projectHash)) continue;
+    const keptLibraryKeys = new Set<string>();
+    const invalid: Array<{ libName: string; commit: string; libKey: string }> = [];
+    for (const dep of project.dependencies) {
+      const libKey = registry.getLibraryKey(dep.libName, dep.commit);
+      const inspection = await inspectProjectDependencyReference({
+        projectPath: project.path,
+        dependency: dep,
+        storePath,
+      });
+      if (inspection.state === 'valid' || inspection.state === 'uncertain') {
+        keptLibraryKeys.add(libKey);
+      } else {
+        invalid.push({ libName: dep.libName, commit: dep.commit, libKey });
       }
-
-      let hasValidLink = false;
-      const libStorePath = path.join(storePath, lib.libName, lib.commit);
-      const isGeneral =
-        lib.isGeneral === true ||
-        lib.platforms.includes(GENERAL_PLATFORM) ||
+    }
+    for (const item of invalid) {
+      if (keptLibraryKeys.has(item.libKey)) continue;
+      const referenced =
         registry
-          .getLibraryStoreKeys(lib.libName, lib.commit)
-          .some((storeKey) => registry.getStore(storeKey)?.platform === GENERAL_PLATFORM);
-      for (const dep of project.dependencies) {
-        if (dep.libName !== lib.libName || dep.commit !== lib.commit) continue;
-        const linkPath = path.join(project.path, dep.linkedPath);
-        try {
-          const stat = await fs.lstat(linkPath);
-          if (stat.isSymbolicLink()) {
-            const target = await fs.readlink(linkPath);
-            const resolvedTarget = path.resolve(path.dirname(linkPath), target);
-            if (resolvedTarget.startsWith(libStorePath)) {
-              hasValidLink = true;
-              break;
-            }
-          } else if (stat.isDirectory()) {
-            if (
-              isGeneral &&
-              (await isMaterializedStoreDirectory(linkPath, path.join(libStorePath, '_shared')))
-            ) {
-              hasValidLink = true;
-              break;
-            }
-            const entries = await fs.readdir(linkPath, { withFileTypes: true });
-            for (const entry of entries) {
-              if (!entry.isSymbolicLink()) continue;
-              const subLinkPath = path.join(linkPath, entry.name);
-              const subTarget = await fs.readlink(subLinkPath);
-              const resolvedSubTarget = path.resolve(linkPath, subTarget);
-              if (resolvedSubTarget.startsWith(libStorePath)) {
-                hasValidLink = true;
-                break;
-              }
-            }
-            if (hasValidLink) break;
-          }
-        } catch (err) {
-          logResultSafely(
-            () =>
-              debug(
-                `[check] 检查子链接失败: project=${project.path}, link=${linkPath}, ` +
-                  `lib=${lib.libName}, commit=${lib.commit}, message=${(err as Error).message}`
-              ),
-            `nested-link-inspection-failure:${projectHash}:${lib.libName}:${lib.commit}`
-          );
-        }
-      }
-      if (!hasValidLink) {
-        result.staleReferences.push({ libKey, projectHash, projectPath: project.path });
-      }
+          .getLibraryStoreKeys(item.libName, item.commit)
+          .some((storeKey) => registry.getStore(storeKey)?.usedBy?.includes(projectHash)) ||
+        (registry.getLibrary(item.libKey)?.referencedBy ?? []).includes(projectHash);
+      if (referenced) pushStaleReference(item.libKey, projectHash, project.path);
     }
   }
 

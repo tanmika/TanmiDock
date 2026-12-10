@@ -73,11 +73,15 @@ td status
 | `td link` | 链接项目依赖 |
 | `td link -p mac ios` | 指定平台链接 |
 | `td link --config inner` | 使用可选配置 `codepac-dep-inner.json` |
+| `td link --only libA,libB` | 只检查、下载、链接指定的库（含其嵌套依赖），其他库与登记保持不变 |
 | `td status` | 查看当前项目状态 |
 | `td projects` | 列出所有已链接项目 |
 | `td clean` | 清理无引用的库 |
+| `td clean --unused-days 14 --dry-run` | 单次按"无引用超过 14 天"预览清理，不修改配置（`--strategy` 可单次指定策略，`--json` 输出计划） |
+| `td cache prune` | 一次性清理所有可安全删除的缓存（失效项目与依赖登记、未登记内容、无引用的库、本地修改备份），`--dry-run` 预览，`--force` 跳过确认 |
 | `td calibrate` | 按 Store 实际状态校准空间登记 |
 | `td unlink` | 解除链接，恢复为目录 |
+| `td unlink --release` | 只删除项目中的 td 链接与受管副本并注销引用，不复制内容；之后可再 `td link`（支持 `--dry-run`、`--json`） |
 | `td config` | 交互式配置 |
 | `td check` | 环境诊断和数据一致性检查 |
 | `td check --fix` | 修复检查发现的问题 |
@@ -85,7 +89,8 @@ td status
 | `td reset <lib>` | 重置指定库的 Store 缓存和登记信息 |
 | `td unavailable` | 管理手动平台缺失规则 |
 | `td update` | 更新到最新版本 |
-| `td update --beta` | 更新到最新测试版本 |
+| `td update beta` | 更新到最新测试版本（`td update --beta` 同样可用） |
+| `td update <tag> --registry <url>` | 从指定 npm 源更新到某个发布标签，如 `td update dev --registry https://npm.truesightai.com/` |
 | `td migrate <path>` | 迁移 Store 位置 |
 
 **别名**: `td` = `tanmidock` = `tanmi-dock`
@@ -161,6 +166,8 @@ td config set <key> <value>  # 设置配置
 | `capacity` | 无引用库超过阈值时提示清理 |
 | `manual` | 不自动清理 |
 
+`td clean --strategy <名字>` 与 `td clean --unused-days <N>` 只对本次执行生效。`unused` 策略依据库变成无引用的时间（`unlinkedAt`）计时，没有该记录的旧数据不会被 `unused` 清理，详见 [CLI 文档](docs/CLI.md#clean---清理库)。
+
 ### 空间数据含义
 
 - **实际占用**来自当前 Store 目录的磁盘测量。
@@ -210,6 +217,7 @@ TanmiDock 会按 CodePac 配置规则解析 `repos`、`actions`、`vars`、平�
 
 ```bash
 td clean                     # 清理无引用的库
+td cache prune --dry-run     # 预览可回收的全部缓存
 td config set cleanStrategy capacity
 td config set unreferencedThreshold 5GB  # 设置阈值
 ```

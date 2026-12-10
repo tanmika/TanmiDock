@@ -12,8 +12,10 @@ import { CommandFailure, EXIT_CODES, toCommandFailure } from '../../utils/exit-c
 import { createSafeResultLogger } from '../../utils/result-logger.js';
 import {
   assertResetCleanupGroupUnreferenced,
+  assertResetTargetsUnreferencedAfterReset,
   collectGlobalTargets,
   collectProjectMatches,
+  collectResidualProjectMatches,
   collectProjectTargets,
   dedupeTargets,
   inspectResetProjectPaths,
@@ -58,7 +60,7 @@ export type ResetPresentationEvent =
       }>;
     }
   | { type: 'cleanup-warning'; message: string }
-  | { type: 'project-path-removal'; kind: 'linked-path' | 'general-copy'; localPath: string }
+  | { type: 'project-path-removal'; kind: ResetProjectPath['kind']; localPath: string }
   | { type: 'cancelled' }
   | { type: 'completed'; targetCount: number };
 
@@ -183,7 +185,15 @@ export class ResetCoordinator {
         });
       }
 
-      const projectMatches = collectProjectMatches(registry, targets);
+      const registeredMatches = collectProjectMatches(registry, targets);
+      const projectMatches = [
+        ...registeredMatches,
+        ...(await collectResidualProjectMatches(
+          registry,
+          targets,
+          new Set(registeredMatches.map((match) => match.projectHash))
+        )),
+      ];
       const affectedProjects = [
         ...new Map(projectMatches.map((match) => [match.projectHash, match])).values(),
       ];
@@ -253,6 +263,13 @@ export class ResetCoordinator {
               : `Store 清理计划缺少目标，reset 已停止: ${missing}`,
         });
       }
+      failedOperation = 'verify-store-unreferenced-after-reset';
+      assertResetTargetsUnreferencedAfterReset(
+        registry,
+        cleanupPlan.groups,
+        targets,
+        affectedProjects
+      );
       storeState = 'plan-ready';
 
       debug(

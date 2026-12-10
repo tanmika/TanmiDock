@@ -12,6 +12,42 @@ import { info, success, error, blank } from '../utils/logger.js';
 
 const execFileAsync = promisify(execFile);
 const PACKAGE_NAME = 'tanmi-dock';
+/** npm dist-tag 只允许字母、数字、点、下划线和连字符，且不能是版本号形式。 */
+const DIST_TAG_PATTERN = /^[A-Za-z][\w.-]*$/;
+
+export interface UpdateTarget {
+  tag: string;
+  registry?: string;
+}
+
+/** 解析 `td update [tag] [--beta] [--registry <url>]`，`--beta` 保留为 `td update beta` 的兼容写法。 */
+export function resolveUpdateTarget(
+  tagArgument: string | undefined,
+  options: { beta?: boolean; registry?: string }
+): UpdateTarget {
+  const tagInput = tagArgument?.trim();
+  if (options.beta && tagInput && tagInput !== 'beta') {
+    throw new Error(`--beta 与版本标签 ${tagInput} 不能同时使用`);
+  }
+  const tag = tagInput || (options.beta ? 'beta' : 'latest');
+  if (!DIST_TAG_PATTERN.test(tag)) {
+    throw new Error(`无效的版本标签: ${tag}（示例: latest、beta、dev）`);
+  }
+  let registry: string | undefined;
+  if (options.registry !== undefined) {
+    let url: URL;
+    try {
+      url = new URL(options.registry.trim());
+    } catch {
+      throw new Error(`无效的 npm 源地址: ${options.registry}`);
+    }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+      throw new Error(`npm 源地址只支持 http/https: ${options.registry}`);
+    }
+    registry = url.toString();
+  }
+  return { tag, registry };
+}
 
 interface UpdateInstallation {
   prefix: string;
@@ -26,11 +62,21 @@ interface UpdateInstallation {
  */
 export function createUpdateCommand(): Command {
   return new Command('update')
-    .description('更新 tanmi-dock 到最新版本')
-    .option('--beta', '更新到最新测试版本')
-    .action(async (options) => {
+    .description('更新 tanmi-dock 到指定发布标签的最新版本')
+    .argument('[tag]', '发布标签，如 latest、beta、dev（默认 latest）')
+    .option('--beta', '更新到最新测试版本（等同于 td update beta）')
+    .option('--registry <url>', '从指定 npm 源安装，如 https://npm.truesightai.com/')
+    .addHelpText(
+      'after',
+      `
+示例:
+  td update                     更新到最新正式版本
+  td update beta                更新到最新测试版本
+  td update dev --registry https://npm.truesightai.com/   从指定 npm 源更新到 dev 版本`
+    )
+    .action(async (tag: string | undefined, options) => {
       try {
-        await updateSelf(options.beta);
+        await updateSelf(resolveUpdateTarget(tag, options));
       } catch (cause) {
         error(`更新失败: ${cause instanceof Error ? cause.message : String(cause)}`);
         process.exitCode = 1;
@@ -42,19 +88,20 @@ export function createUpdateCommand(): Command {
  * 执行自更新
  */
 async function updateSelf(
-  beta: boolean,
+  target: UpdateTarget,
   packageJsonPath = fileURLToPath(new URL('../../package.json', import.meta.url))
 ): Promise<void> {
-  const pkg = beta ? 'tanmi-dock@beta' : 'tanmi-dock@latest';
-  const tag = beta ? 'beta' : 'latest';
+  const { tag, registry } = target;
+  const pkg = `${PACKAGE_NAME}@${tag}`;
+  const npmArgs = ['install', '-g', pkg, ...(registry ? ['--registry', registry] : [])];
   const installation = await resolveUpdateInstallation(packageJsonPath);
 
-  info(`正在更新到 ${tag} 版本...`);
+  info(`正在更新到 ${tag} 版本${registry ? `（npm 源: ${registry}）` : ''}...`);
   info(`[update] 安装目标: source=${installation.source}, running=${installation.runningVersion}, current=${installation.currentVersion}, prefix=${installation.prefix}, node=${process.execPath}`);
-  info(`[update] 调用 npm: npm install -g ${pkg}, prefix=${installation.prefix}`);
+  info(`[update] 调用 npm: npm ${npmArgs.join(' ')}, prefix=${installation.prefix}`);
   blank();
 
-  await installUpdate(pkg, installation.prefix);
+  await installUpdate(npmArgs, installation.prefix);
   const installedVersion = await readPackageVersion(installation.packageJsonPath);
   info(`[update] 版本核验完成: package=${installation.packageJsonPath}, version=${installedVersion}`);
   blank();
@@ -114,9 +161,9 @@ async function readPackageVersion(packageJsonPath: string): Promise<string> {
   return packageInfo.version;
 }
 
-async function installUpdate(pkg: string, prefix: string): Promise<void> {
+async function installUpdate(npmArgs: string[], prefix: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const child = spawn('npm', ['install', '-g', pkg], {
+    const child = spawn('npm', npmArgs, {
       stdio: 'inherit',
       shell: process.platform === 'win32',
       // 通过环境变量传递目录，避免 Windows Shell 拆分带空格的安装位置。
@@ -138,4 +185,4 @@ async function installUpdate(pkg: string, prefix: string): Promise<void> {
   });
 }
 
-export const updateCommandInternals = { updateSelf };
+export const updateCommandInternals = { updateSelf, resolveUpdateTarget };

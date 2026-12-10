@@ -39,7 +39,7 @@ if (args[0] === 'root') {
   const prefix = process.env.npm_config_prefix;
   fs.writeFileSync(process.env.UPDATE_TEST_REQUEST, JSON.stringify({ args, prefix }));
   if (process.env.UPDATE_TEST_NPM_FAILURE) process.exit(7);
-  const versions = { 'tanmi-dock@beta': '1.1.0-beta10', 'tanmi-dock@latest': '1.0.3' };
+  const versions = { 'tanmi-dock@beta': '1.1.0-beta10', 'tanmi-dock@latest': '1.0.3', 'tanmi-dock@dev': '1.1.0-dev.1' };
   fs.writeFileSync(path.join(prefix, 'lib/node_modules/tanmi-dock/package.json'), JSON.stringify({
     name: 'tanmi-dock', version: versions[args[2]],
   }));
@@ -64,7 +64,7 @@ if (args[0] === 'root') {
     const linkedPackageJson = path.join(tempDir, 'linked-package.json');
     await fs.symlink(installedPackageJson, linkedPackageJson);
 
-    await updateCommandInternals.updateSelf(true, linkedPackageJson);
+    await updateCommandInternals.updateSelf({ tag: 'beta' }, linkedPackageJson);
 
     expect(JSON.parse(await fs.readFile(requestPath, 'utf8'))).toEqual({
       args: ['install', '-g', 'tanmi-dock@beta'], prefix: installedPrefix,
@@ -77,7 +77,7 @@ if (args[0] === 'root') {
 
   it('从源码运行时采用当前 npm 的全局目录并核验其中的版本', async () => {
     const sourcePackageJson = fileURLToPath(new URL('../../package.json', import.meta.url));
-    await updateCommandInternals.updateSelf(true, sourcePackageJson);
+    await updateCommandInternals.updateSelf({ tag: 'beta' }, sourcePackageJson);
 
     expect(JSON.parse(await fs.readFile(requestPath, 'utf8')).prefix).toBe(activePrefix);
     const activePackageJson = path.join(activePrefix, 'lib/node_modules/tanmi-dock/package.json');
@@ -87,7 +87,7 @@ if (args[0] === 'root') {
   });
 
   it('默认更新继续使用 latest 标签并报告实际安装版本', async () => {
-    await updateCommandInternals.updateSelf(false, installedPackageJson);
+    await updateCommandInternals.updateSelf({ tag: 'latest' }, installedPackageJson);
 
     expect(JSON.parse(await fs.readFile(requestPath, 'utf8')).args).toEqual([
       'install', '-g', 'tanmi-dock@latest',
@@ -95,10 +95,47 @@ if (args[0] === 'root') {
     expect(JSON.parse(await fs.readFile(installedPackageJson, 'utf8')).version).toBe('1.0.3');
   });
 
+  it('按标签和指定 npm 源更新到 dev 版本', async () => {
+    await updateCommandInternals.updateSelf(
+      { tag: 'dev', registry: 'https://npm.truesightai.com/' },
+      installedPackageJson
+    );
+
+    expect(JSON.parse(await fs.readFile(requestPath, 'utf8')).args).toEqual([
+      'install', '-g', 'tanmi-dock@dev', '--registry', 'https://npm.truesightai.com/',
+    ]);
+    expect(JSON.parse(await fs.readFile(installedPackageJson, 'utf8')).version).toBe('1.1.0-dev.1');
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('1.1.0-beta9 -> 1.1.0-dev.1（dev）'));
+  });
+
   it('npm 安装失败时返回退出状态及安装位置', async () => {
     vi.stubEnv('UPDATE_TEST_NPM_FAILURE', '1');
 
-    await expect(updateCommandInternals.updateSelf(true, installedPackageJson))
+    await expect(updateCommandInternals.updateSelf({ tag: 'beta' }, installedPackageJson))
       .rejects.toThrow(`npm 安装失败: exitCode=7, signal=none, prefix=${installedPrefix}`);
+  });
+});
+
+describe('update 目标解析', () => {
+  const { resolveUpdateTarget } = updateCommandInternals;
+
+  it('默认 latest，--beta 与 beta 标签等价', () => {
+    expect(resolveUpdateTarget(undefined, {})).toEqual({ tag: 'latest', registry: undefined });
+    expect(resolveUpdateTarget(undefined, { beta: true })).toEqual({ tag: 'beta', registry: undefined });
+    expect(resolveUpdateTarget('beta', { beta: true })).toEqual({ tag: 'beta', registry: undefined });
+  });
+
+  it('接受任意发布标签和 http/https 源地址', () => {
+    expect(resolveUpdateTarget('dev', { registry: 'https://npm.truesightai.com' })).toEqual({
+      tag: 'dev',
+      registry: 'https://npm.truesightai.com/',
+    });
+  });
+
+  it('拒绝冲突参数、无效标签和无效源地址', () => {
+    expect(() => resolveUpdateTarget('dev', { beta: true })).toThrow('--beta 与版本标签 dev 不能同时使用');
+    expect(() => resolveUpdateTarget('1.1.0', {})).toThrow('无效的版本标签: 1.1.0');
+    expect(() => resolveUpdateTarget('dev', { registry: 'not a url' })).toThrow('无效的 npm 源地址');
+    expect(() => resolveUpdateTarget('dev', { registry: 'file:///tmp' })).toThrow('只支持 http/https');
   });
 });

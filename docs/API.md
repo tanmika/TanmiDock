@@ -288,14 +288,18 @@ const unreferenced = registry.getUnreferencedLibraries();
 
 #### 引用关系
 
-```typescript
-// 添加/移除引用
-registry.addReference(libKey, projectHash);
-registry.removeReference(libKey, projectHash);
+项目引用只登记在 `StoreEntry.usedBy`（按 `lib:commit:platform`）。最后一个引用被移除时写入 `unlinkedAt`，重新被引用时清除，`unused` 清理策略据此计时。
 
-// 获取库的引用列表
-const refs = registry.getLibraryReferences(libKey);
+```typescript
+// 添加/移除单个 Store 引用（移除后无引用时记录 unlinkedAt）
+registry.addStoreReference(storeKey, projectHash);
+registry.removeStoreReference(storeKey, projectHash);
+
+// 项目当前引用的全部 Store key
+const keys = registry.getProjectStoreKeys(projectHash);
 ```
+
+`LibraryInfo.referencedBy` 是已废弃的旧字段：写入 Registry 前的历史迁移会把其中仍存在的项目合并进对应 StoreEntry 的 `usedBy` 并清空该字段，`td clean` 的失效引用清理也会清空残留，新版本不再向其中写入项目。因此正常数据中它始终是空数组；`getLibraryReferences()` 只为读取旧数据保留。
 
 #### 工具方法
 
@@ -445,7 +449,7 @@ interface LibraryInfo {
   url: string;
   platforms: string[];
   size: number;
-  referencedBy: string[];
+  referencedBy: string[];    // 已废弃，始终为空数组；引用见 StoreEntry.usedBy
   createdAt: string;
   lastAccess: string;
 }

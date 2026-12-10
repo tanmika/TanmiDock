@@ -21,6 +21,7 @@ import type {
 } from '../../types/index.js';
 import { CommandFailure, EXIT_CODES } from '../../utils/exit-codes.js';
 import { classifyLinkStatus, type LinkProjectCoordinator } from './project-coordinator.js';
+import type { GeneralLayoutPolicy } from './general-layout-policy.js';
 import type { LinkPlanningService } from './planning-service.js';
 import type {
   LinkScopePresentation,
@@ -232,6 +233,8 @@ export interface NestedDependencyExecutionOptions {
   dependencyRequests: DependencyRequestTracker;
   planningService: LinkPlanningService;
   presentation: LinkScopePresentation;
+  /** 本次命令的 General 布局策略；省略时保持已有形态。 */
+  generalLayoutPolicy?: GeneralLayoutPolicy;
 }
 
 /**
@@ -981,7 +984,13 @@ async function linkNestedDependencies(
 
     // 链接状态检查（与顶层 classifyDependencies 共享 classifyLinkStatus 逻辑）
     if (localExists && (storeHas || isGeneral)) {
-      const linkStatus = await classifyLinkStatus(localPath, storeCommitPath, isGeneral, existingPlatforms);
+      const linkStatus = await classifyLinkStatus(
+        localPath,
+        storeCommitPath,
+        isGeneral,
+        existingPlatforms,
+        options.generalLayoutPolicy
+      );
 
       if (linkStatus === 'linked') {
         let linkedPlatforms = isGeneral ? [GENERAL_PLATFORM] : [...existingPlatforms];

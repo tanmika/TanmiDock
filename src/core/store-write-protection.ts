@@ -1,12 +1,16 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { copyDir, getDirectoryContentIdentity } from '../utils/fs-utils.js';
+import { detectLocalCommit } from '../utils/git.js';
 import { debug, error, info } from '../utils/logger.js';
 import type { Transaction } from './transaction.js';
 import { PROJECT_MUTABLE_SHARED_DIRECTORIES } from './project-shared-content.js';
 import { isPlatformDir } from './platform.js';
 
 const MATERIALIZATION_MARKER = '.tanmi-dock-materialized.json';
+
+/** General 项目受管副本根目录中的物化标记文件名。 */
+export const MATERIALIZATION_MARKER_FILE = MATERIALIZATION_MARKER;
 
 interface MaterializationMarker {
   version: 1;
@@ -20,12 +24,16 @@ export type GeneralProjectDirectoryState =
   | 'managed-copy-other-source'
   | 'legacy-store-link'
   | 'foreign-link'
+  /** 没有物化标记，但 commit 与内容都和 Store `_shared` 一致，可由项目事务接管。 */
+  | 'unmanaged-identical-copy'
   | 'physical-directory'
   | 'other-node';
 
 export interface GeneralProjectDirectoryInspection {
   state: GeneralProjectDirectoryState;
   actualSourcePath?: string;
+  /** `physical-directory` 时说明与 Store 内容不一致的原因，便于用户定位本地改动。 */
+  reason?: string;
 }
 
 export type MaterializedStoreReferenceInspection =
@@ -260,6 +268,171 @@ export async function isManagedActionOutputDirectory(
   return false;
 }
 
+/** 共享项与 Store 对应项是否一致（链接比较目标，文件逐字节，目录比较内容标识）。 */
+export async function sharedEntryMatchesStore(projectEntry: string, storeEntry: string): Promise<boolean> {
+  return sharedEntriesEqual(projectEntry, storeEntry);
+}
+
+async function isPhysicalDirectory(targetPath: string): Promise<boolean> {
+  try {
+    const stat = await fs.lstat(targetPath);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+async function withRealPath(target: string): Promise<string[]> {
+  const resolved = path.resolve(target);
+  const real = await fs.realpath(resolved).catch(() => null);
+  return real && !pathsEqual(real, resolved) ? [resolved, real] : [resolved];
+}
+
+export type NestedDependencyEntryInspection =
+  | { nested: false }
+  | {
+      nested: true;
+      kind: 'store-link' | 'general-copy' | 'platform-container';
+      /** 能证明内容与 Store 一致；只在 verify 时核对（父库整体被替换时才需要）。 */
+      unchanged: boolean;
+      reason?: string;
+    };
+
+/**
+ * 识别父库共享目录中由 td 装入的嵌套依赖：指向 Store 中其它库的链接、带物化标记的 General
+ * 副本、平台链接指向 Store 中其它库的平台容器。它们由各自的链接流程处理（含本地修改的
+ * 询问与 --force 备份），父库核对共享内容与刷新共享视图时跳过，避免整目录替换丢掉修改。
+ */
+export async function inspectNestedDependencyEntry(
+  entryPath: string,
+  ownerStoreCommitPath: string,
+  options: { verify?: boolean } = {}
+): Promise<NestedDependencyEntryInspection> {
+  const storeRoots = await withRealPath(path.resolve(ownerStoreCommitPath, '..', '..'));
+  const ownerRoots = await withRealPath(ownerStoreCommitPath);
+  const insideStore = (target: string) => storeRoots.some((root) => isPathInsideOrEqual(root, target));
+  const insideOwner = (target: string) => ownerRoots.some((root) => isPathInsideOrEqual(root, target));
+  let stat;
+  try {
+    stat = await fs.lstat(entryPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { nested: false };
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    const target = await resolveSymbolicLinkTarget(entryPath);
+    return insideStore(target) && !insideOwner(target)
+      ? { nested: true, kind: 'store-link', unchanged: true }
+      : { nested: false };
+  }
+  if (!stat.isDirectory()) return { nested: false };
+
+  const marker = await readMaterializationMarker(entryPath);
+  if (marker && insideStore(marker.sourcePath) && !insideOwner(marker.sourcePath)) {
+    if (!options.verify) return { nested: true, kind: 'general-copy', unchanged: true };
+    const comparison = await compareUnmanagedGeneralDirectory(entryPath, marker.sourcePath);
+    return comparison.identical
+      ? { nested: true, kind: 'general-copy', unchanged: true }
+      : { nested: true, kind: 'general-copy', unchanged: false, reason: comparison.reason };
+  }
+
+  let commitPath: string | null = null;
+  const platforms: string[] = [];
+  for (const entry of await fs.readdir(entryPath, { withFileTypes: true })) {
+    if (!entry.isSymbolicLink() || !isPlatformDir(entry.name)) continue;
+    const target = await resolveSymbolicLinkTarget(path.join(entryPath, entry.name));
+    if (!insideStore(target) || insideOwner(target)) return { nested: false };
+    const candidate = path.dirname(target);
+    if (commitPath && !pathsEqual(commitPath, candidate)) return { nested: false };
+    commitPath = candidate;
+    platforms.push(entry.name);
+  }
+  if (!commitPath) return { nested: false };
+  if (!options.verify) return { nested: true, kind: 'platform-container', unchanged: true };
+  const inspection = await inspectPlatformProjectDirectory(entryPath, commitPath, platforms);
+  return inspection.state === 'managed-platform-container'
+    ? { nested: true, kind: 'platform-container', unchanged: true }
+    : { nested: true, kind: 'platform-container', unchanged: false, reason: inspection.reason };
+}
+
+/**
+ * 逐项核对父库共享目录与 Store 对应目录，跳过 Store 中没有的嵌套依赖与可变缓存目录。
+ * require-unchanged 用于父库整体会被替换的场景：嵌套依赖必须能证明未修改。
+ */
+export async function compareSharedDirectoryIgnoringNested(
+  projectDir: string,
+  storeDir: string,
+  ownerStoreCommitPath: string,
+  mode: 'skip' | 'require-unchanged',
+  displayRoot: string = projectDir
+): Promise<{ identical: true } | { identical: false; reason: string }> {
+  const [projectEntries, storeEntries] = await Promise.all([
+    fs.readdir(projectDir, { withFileTypes: true }),
+    fs.readdir(storeDir, { withFileTypes: true }),
+  ]);
+  const storeNames = new Set(storeEntries.map((entry) => entry.name));
+  const projectNames = new Set(projectEntries.map((entry) => entry.name));
+  const shown = (name: string) =>
+    path.relative(displayRoot, path.join(projectDir, name)).split(path.sep).join('/');
+  for (const entry of projectEntries.sort((left, right) => left.name.localeCompare(right.name))) {
+    const projectEntry = path.join(projectDir, entry.name);
+    // 可变缓存目录（如 CodePac 的 .cache）属于项目，不与 Store 比较。
+    if (PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name) && entry.isDirectory()) continue;
+    if (!storeNames.has(entry.name)) {
+      const nested = await inspectNestedDependencyEntry(projectEntry, ownerStoreCommitPath, {
+        verify: mode === 'require-unchanged',
+      });
+      if (!nested.nested) return { identical: false, reason: `项目目录多出条目: ${shown(entry.name)}` };
+      if (mode === 'require-unchanged' && !nested.unchanged) {
+        return {
+          identical: false,
+          reason: `嵌套依赖有本地修改: ${shown(entry.name)}${nested.reason ? `（${nested.reason}）` : ''}`,
+        };
+      }
+      continue;
+    }
+    const storeEntry = path.join(storeDir, entry.name);
+    if (await sharedEntriesEqual(projectEntry, storeEntry)) continue;
+    if ((await isPhysicalDirectory(projectEntry)) && (await isPhysicalDirectory(storeEntry))) {
+      const nestedComparison = await compareSharedDirectoryIgnoringNested(
+        projectEntry,
+        storeEntry,
+        ownerStoreCommitPath,
+        mode,
+        displayRoot
+      );
+      if (!nestedComparison.identical) return nestedComparison;
+      continue;
+    }
+    return { identical: false, reason: `共享项内容不匹配: ${shown(entry.name)}` };
+  }
+  const missing = storeEntries
+    .filter((entry) => !projectNames.has(entry.name) && !PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name))
+    .map((entry) => shown(entry.name));
+  if (missing.length > 0) return { identical: false, reason: `项目目录缺少条目: ${missing.join(',')}` };
+  return { identical: true };
+}
+
+/** 目录（不含 Store 中已有的同名项）里是否装有嵌套依赖；用于决定共享视图按项刷新。 */
+export async function containsNestedDependencyEntries(
+  projectDir: string,
+  storeDir: string,
+  ownerStoreCommitPath: string
+): Promise<boolean> {
+  if (!(await isPhysicalDirectory(projectDir)) || !(await isPhysicalDirectory(storeDir))) return false;
+  for (const entry of await fs.readdir(projectDir, { withFileTypes: true })) {
+    const projectEntry = path.join(projectDir, entry.name);
+    const storeEntry = path.join(storeDir, entry.name);
+    if (!(await pathExists(storeEntry))) {
+      if ((await inspectNestedDependencyEntry(projectEntry, ownerStoreCommitPath)).nested) return true;
+      continue;
+    }
+    if (await containsNestedDependencyEntries(projectEntry, storeEntry, ownerStoreCommitPath)) return true;
+  }
+  return false;
+}
+
 /**
  * 识别 TanmiDock 生成的平台链接容器。平台子目录必须准确指向当前 Store，根目录中的
  * 其它条目必须能与 `_shared` 中的同名内容对应；额外文件或已变化的项目副本会停止转换。
@@ -337,8 +510,32 @@ export async function inspectPlatformProjectDirectory(
       }
       continue;
     }
+    if (
+      !(await pathExists(storeEntry)) &&
+      (await inspectNestedDependencyEntry(projectEntry, storeCommitPath)).nested
+    ) {
+      debug(
+        `[store-write-guard] 跳过嵌套依赖: directory=${projectEntry}, store=${storeCommitPath}, ` +
+          'reason=nested-dependency'
+      );
+      continue;
+    }
     try {
       if (!(await sharedEntriesEqual(projectEntry, storeEntry))) {
+        if (
+          entry.isDirectory() &&
+          !entry.isSymbolicLink() &&
+          (await isPhysicalDirectory(storeEntry)) &&
+          (
+            await compareSharedDirectoryIgnoringNested(projectEntry, storeEntry, storeCommitPath, 'skip')
+          ).identical
+        ) {
+          debug(
+            `[store-write-guard] 共享目录除嵌套依赖外与 Store 一致: directory=${projectEntry}, ` +
+              `store=${storeCommitPath}, reason=nested-dependency`
+          );
+          continue;
+        }
         if (
           entry.isDirectory() &&
           await isManagedActionOutputDirectory(projectEntry, storeCommitPath)
@@ -546,6 +743,14 @@ export async function hasMaterializationMarkerForSource(
   return marker ? pathsEqual(marker.sourcePath, expectedSourcePath) : false;
 }
 
+/**
+ * 读取物化标记记录的 Store 来源；标记缺失或格式无效时返回 null。
+ * 只说明目录曾由 TanmiDock 创建，不代表内容仍与来源一致，调用方需要自行核对内容。
+ */
+export async function readMaterializationSource(directoryPath: string): Promise<string | null> {
+  return (await readMaterializationMarker(directoryPath))?.sourcePath ?? null;
+}
+
 /** 统一分类 General 项目目录，所有链接、状态和清理流程共享同一目录语义。 */
 export async function inspectGeneralProjectDirectory(
   directoryPath: string,
@@ -583,12 +788,133 @@ export async function inspectGeneralProjectDirectory(
         actualSourcePath: marker.sourcePath,
       };
     }
+    const comparison = await compareUnmanagedGeneralDirectory(directoryPath, expectedSourcePath);
+    if (comparison.identical) {
+      return { state: 'unmanaged-identical-copy' };
+    }
     return {
       state: 'physical-directory',
+      reason: comparison.reason,
     };
   }
 
   return { state: 'other-node' };
+}
+
+/**
+ * 核对 General 受管副本是否仍与 Store `_shared` 一致。物化标记只说明目录由 TanmiDock 创建，
+ * 换成 Store 链接（--soft）会丢弃目录内容，因此替换前必须确认没有本地修改或新增文件。
+ */
+export async function compareManagedGeneralCopy(
+  directoryPath: string,
+  expectedSourcePath: string
+): Promise<{ identical: true } | { identical: false; reason: string }> {
+  return compareUnmanagedGeneralDirectory(directoryPath, expectedSourcePath);
+}
+
+/**
+ * 核对没有物化标记的 General 项目目录是否就是 Store `_shared` 的同一份内容。
+ * 这类目录通常由其它工具（如 codepac）直接检出，内容与 Store 相同但缺少 TanmiDock 标记。
+ * `.git` 只核对 commit，因为 git 运行时会改写 index、logs 等文件；其余条目逐项比较内容。
+ * 任一条目无法对应都按不一致处理，调用方继续保留目录并停止。
+ */
+async function compareUnmanagedGeneralDirectory(
+  directoryPath: string,
+  expectedSourcePath: string
+): Promise<{ identical: true } | { identical: false; reason: string }> {
+  const source = path.resolve(expectedSourcePath);
+  const expectedCommit = path.basename(path.dirname(source)).toLowerCase();
+  let sourceStat;
+  try {
+    sourceStat = await fs.lstat(source);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { identical: false, reason: `Store 来源不存在: ${source}` };
+    }
+    throw err;
+  }
+  if (!sourceStat.isDirectory() || sourceStat.isSymbolicLink()) {
+    return { identical: false, reason: `Store 来源不是实体目录: ${source}` };
+  }
+
+  const comparableEntries = async (dir: string): Promise<Map<string, import('fs').Dirent>> =>
+    new Map(
+      (await fs.readdir(dir, { withFileTypes: true }))
+        .filter((entry) =>
+          entry.name !== MATERIALIZATION_MARKER &&
+          !PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name)
+        )
+        .map((entry) => [entry.name, entry])
+    );
+  const [projectEntries, storeEntries] = await Promise.all([
+    comparableEntries(directoryPath),
+    comparableEntries(source),
+  ]);
+
+  for (const name of PROJECT_MUTABLE_SHARED_DIRECTORIES) {
+    const projectStat = await fs.lstat(path.join(directoryPath, name)).catch(
+      (err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return null;
+        throw err;
+      }
+    );
+    if (projectStat && !projectStat.isDirectory()) {
+      return { identical: false, reason: `项目可变共享项不是目录: ${name}` };
+    }
+  }
+  const ownerStoreCommitPath = path.dirname(source);
+  const extra: string[] = [];
+  let nestedChange: string | null = null;
+  for (const name of [...projectEntries.keys()].filter((entry) => !storeEntries.has(entry)).sort()) {
+    // 父库副本中由 td 装入的嵌套依赖不算多出条目，但父库被整体替换时它们必须未修改。
+    const nested = await inspectNestedDependencyEntry(path.join(directoryPath, name), ownerStoreCommitPath, {
+      verify: true,
+    });
+    if (!nested.nested) extra.push(name);
+    else if (!nested.unchanged && !nestedChange) {
+      nestedChange = `嵌套依赖有本地修改: ${name}${nested.reason ? `（${nested.reason}）` : ''}`;
+    }
+  }
+  if (extra.length > 0) {
+    return { identical: false, reason: `项目目录多出条目: ${extra.join(',')}` };
+  }
+  if (nestedChange) return { identical: false, reason: nestedChange };
+  const missing = [...storeEntries.keys()].filter((name) => !projectEntries.has(name));
+  if (missing.length > 0) {
+    return { identical: false, reason: `项目目录缺少条目: ${missing.sort().join(',')}` };
+  }
+
+  for (const name of [...projectEntries.keys()].sort()) {
+    const projectEntry = path.join(directoryPath, name);
+    if (name === '.git') {
+      const actualCommit = (await detectLocalCommit(directoryPath))?.toLowerCase() ?? null;
+      if (!actualCommit || !actualCommit.startsWith(expectedCommit)) {
+        return {
+          identical: false,
+          reason: `.git commit 不匹配: expected=${expectedCommit}, actual=${actualCommit ?? 'unknown'}`,
+        };
+      }
+      continue;
+    }
+    if (!(await sharedEntriesEqual(projectEntry, path.join(source, name)))) {
+      if (
+        (await isPhysicalDirectory(projectEntry)) &&
+        (await isPhysicalDirectory(path.join(source, name)))
+      ) {
+        const comparison = await compareSharedDirectoryIgnoringNested(
+          projectEntry,
+          path.join(source, name),
+          ownerStoreCommitPath,
+          'require-unchanged',
+          directoryPath
+        );
+        if (comparison.identical) continue;
+        if (comparison.reason.startsWith('嵌套依赖有本地修改')) return comparison;
+      }
+      return { identical: false, reason: `共享项内容不匹配: ${name}` };
+    }
+  }
+  return { identical: true };
 }
 
 /**
@@ -617,6 +943,11 @@ export async function createManagedGeneralProjectDirectory(
   if (inspection.state === 'managed-copy-other-source') {
     throw new Error(
       `General 项目受管副本来源不同，需要先由项目事务备份: ${target}`
+    );
+  }
+  if (inspection.state === 'unmanaged-identical-copy') {
+    throw new Error(
+      `General 项目目录与 Store 一致但缺少标记，需要先由项目事务备份后接管: ${target}`
     );
   }
   if (inspection.state === 'physical-directory' || inspection.state === 'other-node') {

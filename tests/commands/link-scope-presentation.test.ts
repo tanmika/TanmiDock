@@ -187,6 +187,49 @@ describe('link 单作用域命令展示适配器', () => {
     expectNoUndefinedOutput();
   });
 
+  it('--only 之后说明配置快照是否更新，未更新时列出未同步的依赖并提示完整 td link', () => {
+    defaultLinkScopePresentation.present({
+      kind: 'scope',
+      action: 'only-cache-refreshed',
+      configPaths: ['3rdparty/codepac-dep.json', '3rdparty/codepac-dep-inner.json'],
+    });
+    defaultLinkScopePresentation.present({
+      kind: 'scope',
+      action: 'only-cache-skipped',
+      unsynced: [
+        { name: '3rdparty/libA', reason: 'selected-not-linked' },
+        { name: '3rdparty/libB', reason: 'not-linked' },
+        { name: '3rdparty/libC', reason: 'not-registered' },
+        { name: '3rdparty/libP/dependencies/codepac-dep.json', reason: 'nested-cache-stale' },
+        { name: '3rdparty/codepac-dep.json', reason: 'declaration-error' },
+        { name: '3rdparty/libF', reason: 'not-linked' },
+      ],
+    });
+    defaultLinkScopePresentation.present({
+      kind: 'scope',
+      action: 'only-cache-skipped',
+      unsynced: [{ name: '其余依赖', reason: 'remainder-unknown' }],
+    });
+
+    expect(logger.info).toHaveBeenCalledWith(
+      '其余依赖均已按声明同步，已更新 .cache 配置快照: ' +
+        '3rdparty/codepac-dep.json, 3rdparty/codepac-dep-inner.json'
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      '.cache 配置快照未更新: 6 项依赖未按声明同步 - ' +
+        '3rdparty/libA（本次未链接成功）、3rdparty/libB（未链接到声明的版本）、' +
+        '3rdparty/libC（未登记声明的版本）、' +
+        '3rdparty/libP/dependencies/codepac-dep.json（嵌套配置快照未同步）、' +
+        '3rdparty/codepac-dep.json（依赖声明解析出错） 等。' +
+        '依赖校验（如 checkValid.js）仍会提示重新安装依赖，请执行完整的 td link'
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      '.cache 配置快照未更新: 1 项依赖未按声明同步 - 其余依赖（无法核对）。' +
+        '依赖校验（如 checkValid.js）仍会提示重新安装依赖，请执行完整的 td link'
+    );
+    expectNoUndefinedOutput();
+  });
+
   it('并行进度期间由进度管理器输出，避免直接写入终端日志', () => {
     const manager = {
       log: vi.fn(),

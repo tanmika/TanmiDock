@@ -62,6 +62,10 @@ export function createLinkCommand(): Command {
     .option('--config <names...>', '指定可选配置名称 (如 inner，可多选)')
     .option('--skip-action, --skip_action, -sa <names...>', '按 action.name 跳过指定嵌套 action')
     .option('--no-submodules', '不检测 git submodule 依赖')
+    .option('--soft <libs...>', 'General 依赖改用符号链接 (库名可多选或逗号分隔，all 表示全部)')
+    .option('--hard <libs...>', 'General 依赖改用实体副本 (库名可多选或逗号分隔，all 表示全部)')
+    .option('--force', 'General 依赖目录有本地修改时，备份到 ~/.tanmi-dock/backups 后覆盖')
+    .option('--only <libs...>', '只处理指定的库及其嵌套依赖 (库名可多选或逗号分隔)，其他库保持不变')
     .addHelpText(
       'after',
       `${getPlatformHelpText()}
@@ -75,7 +79,22 @@ export function createLinkCommand(): Command {
   td link -y                    跳过确认，自动执行
   td link --config inner          使用 codepac-dep-inner.json
   td link --skip-action prepareNested       跳过指定 action.name
-  td link --no-submodules       跳过 git submodule 检测`
+  td link --no-submodules       跳过 git submodule 检测
+  td link --soft libnvapi libQtAV  指定 General 依赖改用符号链接
+  td link --soft all            全部 General 依赖改用符号链接
+  td link --hard libnvapi       指定 General 依赖改回实体副本
+  td link --soft all --force    有本地修改时备份后覆盖
+  td link --only libPixCook     只检查、下载、链接 libPixCook（含其嵌套依赖）
+  td link -y -p ios --only libA,libB   非交互地只处理两个库
+
+General 依赖形态:
+  未指定 --soft/--hard 时，已是正确符号链接或实体副本的保持不变，新建的使用实体副本
+
+--only:
+  只接受配置中直接声明的库名；嵌套依赖随所在父库一起处理，不能单独指定。
+  其他库的链接、本地内容与登记保持不变。
+  项目 .cache 中的 CodePac 配置快照只在其余依赖也都已按声明链接时更新；
+  否则保持旧快照并提示执行完整的 td link`
     )
     .action(async (projectPath: string, options) => {
       try {
@@ -103,6 +122,10 @@ interface LinkOptions {
   config?: string[];
   skipAction?: string[];
   submodules: boolean; // commander --no-xxx 自动为 boolean，默认 true
+  soft?: string[];
+  hard?: string[];
+  force?: boolean;
+  only?: string[];
 }
 
 /**
@@ -115,7 +138,9 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
       `resolvedInput=${path.resolve(projectPath)}, platforms=${options.platform?.join(',') ?? 'interactive'}, ` +
       `configs=${options.config?.join(',') ?? 'interactive'}, download=${options.download !== false}, ` +
       `dryRun=${options.dryRun === true}, yes=${options.yes === true}, ` +
-      `submodules=${options.submodules !== false}, skipActions=${options.skipAction?.join(',') ?? 'none'}`
+      `submodules=${options.submodules !== false}, skipActions=${options.skipAction?.join(',') ?? 'none'}, ` +
+      `soft=${options.soft?.join(',') ?? 'none'}, hard=${options.hard?.join(',') ?? 'none'}, ` +
+      `force=${options.force === true}, only=${options.only?.join(',') ?? 'all'}`
   );
   try {
     const result = await new LinkCoordinator().execute({
@@ -130,6 +155,10 @@ export async function linkProject(projectPath: string, options: LinkOptions): Pr
         skipAction: options.skipAction,
         submodules: options.submodules !== false,
         interactive: process.stdout.isTTY === true,
+        soft: options.soft,
+        hard: options.hard,
+        force: options.force === true,
+        only: options.only,
       },
       interaction: defaultLinkPresentation,
       presentation: defaultLinkCoordinatorPresentation,

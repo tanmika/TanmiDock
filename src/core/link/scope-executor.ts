@@ -10,7 +10,7 @@ import {
   resolveSparseConfig,
   getBaseKeyForCodepac,
 } from '../platform.js';
-import type { OptionalConfigInfo } from '../parser.js';
+import { buildActionExecutionPlan, type OptionalConfigInfo } from '../parser.js';
 import {
   DependencyRequestTracker,
   type DependencyScopeAction,
@@ -70,7 +70,10 @@ import {
   LinkDependencyClassifier,
   type RequestedPlatformStoreState,
 } from './dependency-classifier.js';
+import type { GeneralLayoutPolicy } from './general-layout-policy.js';
 import { NestedDependencyCoordinator } from './nested-dependency-coordinator.js';
+import { synchronizeLinkOnlyCache } from './only-cache-sync.js';
+import type { LinkOnlyRemainder } from './only-selection.js';
 import {
   LinkPlatformSupplementCoordinator,
   type PlatformSupplementAssessment,
@@ -125,6 +128,15 @@ export interface LinkScopeRequest {
   optionalConfigs?: OptionalConfigInfo[];
   scope?: string;
   skipActions?: string[];
+  /** 本次命令的 General 布局策略（--soft/--hard/--force）；省略时保持已有形态。 */
+  generalLayoutPolicy?: GeneralLayoutPolicy;
+  /**
+   * `--only` 选中的顶层库名。设置后本 scope 只处理这些库及其目录内 action 展开的嵌套依赖，
+   * 其他库保持不变；scope 级 CodePac 缓存快照只在其余依赖也都已同步时更新。
+   */
+  onlyLibs?: ReadonlySet<string>;
+  /** `--only` 未处理的依赖声明，用于核对其余依赖是否已同步；省略时不更新缓存快照。 */
+  onlyRemainder?: LinkOnlyRemainder;
   generalLayoutConversions: GeneralLayoutConversionQueue;
   platformLayoutConversions: PlatformLayoutConversionQueue;
   dependencyRequests: DependencyRequestTracker;
@@ -892,6 +904,46 @@ export function resolveUnavailablePlatforms(
   };
 }
 
+// ============ --only 范围筛选 ============
+
+/**
+ * 只保留选中的顶层库，以及配置目录位于这些库目录内的 action（即这些库自身的嵌套依赖）。
+ * 无法解析的 action 不属于任何选中库，按跳过处理，完整 link 时仍由原流程报告。
+ */
+export function selectOnlyLibraries(
+  onlyLibs: ReadonlySet<string>,
+  configPath: string,
+  dependencies: ParsedDependency[],
+  actions: DependencyScopeAction[]
+): { dependencies: ParsedDependency[]; actions: DependencyScopeAction[]; skippedActions: string[] } {
+  const selected = dependencies.filter((dependency) => onlyLibs.has(dependency.libName));
+  const thirdPartyDir = path.dirname(configPath);
+  const selectedRoots = selected.map((dependency) => path.join(thirdPartyDir, dependency.libName));
+  const keptActions: DependencyScopeAction[] = [];
+  const skippedActions: string[] = [];
+  for (const candidate of actions) {
+    let nestedConfigDir: string | null = null;
+    try {
+      nestedConfigDir = path.dirname(
+        buildActionExecutionPlan(candidate.action, {
+          parentConfigPath: candidate.parentConfigPath,
+          parentTargetDir: candidate.parentTargetDir,
+        })
+          .nestedConfigPath
+      );
+    } catch {
+      nestedConfigDir = null;
+    }
+    const owned = nestedConfigDir !== null && selectedRoots.some((root) => {
+      const relative = path.relative(root, nestedConfigDir!);
+      return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+    });
+    if (owned) keptActions.push(candidate);
+    else skippedActions.push(candidate.action.name ?? candidate.action.command);
+  }
+  return { dependencies: selected, actions: keptActions, skippedActions };
+}
+
 // ============ SubmoduleConfig 扩展（带选择的可选配置） ============
 
 
@@ -1004,6 +1056,8 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
   let configVars: Record<string, string> | undefined;
   let selectedActions: DependencyScopeAction[] = [];
   let cacheConfigPaths = [configPath];
+  // --only 时本 scope 的配置快照延后处理：选中的库处理完并核对其余依赖后再决定是否更新。
+  let onlyCacheConfigPaths: string[] = [];
 
   try {
     const scopeResult = await planningService.prepareScope({
@@ -1065,6 +1119,27 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
     configVars = scopeResult.vars;
     selectedActions = scopeResult.actions;
     cacheConfigPaths = scopeResult.configPaths;
+    if (params.onlyLibs) {
+      const selection = selectOnlyLibraries(
+        params.onlyLibs,
+        configPath,
+        dependencies,
+        selectedActions
+      );
+      debug(
+        `[link] --only 范围筛选: project=${projectRoot}, scope=${scopeName}, ` +
+          `only=${[...params.onlyLibs].join(',')}, dependencies=${dependencies.length}->${selection.dependencies.length}, ` +
+          `actions=${selectedActions.length}->${selection.actions.length}, ` +
+          `skippedActions=${selection.skippedActions.join(',') || 'none'}, ` +
+          'cacheSync=deferred-until-remainder-verified'
+      );
+      dependencies = selection.dependencies;
+      selectedActions = selection.actions;
+      // 缓存快照描述整份配置；只处理部分库时直接写入会让未处理的库显示为已同步，
+      // 因此改为处理完成后核对其余依赖，全部同步才写入。
+      onlyCacheConfigPaths = cacheConfigPaths;
+      cacheConfigPaths = [];
+    }
     for (const optionalConfig of optionalConfigs ?? []) {
       const count = scopeResult.nodes.filter(
         (node) => node.configPath === optionalConfig.path
@@ -1105,6 +1180,7 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
     repairStore: !dryRun,
     upgradeLegacy: download && !dryRun,
     presentation,
+    generalLayoutPolicy: params.generalLayoutPolicy,
     operations: {
       assertRepairAllowed: (dependency, stage) =>
         assertNoUnknownIntegrityVersionsBeforeRepair(registry, dependency, stage),
@@ -3045,6 +3121,7 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
       dependencyRequests,
       planningService,
       presentation,
+      generalLayoutPolicy: params.generalLayoutPolicy,
     });
 
     // 10. 同步 cache 文件
@@ -3128,6 +3205,34 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
         generalDependencyKeys.has(identityKey),
         scope
       );
+    }
+
+    // 12. --only：其余依赖也都已同步时才更新配置快照
+    if (params.onlyLibs) {
+      params.reportStage?.('synchronizing-project-cache', `sync-only-project-cache:${scopeName}`);
+      await synchronizeLinkOnlyCache({
+        scopeName,
+        scope,
+        configPaths: onlyCacheConfigPaths,
+        selected: classified.map((item) => ({
+          libName: item.dependency.libName,
+          commit: item.dependency.commit,
+          linkedPath: path.relative(projectRoot, item.localPath),
+        })),
+        linkedDeps,
+        remainder: params.onlyRemainder,
+        platforms,
+        resolveAvailability: (dependency) => ({
+          unavailablePlatforms: resolveUnavailablePlatforms(registry, dependency).platforms,
+          isGeneral:
+            registry.getLibrary(registry.getLibraryKey(dependency.libName, dependency.commit))
+              ?.isGeneral === true,
+        }),
+        projectRoot,
+        storePath,
+        transaction: tx,
+        presentation,
+      });
     }
 
     return {

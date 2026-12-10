@@ -5,6 +5,7 @@ import { createInitCommand } from './commands/init.js';
 import { createLinkCommand } from './commands/link.js';
 import { createStatusCommand } from './commands/status.js';
 import { createCleanCommand } from './commands/clean.js';
+import { createCacheCommand } from './commands/cache.js';
 import { createUnlinkCommand } from './commands/unlink.js';
 import { createConfigCommand } from './commands/config.js';
 import { createMigrateCommand } from './commands/migrate.js';
@@ -16,6 +17,7 @@ import { createCalibrateCommand } from './commands/calibrate.js';
 import { showDashboard } from './commands/dashboard.js';
 import { releaseGlobalLock } from './utils/global-lock.js';
 import { processRunner } from './core/download/process-runner.js';
+import { cleanupActiveDownloadTempDirs } from './core/download/dependency-download-service.js';
 import { formatVersionedError } from './utils/app-version.js';
 
 // 读取 package.json 版本
@@ -33,6 +35,9 @@ async function gracefulShutdown(signal: string, exitCode: number): Promise<void>
   console.log('[info] 正在终止外部下载进程，随后保留事务日志供下一次命令恢复');
 
   await processRunner.shutdown(signal === 'SIGINT' ? 'SIGINT' : 'SIGTERM');
+
+  // 外部下载进程已终止，删除本进程留下的下载临时目录；Store 导入与项目事务由日志在下次命令恢复。
+  await cleanupActiveDownloadTempDirs().catch(() => undefined);
 
   // 释放全局锁
   await releaseGlobalLock();
@@ -96,6 +101,7 @@ program.addCommand(createInitCommand());
 program.addCommand(createLinkCommand());
 program.addCommand(createStatusCommand());
 program.addCommand(createCleanCommand());
+program.addCommand(createCacheCommand());
 program.addCommand(createUnlinkCommand());
 program.addCommand(createConfigCommand());
 program.addCommand(createMigrateCommand());

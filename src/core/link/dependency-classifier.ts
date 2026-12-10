@@ -10,6 +10,7 @@ import type { ClassifiedDependency, ParsedDependency } from '../../types/index.j
 import type RegistryManager from '../registry.js';
 import type { LinkScopePresentation, LinkStoreStage } from './types.js';
 import { classifyLinkStatus } from './project-coordinator.js';
+import type { GeneralLayoutPolicy } from './general-layout-policy.js';
 
 function formatVariableKeys(vars: Record<string, string> | undefined): string {
   return Object.keys(vars ?? {}).sort().join(',') || 'none';
@@ -110,6 +111,8 @@ export interface LinkDependencyClassifierRequest {
   upgradeLegacy: boolean;
   presentation: LinkScopePresentation;
   operations: LinkDependencyClassifierOperations;
+  /** 本次命令的 General 布局策略（--soft/--hard/--force）；省略时保持已有形态。 */
+  generalLayoutPolicy?: GeneralLayoutPolicy;
 }
 
 export class LinkDependencyClassifier {
@@ -158,6 +161,7 @@ export class LinkDependencyClassifier {
       upgradeLegacy,
       presentation,
       operations,
+      generalLayoutPolicy,
     } = request;
     const result: ClassifiedDependency[] = [];
     const thirdPartyDir = path.dirname(configPath);
@@ -293,7 +297,8 @@ export class LinkDependencyClassifier {
           localPath,
           storeCommitPath,
           isGeneral,
-          existing
+          existing,
+          generalLayoutPolicy
         );
       } else if (pathStatus === 'directory') {
         const localEntries = await fs.readdir(localPath, { withFileTypes: true });
@@ -368,13 +373,15 @@ export class LinkDependencyClassifier {
     localPath: string,
     storeCommitPath: string,
     isGeneral: boolean,
-    existingPlatforms: string[]
+    existingPlatforms: string[],
+    generalLayoutPolicy?: GeneralLayoutPolicy
   ): Promise<DependencyStatus> {
     const status = await classifyLinkStatus(
       localPath,
       storeCommitPath,
       isGeneral,
-      existingPlatforms
+      existingPlatforms,
+      generalLayoutPolicy
     );
     return {
       linked: DependencyStatus.LINKED,

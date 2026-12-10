@@ -96,6 +96,15 @@ export type LinkScopeExecutionStage =
   | 'synchronizing-project-cache'
   | 'summarizing-real-registrations';
 
+/** `--only` 之后配置快照不能更新的原因：选中的库或其余依赖没有按声明同步。 */
+export type LinkOnlyUnsyncedReason =
+  | 'selected-not-linked'
+  | 'remainder-unknown'
+  | 'declaration-error'
+  | 'not-registered'
+  | 'not-linked'
+  | 'nested-cache-stale';
+
 type ScopePresentationEvent<Action extends string, Fields = object> =
   Action extends unknown ? { kind: 'scope'; action: Action } & Fields : never;
 type DependencyPresentationEvent<Action extends string, Fields = object> =
@@ -159,6 +168,10 @@ type LinkScopeEvent =
   | ScopePresentationEvent<'missing-download-disabled', { libName: string; commit: string }>
   | ScopePresentationEvent<'dependency-overridden', DependencyOverridePresentationFields>
   | ScopePresentationEvent<'nested-actions-found', { dependencyCount: number }>
+  | ScopePresentationEvent<'only-cache-refreshed', { configPaths: string[] }>
+  | ScopePresentationEvent<'only-cache-skipped', {
+      unsynced: Array<{ name: string; reason: LinkOnlyUnsyncedReason }>;
+    }>
   | ScopePresentationEvent<'section-break' | 'blank-line'>;
 
 type LinkDependencyEvent =

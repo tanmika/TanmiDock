@@ -17,6 +17,7 @@ import {
   type LinkProjectTransaction,
 } from '../../src/core/link/types.js';
 import { setLogLevel } from '../../src/utils/logger.js';
+import { createGeneralLayoutPolicy } from '../../src/core/link/general-layout-policy.js';
 import { EXIT_CODES } from '../../src/utils/exit-codes.js';
 
 class RecordingTransaction implements LinkProjectTransaction {
@@ -306,6 +307,177 @@ describe('LinkProjectCoordinator', () => {
 
     expect(transaction.prepared).toEqual([]);
     await expect(fs.readFile(path.join(targetPath, 'user.txt'), 'utf8')).resolves.toBe('keep');
+  });
+
+  it('接管内容与 Store 一致但缺少标记的 General 目录', async () => {
+    const sharedPath = await createGeneralStore('general-lib', 'commit-e');
+    const targetPath = path.join(projectRoot, '3rdparty', 'general-lib');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.copyFile(path.join(sharedPath, 'config.h'), path.join(targetPath, 'config.h'));
+
+    await expect(
+      classifyLinkStatus(targetPath, path.dirname(sharedPath), true, [])
+    ).resolves.toBe('relink');
+    const result = await coordinator.apply({
+      requestId: 'general-adopt',
+      stage: 'top-level-existing',
+      libName: 'general-lib',
+      commit: 'commit-e',
+      projectRoot,
+      targetPath,
+      layout: 'general',
+      storeSharedPath: sharedPath,
+    });
+
+    expect(result).toMatchObject({
+      status: 'completed',
+      previousState: 'unmanaged-identical-copy',
+      changed: true,
+    });
+    expect(transaction.prepared).toEqual([{ target: targetPath, source: sharedPath }]);
+    await expect(isMaterializedStoreDirectory(targetPath, sharedPath)).resolves.toBe(true);
+  });
+
+  it('未受管 General 目录内容不一致时报告原因', async () => {
+    const sharedPath = await createGeneralStore('general-lib', 'commit-f');
+    const targetPath = path.join(projectRoot, '3rdparty', 'general-lib');
+    await fs.mkdir(targetPath, { recursive: true });
+    await fs.writeFile(path.join(targetPath, 'config.h'), 'edited');
+
+    await expect(
+      classifyLinkStatus(targetPath, path.dirname(sharedPath), true, [])
+    ).rejects.toThrow(`General 链接: ${targetPath}（共享项内容不匹配: config.h）`);
+    await expect(fs.readFile(path.join(targetPath, 'config.h'), 'utf8')).resolves.toBe('edited');
+  });
+
+  describe('General 布局 --soft/--hard/--force', () => {
+    const generalRequest = (
+      libName: string,
+      commit: string,
+      sharedPath: string,
+      targetPath: string
+    ) => ({
+      requestId: `layout:${libName}`,
+      stage: 'top-level-existing' as const,
+      libName,
+      commit,
+      projectRoot,
+      targetPath,
+      layout: 'general' as const,
+      storeSharedPath: sharedPath,
+    });
+
+    it('--soft 把受管副本换成指向 Store 的符号链接', async () => {
+      const sharedPath = await createGeneralStore('soft-lib', 'commit-s1');
+      const targetPath = path.join(projectRoot, '3rdparty', 'soft-lib');
+      await coordinator.apply(generalRequest('soft-lib', 'commit-s1', sharedPath, targetPath));
+      await expect(isMaterializedStoreDirectory(targetPath, sharedPath)).resolves.toBe(true);
+
+      const soft = new LinkProjectCoordinator(
+        transaction,
+        createGeneralLayoutPolicy({ soft: ['soft-lib'] })
+      );
+      const result = await soft.apply(
+        generalRequest('soft-lib', 'commit-s1', sharedPath, targetPath)
+      );
+
+      expect(result).toMatchObject({ previousState: 'managed-copy', changed: true });
+      expect((await fs.lstat(targetPath)).isSymbolicLink()).toBe(true);
+      expect(await fs.realpath(targetPath)).toBe(await fs.realpath(sharedPath));
+    });
+
+    it('--soft 新建时直接创建符号链接，再次执行保持不变', async () => {
+      const sharedPath = await createGeneralStore('soft-new', 'commit-s2');
+      const targetPath = path.join(projectRoot, '3rdparty', 'soft-new');
+      const soft = new LinkProjectCoordinator(
+        transaction,
+        createGeneralLayoutPolicy({ soft: ['all'] })
+      );
+
+      await soft.apply(generalRequest('soft-new', 'commit-s2', sharedPath, targetPath));
+      expect((await fs.lstat(targetPath)).isSymbolicLink()).toBe(true);
+
+      const again = await soft.apply(
+        generalRequest('soft-new', 'commit-s2', sharedPath, targetPath)
+      );
+      expect(again).toMatchObject({ previousState: 'legacy-store-link', changed: false });
+    });
+
+    it('不带参数时保留已有符号链接，--hard 时换成受管副本', async () => {
+      const sharedPath = await createGeneralStore('hard-lib', 'commit-h1');
+      const targetPath = path.join(projectRoot, '3rdparty', 'hard-lib');
+      await fs.mkdir(path.dirname(targetPath), { recursive: true });
+      await fs.symlink(sharedPath, targetPath, 'dir');
+
+      const kept = await coordinator.apply(
+        generalRequest('hard-lib', 'commit-h1', sharedPath, targetPath)
+      );
+      expect(kept).toMatchObject({ previousState: 'legacy-store-link', changed: false });
+      expect((await fs.lstat(targetPath)).isSymbolicLink()).toBe(true);
+
+      const hard = new LinkProjectCoordinator(
+        transaction,
+        createGeneralLayoutPolicy({ hard: ['hard-lib'] })
+      );
+      const converted = await hard.apply(
+        generalRequest('hard-lib', 'commit-h1', sharedPath, targetPath)
+      );
+      expect(converted).toMatchObject({ previousState: 'legacy-store-link', changed: true });
+      expect((await fs.lstat(targetPath)).isSymbolicLink()).toBe(false);
+      await expect(isMaterializedStoreDirectory(targetPath, sharedPath)).resolves.toBe(true);
+    });
+
+    it('--force 先把有本地修改的目录备份到 backups 再覆盖', async () => {
+      const home = path.join(root, 'home');
+      const originalHome = process.env.TANMI_DOCK_HOME;
+      process.env.TANMI_DOCK_HOME = home;
+      try {
+        const sharedPath = await createGeneralStore('forced-lib', 'commit-f1');
+        const targetPath = path.join(projectRoot, '3rdparty', 'forced-lib');
+        await fs.mkdir(targetPath, { recursive: true });
+        await fs.writeFile(path.join(targetPath, 'config.h'), 'edited');
+        const policy = createGeneralLayoutPolicy({ soft: ['forced-lib'], force: true, yes: true });
+
+        await expect(
+          classifyLinkStatus(targetPath, path.dirname(sharedPath), true, [], policy)
+        ).resolves.toBe('relink');
+        const forced = new LinkProjectCoordinator(transaction, policy);
+        const result = await forced.apply(
+          generalRequest('forced-lib', 'commit-f1', sharedPath, targetPath)
+        );
+
+        expect(result).toMatchObject({ previousState: 'physical-directory', changed: true });
+        expect((await fs.lstat(targetPath)).isSymbolicLink()).toBe(true);
+        const [backupRun] = await fs.readdir(path.join(home, 'backups'));
+        const backupFile = path.join(
+          home, 'backups', backupRun, path.basename(projectRoot),
+          '3rdparty', 'forced-lib', 'config.h'
+        );
+        await expect(fs.readFile(backupFile, 'utf8')).resolves.toBe('edited');
+      } finally {
+        if (originalHome === undefined) delete process.env.TANMI_DOCK_HOME;
+        else process.env.TANMI_DOCK_HOME = originalHome;
+      }
+    });
+
+    it('未获授权时 --soft 也不会覆盖有本地修改的目录，并提示 --force', async () => {
+      const sharedPath = await createGeneralStore('kept-lib', 'commit-k1');
+      const targetPath = path.join(projectRoot, '3rdparty', 'kept-lib');
+      await fs.mkdir(targetPath, { recursive: true });
+      await fs.writeFile(path.join(targetPath, 'config.h'), 'edited');
+      const policy = createGeneralLayoutPolicy({ soft: ['kept-lib'], yes: true });
+
+      await expect(
+        classifyLinkStatus(targetPath, path.dirname(sharedPath), true, [], policy)
+      ).rejects.toThrow('可加 --force 备份原目录并覆盖');
+      await expect(
+        new LinkProjectCoordinator(transaction, policy).apply(
+          generalRequest('kept-lib', 'commit-k1', sharedPath, targetPath)
+        )
+      ).rejects.toThrow('未受管内容');
+      expect(transaction.prepared).toEqual([]);
+      await expect(fs.readFile(path.join(targetPath, 'config.h'), 'utf8')).resolves.toBe('edited');
+    });
   });
 
   it('本地 General 吸收完成后可以事务化替换原目录', async () => {

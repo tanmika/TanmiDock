@@ -10,6 +10,7 @@
 - [status - 查看状态](#status---查看状态)
 - [projects - 项目列表](#projects---项目列表)
 - [clean - 清理库](#clean---清理库)
+- [cache prune - 一次性清理缓存](#cache-prune---一次性清理缓存)
 - [calibrate - 空间校准](#calibrate---空间校准)
 - [unlink - 取消链接](#unlink---取消链接)
 - [config - 配置管理](#config---配置管理)
@@ -147,6 +148,30 @@ tanmi-dock link [path] [options]
 | `--dry-run` | 只显示将要执行的操作 |
 | `--config <names...>` | 指定一个或多个可选配置名称，例如 `inner` |
 | `--no-submodules` | 不检测 git submodule 依赖 |
+| `--only <libs...>` | 只检查、下载、链接指定的库及其嵌套依赖，库名可多选或逗号分隔；其他库保持不变 |
+
+### 只处理指定库（--only）
+
+`--only` 只处理配置中直接声明的库（主项目、可选配置和 submodule 中的 `repos`）：
+
+```bash
+td link --only libPixCook
+td link -y -p ios android --only libA,libB
+```
+
+- 只对选中的库做分类、下载、链接；其他库不下载、不修改，项目中的链接与本地内容不动（需要更新 `.cache` 配置快照时会只读核对它们，见下）。
+- 选中库的嵌套依赖一并处理：配置目录位于选中库目录内的 action（如 `codepac install ... --configdir libPixPie`）会展开并链接，其他 action 跳过。嵌套依赖不能单独指定，指定时报错并提示其父库。
+- 登记表增量更新：选中库及其目录内的依赖按本次结果更新（版本变化时旧版本的 `usedBy` 去掉该项目并记录 `unlinkedAt`）；其他依赖条目和引用原样保留，不重新核对磁盘；项目的平台列表取原值与本次平台的并集，可选配置与 submodule 选择保持原值。
+- 项目 `.cache` 中的 CodePac 配置快照描述整份配置（项目里的 `checkValid.js` 等依赖校验靠它判断是否需要重新安装依赖），因此只在整份配置声明的依赖都已同步时更新：
+  - 快照已与配置一致时不做任何事。
+  - 否则在选中的库处理完后只读核对其余依赖（含未选中库的嵌套依赖）：项目登记中是声明的版本、磁盘上的链接确实指向 Store 中该版本、登记过的平台链接都还在，未选中库的嵌套配置快照也已同步，且依赖声明没有解析错误。全部满足并且选中的库本次都链接成功时更新快照。
+  - 请求的平台对某个库全部已知不可用（`td unavailable` 手动标记或下载后自动记录，如只有 Windows 产物的库在 macOS 上）时，完整 `td link` 也会跳过它，这样的库没有链接不算未同步。
+  - 有任何一项不满足时保持旧快照，并提示未同步的依赖和"请执行完整的 td link"；此时依赖校验仍会失败。核对不修改未选中的库，也不写它们的嵌套配置快照。
+  - 核对不比较本次 `-p` 指定的平台是否都已链接到其余库。
+  - `--dry-run` 不更新快照。
+- 指定的库不在依赖声明中时以退出码 `2` 报错并列出可选库名。
+- 可与 `--dry-run`、`--soft`/`--hard`、`--force`、`--no-download`、`-p`、`--config` 组合；`--soft all` 等布局参数只作用于本次处理的库。
+- `--only` 接收多个值，项目路径请写在选项之前（`td link ~/proj --only libA`）或使用逗号分隔，避免路径被当作库名。
 
 ### 可选配置
 
@@ -517,6 +542,17 @@ tanmi-dock clean [options]
 |------|------|
 | `--dry-run` | 只显示将要清理的内容 |
 | `--force` | 跳过确认提示 |
+| `--strategy <name>` | 本次使用的清理策略：`unreferenced` / `unused` / `capacity` / `manual`，不修改配置 |
+| `--unused-days <N>` | 本次按"无引用超过 N 天"清理（正整数），隐含 `unused` 策略，不修改配置 |
+| `--json` | 以 JSON 输出计划或结果，需配合 `--dry-run` 或 `--force`；不能用于 `manual` 策略 |
+
+未指定 `--strategy` 与 `--unused-days` 时使用配置中的 `cleanStrategy` 与 `unusedDays`。`--unused-days` 只能单独使用或与 `--strategy unused` 一起使用。
+
+### unused 策略与 unlinkedAt
+
+`unused` 策略按 StoreEntry 的 `unlinkedAt`（最后一个项目引用被移除的时间）计时：`unlink`、`unlink --release`、`link` 更换版本和 `clean` 清理失效项目时会记录该时间，重新被引用时清除。
+
+没有 `unlinkedAt` 的无引用条目（早期版本写入的数据）无法判断无引用时长，`unused` 策略不会清理它们，文本输出会单独列出，JSON 输出放在 `unknownUnlinkedAt` 中。需要清理这些条目时使用 `td clean --strategy unreferenced`。
 
 ### 交互流程
 
@@ -565,6 +601,183 @@ $ tanmi-dock clean
 [info] 扫描 Store...
 [ok] 没有需要清理的库
 ```
+
+#### 4. 单次指定天数
+
+```bash
+$ tanmi-dock clean --unused-days 14 --dry-run
+
+[info] 扫描 Store...
+
+[info] 无引用但尚未达到清理条件的库 (1 个):
+[hint]   - boost/e4f5g6h/macOS - 还剩 9 天
+
+[info] 无引用但缺少无引用时间记录的库 (1 个)，unused 策略不会清理:
+[hint]   - zlib/m0n1o2p/macOS
+[hint] 需要清理时可运行: td clean --strategy unreferenced
+
+╭─ 将清理 (unused (超过 14 天) 策略): ─╮
+  - oldlib/q3r4s5t (完整版本) (120.8 MB)
+
+[info] 预计释放: 120.8 MB
+
+[hint] 运行 tanmi-dock clean 执行清理
+```
+
+#### 5. JSON 输出
+
+```bash
+$ tanmi-dock clean --unused-days 14 --dry-run --json
+{
+  "command": "clean",
+  "dryRun": true,
+  "strategy": "unused",
+  "strategySource": "cli",
+  "unusedDays": 14,
+  "unusedDaysSource": "cli",
+  "staleProjects": 0,
+  "pending": [
+    {
+      "libName": "boost",
+      "commit": "e4f5g6h...",
+      "platform": "macOS",
+      "storeKey": "boost:e4f5g6h...:macOS",
+      "registeredBytes": 838860800,
+      "unlinkedAt": 1763337600000,
+      "daysLeft": 9
+    }
+  ],
+  "unknownUnlinkedAt": [
+    {
+      "libName": "zlib",
+      "commit": "m0n1o2p...",
+      "platform": "macOS",
+      "storeKey": "zlib:m0n1o2p...:macOS",
+      "registeredBytes": 52743372
+    }
+  ],
+  "status": "planned",
+  "plan": {
+    "id": "a1b2c3d4",
+    "reason": "unused",
+    "expectedRelease": { "bytes": 126667571, "quality": "exact", "basis": "recorded" },
+    "groups": [
+      {
+        "libName": "oldlib",
+        "commit": "q3r4s5t...",
+        "deleteKind": "commit",
+        "storeKeys": ["oldlib:q3r4s5t...:macOS", "oldlib:q3r4s5t...:_shared"],
+        "expectedRelease": { "bytes": 126667571, "quality": "exact", "basis": "recorded" }
+      }
+    ],
+    "warnings": []
+  },
+  "result": null
+}
+```
+
+字段说明：
+
+- `status`：`planned`（dry-run 计划）、`nothing-to-clean`（没有符合策略的目标，`plan` 为 `null`）、`no-safe-target`（目标都被安全检查排除，原因见 `plan.warnings`）、`completed` / `partial`（`--force` 执行结果，详情见 `result`）
+- `strategySource` / `unusedDaysSource`：`cli` 表示来自本次参数，`config` 表示来自配置文件；`unusedDays`、`pending`、`unknownUnlinkedAt` 只在 `unused` 策略下输出
+- `staleProjects`：dry-run 时为将清理的失效项目记录数，执行时为已清理数；执行时另有 `staleReferences`
+- `plan.groups[].deleteKind`：`commit` 整个版本、`platform` 单个平台、`shared` 共享目录、`registry-only` 仅登记记录
+- `result`：`status`、`released`、`succeeded[]`（含 `removedStoreKeys`）、`failed[]`（含 `message`）
+- 错误信息写入标准错误，退出码见[退出码](#退出码)；参数组合错误返回 `2`
+
+---
+
+## cache prune - 一次性清理缓存
+
+一次性回收所有可以安全删除的缓存内容，不受 `cleanStrategy` 影响。
+
+### 语法
+
+```bash
+tanmi-dock cache prune [options]
+```
+
+### 选项
+
+| 选项 | 说明 |
+|------|------|
+| `--dry-run` | 只显示将要清理的内容，不写入 Registry 与 Store |
+| `--force` | 跳过确认；非交互环境不加 `--force` 时停止 |
+| `--json` | 以 JSON 输出计划或结果，需配合 `--dry-run` 或 `--force` |
+
+### 清理范围
+
+1. 项目引用核对：项目目录已删除（`removedProjects`）、依赖全部失效（`abandonedProjects`）或部分依赖失效（`prunedProjects`）时移除对应登记与引用，并移除失效引用；无法确认的项目与依赖保留。
+2. Store 中未登记的版本目录（`unregistered.commits`）与已登记版本中未登记的平台目录（`unregistered.platforms`），被项目链接引用的平台目录保留。
+3. 所有无项目引用的库（`unreferenced`），不论无引用多久、有没有 `unlinkedAt`。
+4. `td link --force` 留在 `~/.tanmi-dock/backups` 下、按 td 命名规则生成的本地修改备份（`backups`）。
+
+不处理：项目内失效链接、Store 内容损坏、空间登记校准、无法识别的条目、未知完整性版本（使用 `td check`）。
+
+### JSON 输出
+
+```bash
+$ tanmi-dock cache prune --dry-run --json
+{
+  "command": "cache prune",
+  "dryRun": true,
+  "status": "planned",
+  "recoveredCleanupGroups": 0,
+  "plan": {
+    "references": {
+      "removedProjects": [{ "hash": "1a2b3c4d5e6f", "path": "/Users/dev/old-project" }],
+      "abandonedProjects": [],
+      "prunedProjects": [
+        {
+          "hash": "85ea140a28dd",
+          "path": "/Users/dev/my-project",
+          "dependencies": [
+            { "libName": "boost", "commit": "e4f5g6h...", "linkedPath": "3rdparty/boost", "state": "missing" }
+          ]
+        }
+      ],
+      "uncertainProjects": [],
+      "uncertainDependencyCount": 0,
+      "staleReferenceCount": 2
+    },
+    "unregistered": {
+      "commits": { "id": "...", "reason": "repair", "expectedRelease": { "bytes": 1048576, "quality": "exact", "basis": "allocated" }, "groups": [ ... ], "warnings": [] },
+      "platforms": { "id": "...", "reason": "repair", "expectedRelease": { ... }, "groups": [], "warnings": [] },
+      "protectedPlatformCount": 0
+    },
+    "unreferenced": { "id": "...", "reason": "unreferenced", "expectedRelease": { ... }, "groups": [ ... ], "warnings": [] },
+    "backups": {
+      "root": "/Users/dev/.tanmi-dock/backups",
+      "targets": [{ "name": "2026-11-18T01-02-03-004Z-ab12cd34", "path": "...", "bytes": 4096 }],
+      "ignored": [],
+      "expectedRelease": { "bytes": 4096, "quality": "exact", "basis": "allocated" }
+    },
+    "protectedIntegrityCommits": 0,
+    "unknownContentCommits": 0,
+    "expectedRelease": { "bytes": 2101248, "quality": "exact", "basis": "allocated" }
+  },
+  "result": null
+}
+```
+
+- `status`：`planned`（dry-run）、`nothing-to-prune`（没有可清理内容）、`completed`、`partial`（有步骤失败，退出码 `1`）
+- `unregistered.commits`、`unregistered.platforms`、`unreferenced` 与 `clean --json` 的 `plan` 结构相同
+- `--force --json` 时 `result` 为 `{registrySaved, unregisteredCommits, unregisteredPlatforms, unreferenced, backups: {removed, failed}, stoppedAt, released}`，其中三个 Store 步骤与 `clean --json` 的 `result` 结构相同，未执行的步骤为 `null`
+- `--json` 未配合 `--dry-run` 或 `--force` 时返回退出码 `2`
+
+### clean、cache prune 与 unlink --release 的分工
+
+| 命令 | 作用对象 | 删除范围 | 典型用途 |
+|------|----------|----------|----------|
+| `td unlink --release` | 单个项目 | 只删项目内可重建的链接与受管副本，不删 Store；注销引用并记录 `unlinkedAt` | 工作区暂时不用依赖，以后还会 `td link` |
+| `td clean --unused-days N` | Store | 无引用超过 N 天的库；缺少 `unlinkedAt` 的条目不处理（列在 `unknownUnlinkedAt`） | 按时间保留近期可能复用的库 |
+| `td clean --strategy unreferenced` | Store | 全部无引用的库，含 `unknownUnlinkedAt` 中的条目 | 回收所有无引用的库 |
+| `td cache prune` | 项目登记、Store、备份 | 失效登记与引用、未登记内容、全部无引用的库、`td link --force` 备份 | 一次性彻底回收 |
+
+- 范围关系：`clean --unused-days N` ⊆ `clean --strategy unreferenced` 的库范围 ⊆ `cache prune` 的无引用库范围。`cache prune` 不看 `unlinkedAt`，`unknownUnlinkedAt` 中的条目也会被删除。
+- `unlink --release` 后被释放的库立即成为无引用，下一次 `cache prune` 或 `clean --strategy unreferenced` 会删除它们；需要保留一段时间再清理时用 `clean --unused-days`。
+- `unlink --release` 的删除通过项目事务完成：路径先改名为项目内 `.<名称>.tanmi-dock-<事务>-<序号>-path-backup`，提交后立即删除。这些事务备份不在 `~/.tanmi-dock/backups` 中，`cache prune` 不会把它们当作本地修改备份；命令中断时由下一次写命令按事务日志恢复。
+- 所有命令都只删除无引用的库；被项目引用的内容只能通过 `unlink`、`reset` 等命令先解除引用。
 
 ---
 
@@ -616,7 +829,7 @@ $ tanmi-dock calibrate
 
 ## unlink - 取消链接
 
-取消项目的链接，将符号链接还原为普通目录。
+取消项目的链接，将符号链接还原为普通目录；`--release` 只释放链接与引用，不复制内容。
 
 ### 语法
 
@@ -635,6 +848,22 @@ tanmi-dock unlink [path] [options]
 | 选项 | 说明 |
 |------|------|
 | `--remove` | 同时从 Store 删除无其他引用的库 |
+| `--release` | 释放模式：只删除项目中 td 生成的链接与受管副本并注销引用，不复制内容；不能与 `--remove` 同时使用 |
+| `--dry-run` | 只显示 `--release` 将要执行的操作，不获取写锁、不写任何文件 |
+| `--json` | 以 JSON 输出 `--release` 的计划或结果 |
+
+### 释放模式（--release）
+
+默认的 `unlink` 会把链接复制还原为普通目录，用于让项目脱离 td。`--release` 用于"这个工作区暂时不需要依赖了，但以后还会 `td link`"：
+
+- 删除项目中可由 `td link` 重建的依赖路径：指向 Store 的符号链接、平台库目录（平台链接与 `_shared` 共享项）、带物化标记且内容与 Store 一致的 General 受管副本。CodePac 在项目内维护的可变缓存目录（`.cache`）随所在依赖一起删除，在输出的 `rebuildablePaths` 中列出。
+- 删除通过项目事务把路径移动到同目录备份、提交后再删除备份，全程不复制项目或 Store 内容。
+- 依赖路径中有任何无法确认可重建的内容时（文件与 Store 不一致、Store 中没有的文件、指向 Store 外的链接、`.git` commit 不一致），整个依赖保留不动并报告第一处差异。嵌套依赖被保留时，所在的父依赖也一并保留；父依赖被保留时其中的嵌套依赖同样保留。
+- 父依赖目录内指向 Store 的链接（例如旧版 td 把父库的 `dependencies` 整体链接到 Store）中的嵌套依赖，项目里没有它们的内容，随父依赖一起删除并注销；链接已悬空时同样处理。
+- Store 中已没有该依赖版本的内容（版本目录被删除）时，项目中的普通文件无从核对，依赖保留，原因写明版本缺失；在项目中执行 `td link` 重新下载后可再释放。
+- 全部依赖都释放（或路径已不存在）时移除项目登记；各 StoreEntry 的 `usedBy` 去掉该项目，变成无引用的条目记录 `unlinkedAt`，开始按 `unused` 策略计时。
+- 有依赖被保留时项目登记保留，只保留这些依赖及其嵌套隐式引用，其余引用照常注销；此时退出码为 `1`，JSON 中 `status` 为 `partial`。处理掉本地修改后可再次执行 `--release`。
+- 之后对该项目执行 `td link` 会重新创建链接与副本；Store 中的内容已被 `td clean` 删除时按常规流程重新下载。
 
 ### 交互流程
 
@@ -668,6 +897,91 @@ $ tanmi-dock unlink --remove
 [ok] 完成: 还原 2 个链接
 [info] 从 Store 删除 1 个库
 ```
+
+#### 3. 释放链接
+
+```bash
+$ tanmi-dock unlink --release ~/my-project
+
+[info] 释放链接: ~/my-project
+
+[ok] opencv (a1b2c3d) - 已删除 3rdparty/opencv
+[ok] eigen (9df21dc) - 已删除 3rdparty/eigen
+[warn] boost (e4f5g6h) - 已跳过: 文件内容与 Store 不一致: 3rdparty/boost/include/config.hpp
+
+────────────────────
+[ok] 完成: 删除 2 个路径，注销 3 个 Store 引用（2 个变为无引用）
+[warn] 1 个依赖含本地修改或非 td 管理内容，已保留；项目登记与这些依赖的引用保持不变
+[hint] 之后运行 td link 可重新链接该项目
+```
+
+#### 4. 释放计划（JSON）
+
+```bash
+$ tanmi-dock unlink --release --dry-run --json ~/my-project
+{
+  "command": "unlink --release",
+  "dryRun": true,
+  "status": "planned",
+  "project": "/Users/dev/my-project",
+  "projectHash": "85ea140a28dd",
+  "projectRegistration": "removed",
+  "summary": {
+    "dependencies": 3,
+    "release": 2,
+    "missing": 1,
+    "skip": 0,
+    "removedPaths": 1,
+    "releasedStoreKeys": 4,
+    "retainedStoreKeys": 0,
+    "unreferencedStoreKeys": 1
+  },
+  "removedPaths": ["3rdparty/libPixPie"],
+  "dependencies": [
+    {
+      "libName": "libPixPie",
+      "commit": "a9f5faa...",
+      "platforms": ["macOS"],
+      "path": "3rdparty/libPixPie",
+      "action": "release",
+      "layout": "directory",
+      "rebuildablePaths": ["3rdparty/libPixPie/dependencies/.cache"]
+    },
+    {
+      "libName": "eigen",
+      "commit": "9df21dc...",
+      "platforms": ["general"],
+      "path": "3rdparty/libPixPie/dependencies/eigen",
+      "action": "release",
+      "layout": "directory",
+      "rebuildablePaths": []
+    },
+    {
+      "libName": "glew",
+      "commit": "b261c7f...",
+      "platforms": ["macOS"],
+      "path": "3rdparty/libPixPie/dependencies/glew",
+      "action": "missing",
+      "layout": "missing",
+      "rebuildablePaths": []
+    }
+  ],
+  "storeReferences": {
+    "released": ["eigen:9df21dc...:general", "libPixPie:a9f5faa...:_shared", "libPixPie:a9f5faa...:macOS", "glew:b261c7f...:macOS"],
+    "retained": [],
+    "unreferenced": ["eigen:9df21dc...:general"]
+  }
+}
+```
+
+字段说明：
+
+- `status`：`planned`（dry-run）、`completed`（全部释放）、`partial`（有依赖被保留，退出码 `1`）
+- `projectRegistration`：`removed` 移除项目登记；`retained` 因有依赖被保留而保留登记
+- `removedPaths`：实际删除的最外层路径（相对项目根目录）；嵌套依赖随父路径一起删除，不重复列出
+- `dependencies[].action`：`release` 删除、`missing` 项目路径已不存在（或位于父依赖的 Store 链接内）只注销引用、`skip` 保留；`skip` 时 `reason` 写明第一处差异
+- `dependencies[].layout`：`store-link` 指向 Store 的链接、`directory` 实体目录（平台库目录或 General 受管副本）、`missing`、`other`
+- `storeReferences`：`released` 将从 `usedBy` 移除该项目的 Store key，`retained` 继续保留的 Store key（被保留依赖或未知完整性版本），`unreferenced` 释放后不再有任何项目引用、会记录 `unlinkedAt` 的 Store key
 
 ---
 
@@ -1093,22 +1407,22 @@ esac
 
 ## 信号处理
 
-TanmiDock 支持优雅退出，收到中断信号时会自动回滚未完成的事务。
-
-### SIGINT (Ctrl+C)
+收到 SIGINT（Ctrl+C）或 SIGTERM（例如其他工具取消命令）时，TanmiDock 终止外部下载进程、删除本进程留在系统临时目录中的下载半成品、释放全局锁后退出，退出码分别为 `130`、`143`。
 
 ```bash
 $ tanmi-dock link
 [info] 下载 large-lib...
 ^C
-[info] 收到 SIGINT 信号，正在清理...
-[info] 正在回滚未完成事务...
-[ok] 事务已回滚
+[info] 收到 SIGINT 信号，正在停止当前命令...
+[info] 正在终止外部下载进程，随后保留事务日志供下一次命令恢复
 ```
 
-### SIGTERM
+退出时不会就地回滚，未完成的项目事务日志保留在 `~/.tanmi-dock/transactions`：
 
-进程被终止时同样会尝试回滚事务。
+- 下一次写命令（`link`、`unlink`、`clean`、`cache prune` 等）开始前会按日志逆序回滚该事务：还原改名备份的项目路径、删除本次新建的路径、恢复 Registry 文件快照，然后再执行本次命令。
+- 回滚完成前，只读命令（`status`、`clean --dry-run`、`check`）会提示先运行 `td link` 完成恢复。
+- 已经导入 Store 的下载内容不随项目事务回滚，登记为无引用（带 `unlinkedAt`），下次链接直接复用。
+- 进程被强制结束（SIGKILL）时同样依赖下次恢复；下载临时目录不会被删除，全局锁 30 秒后过期。
 
 ---
 
@@ -1126,4 +1440,4 @@ $ tanmi-dock link
 [err] 另一个 tanmi-dock 命令正在执行，请稍后重试
 ```
 
-锁会在命令完成或异常退出后自动释放。如果进程异常退出，锁会在 60 秒后自动过期。
+锁会在命令完成或异常退出后自动释放。如果进程异常退出，锁会在 30 秒后自动过期。

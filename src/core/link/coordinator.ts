@@ -38,6 +38,7 @@ import type { SelectOptionalConfigsOptions } from '../../utils/prompt.js';
 import { CommandFailure, EXIT_CODES } from '../../utils/exit-codes.js';
 import { createSafeResultLogger } from '../../utils/result-logger.js';
 import { LinkPlanningService } from './planning-service.js';
+import { resolveLinkOnlyRemainder, resolveLinkOnlySelection } from './only-selection.js';
 import { LinkProjectCoordinator } from './project-coordinator.js';
 import { recoverCancelledLink, type LinkCancellationRecoveryResult } from './cancellation-coordinator.js';
 import { LinkLayoutConversionCoordinator } from './layout-conversion-coordinator.js';
@@ -68,6 +69,10 @@ import {
   type LinkScopeCancellationContext,
 } from './scope-coordinator.js';
 import { LinkScopeExecutor, type LinkScopeRequest } from './scope-executor.js';
+import {
+  createGeneralLayoutPolicy,
+  type GeneralLayoutPolicy,
+} from './general-layout-policy.js';
 import type {
   LinkScopePresentation,
   LinkScopeProgressFactory,
@@ -84,6 +89,14 @@ export interface LinkCoordinatorOptions {
   skipAction?: string[];
   submodules: boolean;
   interactive: boolean;
+  /** 换成符号链接的 General 依赖，`all` 表示全部。 */
+  soft?: string[];
+  /** 换成实体副本的 General 依赖，`all` 表示全部。 */
+  hard?: string[];
+  /** 有本地修改时备份后覆盖。 */
+  force?: boolean;
+  /** 只处理这些直接声明的库（含其目录内的嵌套依赖）；其他依赖与登记保持不变。 */
+  only?: string[];
 }
 
 export type LinkCoordinatorPresentationEvent =
@@ -283,7 +296,10 @@ export interface LinkCoordinatorOperations {
   stat(target: string): Promise<{ isDirectory(): boolean }>;
   createPlanningService(): LinkPlanningService;
   createTransaction(projectRoot: string, storePath: string): Transaction;
-  createProjectCoordinator(transaction: Transaction): LinkProjectCoordinator;
+  createProjectCoordinator(
+    transaction: Transaction,
+    generalLayoutPolicy?: GeneralLayoutPolicy
+  ): LinkProjectCoordinator;
   createLayoutCoordinator(): LinkLayoutConversionCoordinator;
   createScopeExecutor(): LinkScopeExecutor;
   executeScopes(
@@ -318,7 +334,8 @@ export const defaultLinkCoordinatorOperations: LinkCoordinatorOperations = {
   stat: (target) => fs.stat(target),
   createPlanningService: () => new LinkPlanningService(),
   createTransaction: (projectRoot, storePath) => new Transaction(projectRoot, storePath),
-  createProjectCoordinator: (transaction) => new LinkProjectCoordinator(transaction),
+  createProjectCoordinator: (transaction, generalLayoutPolicy) =>
+    new LinkProjectCoordinator(transaction, generalLayoutPolicy),
   createLayoutCoordinator: () => new LinkLayoutConversionCoordinator(),
   createScopeExecutor: () => new LinkScopeExecutor(),
   executeScopes: (request) => new LinkScopeCoordinator<LinkScopeRequest>().execute(request),
@@ -381,10 +398,31 @@ export class LinkCoordinator {
         `platforms=${options.platform?.join(',') ?? 'none'}, configSource=${options.config?.length ? 'arguments' : 'interactive'}, ` +
         `configs=${options.config?.join(',') ?? 'none'}, download=${options.download}, dryRun=${options.dryRun}, ` +
         `yes=${options.yes}, interactive=${options.interactive}, submodules=${options.submodules}, ` +
-        `skipActions=${options.skipAction?.join(',') ?? 'none'}`
+        `skipActions=${options.skipAction?.join(',') ?? 'none'}, ` +
+        `soft=${options.soft?.join(',') ?? 'none'}, hard=${options.hard?.join(',') ?? 'none'}, ` +
+        `force=${options.force === true}`
     );
 
     try {
+      const generalLayoutPolicy = createGeneralLayoutPolicy({
+        soft: options.soft,
+        hard: options.hard,
+        force: options.force,
+        yes: options.yes,
+        interactive: options.interactive,
+        dryRun: options.dryRun,
+        confirmOverwrite: request.interaction.confirmGeneralOverwrite
+          ? async (conflict) => {
+              const result = await request.interaction.confirmGeneralOverwrite!({
+                requestId: request.requestId,
+                projectRoot: trace.projectRoot,
+                stage: 'general-overwrite',
+                ...conflict,
+              });
+              return result === true;
+            }
+          : undefined,
+      });
       const root = await this.operations.resolveProjectRoot(request.projectPath);
       trace.projectRoot = root.normalizedPath;
       reportStage('load-config', 'load-runtime-config');
@@ -531,6 +569,24 @@ export class LinkCoordinator {
           message: blockingTrackerConflicts.map((item) => item.message).join('; '),
         });
       }
+      const onlySelection = resolveLinkOnlySelection(options.only, preflight.nodes);
+      if (onlySelection) {
+        debug(
+          `[link-coordinator] --only 选择完成: requestId=${request.requestId}, ` +
+            `project=${root.normalizedPath}, libs=${[...onlySelection.libs].join(',')}, ` +
+            `roots=${onlySelection.roots.map((item) => `${item.scope ?? 'main'}:${item.linkedPath}`).join(',')}, ` +
+            `existingProject=${existingProject ? 'found' : 'none'}, action=link-selected-only`
+        );
+      }
+      // --only 结束时用它核对未处理的依赖，全部已同步才更新 .cache 配置快照。
+      const onlyRemainder = onlySelection
+        ? resolveLinkOnlyRemainder(onlySelection, {
+            projectRoot: root.normalizedPath,
+            nodes: preflight.nodes,
+            diagnostics: preflight.deferredDiagnostics,
+            registered: existingProject?.dependencies ?? [],
+          })
+        : undefined;
 
       reportStage('prepare-project-registration', 'normalize-project-registration');
       const replacements = this.prepareProjectRegistration(
@@ -546,7 +602,7 @@ export class LinkCoordinator {
       let projectCoordinator: LinkProjectCoordinator | undefined;
       if (!options.dryRun) {
         tx = this.operations.createTransaction(root.normalizedPath, storePath);
-        projectCoordinator = this.operations.createProjectCoordinator(tx);
+        projectCoordinator = this.operations.createProjectCoordinator(tx, generalLayoutPolicy);
         reportStage('start-project-transaction', 'begin-project-transaction');
         await tx.begin();
         debug(
@@ -597,6 +653,9 @@ export class LinkCoordinator {
         optionalConfigs,
         scope,
         skipActions: options.skipAction ?? [],
+        generalLayoutPolicy,
+        onlyLibs: onlySelection?.libs,
+        onlyRemainder,
         generalLayoutConversions: generalQueue,
         platformLayoutConversions: platformQueue,
         dependencyRequests,
@@ -736,8 +795,21 @@ export class LinkCoordinator {
               ? selectedSubmodules.map((item) => item.relativePath)
               : undefined,
             submoduleOptionalConfigs: buildSubmoduleOptionalConfigState(selectedSubmodules),
+            // --only 不改变项目级选择：平台取并集，可选配置与 submodule 记忆保持原值。
+            ...(onlySelection && existingProject
+              ? {
+                  platforms: [...new Set([
+                    ...existingProject.platforms,
+                    ...scopeResult.mainResult.finalLinkPlatforms,
+                  ])],
+                  optionalConfigs: existingProject.optionalConfigs,
+                  submodules: existingProject.submodules,
+                  submoduleOptionalConfigs: existingProject.submoduleOptionalConfigs,
+                }
+              : {}),
           },
           existingProject,
+          onlySelection,
           replacements,
           scopes: [
             scopeReferences('主项目', scopeResult.mainResult),

@@ -130,7 +130,7 @@ function applyMetadataActions(draft: Registry, plan: SpaceCalibrationPlan): void
   }
 }
 
-function buildUnregisteredSelections(plan: SpaceCalibrationPlan): CleanupSelection[] {
+export function buildUnregisteredSelections(plan: SpaceCalibrationPlan): CleanupSelection[] {
   const grouped = new Map<string, CleanupSelection>();
   for (const target of plan.unregistered.targets) {
     if (target.referenceStatus !== 'unreferenced') continue;
@@ -145,7 +145,7 @@ function buildUnregisteredSelections(plan: SpaceCalibrationPlan): CleanupSelecti
   return [...grouped.values()];
 }
 
-async function validateUnregisteredGroup(
+export async function validateUnregisteredGroup(
   registry: RegistryManager,
   storePath: string,
   group: CleanupGroupPlan

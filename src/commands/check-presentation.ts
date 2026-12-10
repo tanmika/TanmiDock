@@ -308,6 +308,7 @@ export function renderReport(result: CheckResult): void {
     if (spaceIssues > 0) parts.push(`${spaceIssues} 个空间差异`);
     if (reclaimableSize > 0) parts.push(`可回收 ${formatSize(reclaimableSize)}`);
     warn(`发现问题: ${parts.join(', ')}`);
+    if (reclaimableSize > 0) hint('只回收空间可运行 td cache prune，先加 --dry-run 预览');
   }
 }
 

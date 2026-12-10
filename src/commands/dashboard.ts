@@ -245,6 +245,7 @@ function showQuickCommands(): void {
   console.log(colorize('快捷操作', 'bold'));
   console.log('   td link     链接当前项目     td status   查看链接状态');
   console.log('   td clean    清理无引用库     td config   修改配置');
+  console.log('   td cache prune  清理全部可删除的缓存');
 }
 
 /**
