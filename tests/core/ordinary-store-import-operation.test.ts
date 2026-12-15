@@ -12,6 +12,7 @@ import {
   writePlatform,
   seedLegacyEntry,
   createPromotedRecoveryJournal,
+  getDirectoryIntegrity,
 } from './store-import-test-fixture.js';
 import type {
   RegistryManager,
@@ -251,6 +252,24 @@ describe('OrdinaryStoreImportOperation', () => {
 
     expect(await StoreImportJournal.listPending(context.journalDir)).toHaveLength(1);
     expect(context.registry.stores.size).toBe(0);
+  });
+
+  it('恢复随包登记过系统文件的导入事务时，按日志核对原始登记', async () => {
+    const context = await createContext();
+    await writePlatform(context.sourcePath);
+    await fs.writeFile(path.join(context.sourcePath, 'macOS', '.DS_Store'), 'metadata');
+    const journalPath = await createPromotedRecoveryJournal(context);
+    const data = JSON.parse(await fs.readFile(journalPath, 'utf8'));
+    const platform = path.join(context.storePath, 'libA', 'commitA', 'macOS');
+    const original = await getDirectoryIntegrity(platform);
+    Object.assign(data.storeEntries[0], original);
+    await fs.writeFile(journalPath, JSON.stringify(data));
+    await expect(StoreImportService.recoverPending(
+      context.registry as unknown as RegistryManager,
+      context.storePath,
+      { journalDir: context.journalDir }
+    )).resolves.toBe(1);
+    expect(context.registry.stores.get('libA:commitA:macOS')).toMatchObject(original);
   });
 
   it('恢复时拒绝采用被篡改的登记快照', async () => {

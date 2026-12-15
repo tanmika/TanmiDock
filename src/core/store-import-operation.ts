@@ -576,22 +576,7 @@ export class OrdinaryStoreImportOperation {
   }
 
   private async buildEntriesFromJournal(data: StoreImportJournalData): Promise<StoreEntry[]> {
-    return this.buildStoreEntries(
-      data.libName,
-      data.commit,
-      data.branch,
-      data.url,
-      data.registryPlatforms
-    );
-  }
-
-  private async buildStoreEntries(
-    libName: string,
-    commit: string,
-    branch: string,
-    url: string,
-    platforms: string[]
-  ): Promise<StoreEntry[]> {
+    const { libName, commit, branch, url, registryPlatforms: platforms } = data;
     const entries: StoreEntry[] = [];
     const now = new Date().toISOString();
     for (const platform of [...new Set(platforms)]) {
@@ -599,7 +584,11 @@ export class OrdinaryStoreImportOperation {
         ? path.join(this.storePath, libName, commit, SHARED_PLATFORM)
         : path.join(this.storePath, libName, commit, platform);
       if (!(await pathExists(contentPath))) continue;
-      const integrity = await getDirectoryIntegrity(contentPath, 'exclude');
+      // 恢复阶段必须按事务记录核对随包交付的文件，避免重建登记时改变内容身份。
+      const registeredNodeCount = data.storeEntries.find((entry) => entry.platform === platform)?.nodeCount;
+      const integrity = await getDirectoryIntegrity(
+        contentPath, registeredNodeCount === undefined ? 'exclude' : { registeredNodeCount }
+      );
       entries.push({
         libName,
         commit,
