@@ -944,7 +944,7 @@ export async function captureIntegrity(
 }> {
   const storePath = await getStorePath();
   const platformPath = getStoreContentPath(storePath, libName, commit, platform);
-  const integrity = await getDirectoryIntegrity(platformPath);
+  const integrity = await getDirectoryIntegrity(platformPath, 'exclude');
   debugResultSafely(
     `[store-integrity] 采集完成: lib=${libName}, commit=${commit}, platform=${platform}, ` +
       `path=${platformPath}, allocatedSize=${integrity.size}, fileCount=${integrity.fileCount}, ` +
@@ -987,7 +987,7 @@ export async function quickVerify(
     }
 
     const [actualFileCount, actualSize] = await Promise.all([
-      countFiles(platformPath),
+      countFiles(platformPath, expected.fileCount),
       getDirSize(platformPath),
     ]);
 
@@ -1114,7 +1114,9 @@ export async function fullVerifyAt(
     const [actualSize, identity] = await Promise.all([
       getDirSize(platformPath),
       integrityState === 'current'
-        ? getDirectoryContentIdentity(platformPath)
+        ? getDirectoryContentIdentity(platformPath, expected.nodeCount == null
+            ? 'include'
+            : { registeredNodeCount: expected.nodeCount })
         : Promise.resolve(undefined),
     ]);
     const actualFileCount = identity?.fileCount ?? (await countFiles(platformPath));

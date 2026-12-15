@@ -5,11 +5,14 @@
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, type Dirent } from 'node:fs';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { debug } from './logger.js';
+import { createSafeResultLogger } from './result-logger.js';
 
 const execFileAsync = promisify(execFile);
+const logStoreResult = createSafeResultLogger('store');
 
 /** 只有这两类错误可以证明目标目录不存在。 */
 export function isPathMissingError(error: unknown): boolean {
@@ -400,33 +403,46 @@ export async function removeDir(dirPath: string): Promise<void> {
  * @param dirPath 目录路径
  * @returns 文件总数，目录不存在返回 0
  */
-export async function countFiles(dirPath: string): Promise<number> {
+export async function countFiles(dirPath: string, registeredCount?: number): Promise<number> {
+  let count: number;
   try {
     const { stdout } = await execFileAsync('find', [dirPath, '-type', 'f'], {
       timeout: 30000,
     });
     // find 输出每行一个文件路径，空输出表示 0 个文件
     const trimmed = stdout.trim();
-    if (trimmed === '') return 0;
-    return trimmed.split('\n').length;
+    count = trimmed === '' ? 0 : trimmed.split('\n').length;
   } catch {
     // find 命令失败，回退到递归方式
+    count = await countFilesFallback(dirPath);
   }
-
-  return countFilesFallback(dirPath);
+  if (registeredCount !== undefined && count > registeredCount) {
+    return countFilesFallback(dirPath, true);
+  }
+  return count;
 }
+
+/** 仅排除构建和系统生成的缓存。包内独立交付的 .pyc 和同名软链接仍参与校验。 */
+function isRuntimeCache(entry: Dirent): boolean {
+  return (entry.isDirectory() && entry.name === '__pycache__') ||
+    (entry.isFile() && entry.name === '.DS_Store');
+}
+
+/** 复制验证保留全部内容，新登记排除缓存，核对原有记录时按登记节点数识别随包交付的内容。 */
+type RuntimeCachePolicy = 'include' | 'exclude' | { registeredNodeCount: number };
 
 /**
  * 递归统计文件数（回退方案）
  */
-async function countFilesFallback(dirPath: string): Promise<number> {
+async function countFilesFallback(dirPath: string, skipCache = false): Promise<number> {
   let count = 0;
   try {
     const entries = await fs.readdir(dirPath, { withFileTypes: true });
     for (const entry of entries) {
+      if (skipCache && isRuntimeCache(entry)) continue;
       const fullPath = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
-        count += await countFilesFallback(fullPath);
+        count += await countFilesFallback(fullPath, skipCache);
       } else if (entry.isFile()) {
         count++;
       }
@@ -500,12 +516,17 @@ function normalizeIdentityPath(relativePath: string): string {
 async function collectContentIdentityNodes(
   rootPath: string,
   currentPath: string,
-  nodes: ContentIdentityNode[]
+  nodes: ContentIdentityNode[],
+  ignoredCaches?: string[]
 ): Promise<void> {
   const entries = await fs.readdir(currentPath, { withFileTypes: true });
   for (const entry of entries) {
     const absolutePath = path.join(currentPath, entry.name);
     const relativePath = normalizeIdentityPath(path.relative(rootPath, absolutePath));
+    if (ignoredCaches && isRuntimeCache(entry)) {
+      ignoredCaches.push(relativePath);
+      continue;
+    }
     const stat = await fs.lstat(absolutePath);
     if (stat.isSymbolicLink()) {
       const target = Buffer.from(await fs.readlink(absolutePath), 'utf8');
@@ -520,7 +541,7 @@ async function collectContentIdentityNodes(
     }
     if (stat.isDirectory()) {
       nodes.push({ kind: 'directory', relativePath, absolutePath, contentLength: 0 });
-      await collectContentIdentityNodes(rootPath, absolutePath, nodes);
+      await collectContentIdentityNodes(rootPath, absolutePath, nodes, ignoredCaches);
       continue;
     }
     if (stat.isFile()) {
@@ -536,7 +557,8 @@ async function collectContentIdentityNodes(
  * 根目录本身不计入节点数；空的子目录会作为独立节点参与哈希。
  */
 export async function getDirectoryContentIdentity(
-  dirPath: string
+  dirPath: string,
+  cachePolicy: RuntimeCachePolicy = 'include'
 ): Promise<DirectoryContentIdentity> {
   const rootStat = await fs.lstat(dirPath);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
@@ -544,7 +566,20 @@ export async function getDirectoryContentIdentity(
   }
 
   const nodes: ContentIdentityNode[] = [];
-  await collectContentIdentityNodes(dirPath, dirPath, nodes);
+  const caches: string[] | undefined = cachePolicy === 'include' ? undefined : [];
+  await collectContentIdentityNodes(dirPath, dirPath, nodes, caches);
+  if (caches?.length) {
+    if (typeof cachePolicy === 'object' && nodes.length < cachePolicy.registeredNodeCount) {
+      // 包本身可能包含同名目录或文件，保留对原始交付内容的严格校验。
+      nodes.length = 0;
+      await collectContentIdentityNodes(dirPath, dirPath, nodes);
+    } else {
+      logStoreResult(() => debug(
+        `[store-integrity] 排除运行时缓存: path=${dirPath}, count=${caches.length}, ` +
+        `paths=${JSON.stringify(caches.slice(0, 5))}, action=verify-registered-content`
+      ), 'verify-runtime-cache');
+    }
+  }
   nodes.sort((left, right) =>
     Buffer.compare(Buffer.from(left.relativePath, 'utf8'), Buffer.from(right.relativePath, 'utf8'))
   );
@@ -650,7 +685,7 @@ async function collectFilePathsFallback(
  * @param dirPath 目录路径
  * @returns 完整性信息对象
  */
-export async function getDirectoryIntegrity(dirPath: string): Promise<{
+export async function getDirectoryIntegrity(dirPath: string, cachePolicy: RuntimeCachePolicy = 'include'): Promise<{
   size: number;
   fileCount: number;
   nodeCount: number;
@@ -659,7 +694,7 @@ export async function getDirectoryIntegrity(dirPath: string): Promise<{
 }> {
   const [size, identity] = await Promise.all([
     getDirSize(dirPath),
-    getDirectoryContentIdentity(dirPath),
+    getDirectoryContentIdentity(dirPath, cachePolicy),
   ]);
   return { size, ...identity };
 }

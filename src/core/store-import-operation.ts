@@ -599,7 +599,7 @@ export class OrdinaryStoreImportOperation {
         ? path.join(this.storePath, libName, commit, SHARED_PLATFORM)
         : path.join(this.storePath, libName, commit, platform);
       if (!(await pathExists(contentPath))) continue;
-      const integrity = await getDirectoryIntegrity(contentPath);
+      const integrity = await getDirectoryIntegrity(contentPath, 'exclude');
       entries.push({
         libName,
         commit,

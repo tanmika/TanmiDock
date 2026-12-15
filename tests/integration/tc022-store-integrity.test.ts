@@ -1893,6 +1893,33 @@ describe('TC-022: Store 完整性校验', () => {
   // ============ S-3: 损坏检测 ============
 
   describe('S-3: link 时检测到 Store 数据损坏', () => {
+    it('通过项目软链接生成 Python 和系统缓存后复用原库，仍能发现正式文件变化', async () => {
+      env = await createTestEnv();
+      const libName = 'emdawnwebgpu';
+      const commit = '486702d3b1691054fd0a0240db14622fec9b43b0';
+      await createMockStoreDataV2(env, {
+        libName, commit, platforms: ['wasm'], platformFiles: { 'emdawnwebgpu.port.py': 'port' },
+      });
+      await createProjectConfig(env, [{ libName, commit }]);
+      const options = { platform: ['wasm'], download: true, yes: true };
+      await runCommand('link', options, env, env.projectDir);
+      const platform = path.join(env.projectDir, '3rdparty', libName, 'wasm');
+      const original = await fs.stat(platform);
+      const cache = path.join(platform, '__pycache__');
+      await fs.mkdir(cache);
+      await fs.writeFile(path.join(cache, 'emdawnwebgpu.port.cpython-313.pyc'), 'bytecode');
+      await fs.writeFile(path.join(platform, '.DS_Store'), 'metadata');
+
+      await runCommand('link', options, env, env.projectDir);
+      expect((await fs.stat(platform)).ino).toBe(original.ino);
+      const { checkStoreIntegrity } = await import('../../src/commands/check.js');
+      expect(await checkStoreIntegrity()).toEqual([]);
+      await fs.writeFile(path.join(platform, 'emdawnwebgpu.port.py'), 'edit');
+      expect(await checkStoreIntegrity()).toContainEqual(expect.objectContaining({
+        libName, platform: 'wasm', reason: expect.stringContaining('contentHash mismatch'),
+      }));
+    });
+
     it('fileCount 不匹配时应标记为 corrupted', async () => {
       env = await createTestEnv();
 

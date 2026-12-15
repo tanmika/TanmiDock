@@ -933,7 +933,7 @@ describe('store', () => {
         size: 2048, fileCount: 15, nodeCount: 18, contentHash: 'abc123', integrityVersion: 2,
       });
       expect(fsUtilsMock.getDirectoryIntegrity).toHaveBeenCalledWith(
-        path.join('/store', 'mylib', 'abc123', 'macOS')
+        path.join('/store', 'mylib', 'abc123', 'macOS'), 'exclude'
       );
       expect(loggerMock.debug).toHaveBeenCalledWith(
         expect.stringContaining(
@@ -1056,7 +1056,7 @@ describe('store', () => {
       expect(result.actual).toEqual({ fileCount: 5, size: 512 });
       // 确认路径构造正确
       expect(fsUtilsMock.countFiles).toHaveBeenCalledWith(
-        path.join('/store', 'mylib', 'abc123', '_shared')
+        path.join('/store', 'mylib', 'abc123', '_shared'), 5
       );
     });
   });

@@ -2,9 +2,11 @@ import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { getDirectoryIntegrity } from '../utils/fs-utils.js';
+import { exchangeDirectories } from '../utils/directory-exchange.js';
 import { debug, error, warn } from '../utils/logger.js';
 import {
   GENERAL_PLATFORM,
+  isWindows,
   SHARED_PLATFORM,
 } from './platform.js';
 import type RegistryManager from './registry.js';
@@ -109,7 +111,7 @@ export class StoreReplacementOperation {
       if (!oldEntry || classifyIntegrityVersion(oldEntry.integrityVersion) === 'unknown') {
         throw new Error(`Store 替换目标不是可识别的已登记内容: ${item.platform}`);
       }
-      const oldIntegrity = await getDirectoryIntegrity(item.targetPath);
+      const oldIntegrity = await getDirectoryIntegrity(item.targetPath, 'exclude');
       journalTargets.push({
         platform: item.platform,
         sourcePath: path.resolve(item.sourcePath),
@@ -184,7 +186,7 @@ export class StoreReplacementOperation {
             );
           }
         }
-        const integrity = await getDirectoryIntegrity(target.stagingPath);
+        const integrity = await getDirectoryIntegrity(target.stagingPath, 'exclude');
         const usedBy = [...(target.oldEntry.usedBy ?? [])];
         const newEntry = normalizeRepositoryMetadata({
           ...target.oldEntry,
@@ -210,14 +212,12 @@ export class StoreReplacementOperation {
         if (!(await this.targetMatchesOld(target))) {
           throw new Error(`Store 替换前旧目标发生变化: ${target.platform}`);
         }
-        await fs.rename(target.targetPath, target.backupPath);
-        await journal.updateTarget(index, { state: 'backed-up' });
+        await this.promoteDirectory(journal, index, target);
         debug(
           `[store-replacement] 旧目标已备份: transaction=${id}, platform=${target.platform}, ` +
           `target=${target.targetPath}, backup=${target.backupPath}`
         );
-        await fs.rename(target.stagingPath, target.targetPath);
-        const actual = await getDirectoryIntegrity(target.targetPath);
+        const actual = await getDirectoryIntegrity(target.targetPath, 'exclude');
         if (
           actual.integrityVersion !== target.integrity?.integrityVersion ||
           actual.nodeCount !== target.integrity?.nodeCount ||
@@ -284,6 +284,24 @@ export class StoreReplacementOperation {
       await this.rollback(journal);
       throw err;
     }
+  }
+
+  private async promoteDirectory(
+    journal: StoreReplacementJournal,
+    index: number,
+    target: StoreReplacementTarget
+  ): Promise<void> {
+    if (isWindows()) {
+      warn(`Windows 正在分步替换共享库，其他项目并发编译时可能短暂无法读取: ${target.targetPath}`);
+      await fs.rename(target.targetPath, target.backupPath);
+      await journal.updateTarget(index, { state: 'backed-up' });
+      await fs.rename(target.stagingPath, target.targetPath);
+      return;
+    }
+    // 交换前 backupPath 承载新内容，交换后同一位置就是旧目录的备份。
+    await journal.updateTarget(index, { state: 'exchanging' });
+    await fs.rename(target.stagingPath, target.backupPath);
+    await exchangeDirectories(target.targetPath, target.backupPath);
   }
 
   async inspectPending(): Promise<StoreReplacementRecoveryInspection> {
@@ -405,7 +423,7 @@ export class StoreReplacementOperation {
         return false;
       }
       try {
-        const actual = await getDirectoryIntegrity(target.targetPath);
+        const actual = await getDirectoryIntegrity(target.targetPath, { registeredNodeCount: target.integrity!.nodeCount });
         if (
           actual.contentHash !== target.newEntry.contentHash ||
           actual.nodeCount !== target.newEntry.nodeCount ||
@@ -443,22 +461,33 @@ export class StoreReplacementOperation {
 
   private async rollback(journal: StoreReplacementJournal): Promise<void> {
     const data = journal.getData();
-    await this.validateRollbackSnapshot(data);
+    const oldTargets = await this.validateRollbackSnapshot(data);
     for (let index = data.targets.length - 1; index >= 0; index--) {
       const target = data.targets[index];
       if (await pathExists(target.backupPath)) {
         await journal.updateTarget(index, { state: 'restoring' });
-        await fs.rm(target.targetPath, { recursive: true, force: true });
-        await fs.rename(target.backupPath, target.targetPath);
+        if (!oldTargets.has(target.platform)) {
+          if (!(await pathExists(target.targetPath))) {
+            await fs.rename(target.backupPath, target.targetPath);
+          } else if (isWindows()) {
+            await fs.rename(target.targetPath, target.stagingPath);
+            await fs.rename(target.backupPath, target.targetPath);
+          } else {
+            await exchangeDirectories(target.targetPath, target.backupPath);
+          }
+        }
         if (!(await this.targetMatchesOld(target))) {
           throw new Error(`Store 替换恢复后验证失败: transaction=${data.id}, platform=${target.platform}`);
+        }
+        if (await pathExists(target.backupPath)) {
+          await fs.rename(target.backupPath, target.stagingPath);
         }
         await journal.updateTarget(index, { state: 'restored' });
         debug(
           `[store-replacement] 旧目标恢复完成: transaction=${data.id}, platform=${target.platform}, ` +
           `backup=${target.backupPath}, target=${target.targetPath}, state=restored`
         );
-      } else if (new Set(['backed-up', 'promoted', 'restoring']).has(target.state)) {
+      } else if (new Set(['exchanging', 'backed-up', 'promoted', 'restoring']).has(target.state)) {
         await journal.updateTarget(index, { state: 'restored' });
       }
     }
@@ -517,9 +546,10 @@ export class StoreReplacementOperation {
     );
   }
 
-  private async validateRollbackSnapshot(data: StoreReplacementJournalData): Promise<void> {
-    const targetMayContainNewContent = new Set(['backed-up', 'promoted', 'restoring']);
-    const targetWasModified = new Set(['backed-up', 'promoted', 'restoring', 'restored']);
+  private async validateRollbackSnapshot(data: StoreReplacementJournalData): Promise<Set<string>> {
+    const oldTargets = new Set<string>();
+    const targetMayContainNewContent = new Set(['exchanging', 'backed-up', 'promoted', 'restoring']);
+    const targetWasModified = new Set([...targetMayContainNewContent, 'restored']);
     for (const target of data.targets) {
       const current = this.registry.getStore(
         this.registry.getStoreKey(data.libName, data.commit, target.platform)
@@ -560,7 +590,19 @@ export class StoreReplacementOperation {
     }
     for (const target of data.targets) {
       if (await pathExists(target.backupPath)) {
-        const backup = await getDirectoryIntegrity(target.backupPath);
+        // 进程可能在系统交换返回后、日志更新前中断。核对两侧内容，避免回滚重试再次交换。
+        const originalInPlace = (target.state === 'exchanging' || target.state === 'restoring') &&
+          await this.targetMatchesOld(target);
+        const expectedBackup = originalInPlace ? target.integrity! : target.oldIntegrity;
+        const backup = await getDirectoryIntegrity(target.backupPath, { registeredNodeCount: expectedBackup.nodeCount });
+        if (originalInPlace && directoryIntegrityMatches(backup, expectedBackup)) {
+          oldTargets.add(target.platform);
+          debug(
+            `[store-replacement] 正式目录仍为旧内容: transaction=${data.id}, ` +
+            `platform=${target.platform}, state=${target.state}, action=keep-original`
+          );
+          continue;
+        }
         if (!directoryIntegrityMatches(backup, target.oldIntegrity)) {
           error(
             `[store-replacement] 旧备份恢复前验证失败: transaction=${data.id}, ` +
@@ -601,12 +643,13 @@ export class StoreReplacementOperation {
         `state=${target.state}, target=${target.targetPath}, action=continue-rollback`
       );
     }
+    return oldTargets;
   }
 
   private async validateFinalizationSnapshot(data: StoreReplacementJournalData): Promise<void> {
     for (const target of data.targets) {
       if (!(await pathExists(target.backupPath))) continue;
-      const backup = await getDirectoryIntegrity(target.backupPath);
+      const backup = await getDirectoryIntegrity(target.backupPath, { registeredNodeCount: target.oldIntegrity.nodeCount });
       if (!directoryIntegrityMatches(backup, target.oldIntegrity)) {
         error(
           `[store-replacement] 提交清理停止: transaction=${data.id}, platform=${target.platform}, ` +
@@ -624,7 +667,7 @@ export class StoreReplacementOperation {
 
   private async targetMatchesOld(target: StoreReplacementTarget): Promise<boolean> {
     try {
-      const actual = await getDirectoryIntegrity(target.targetPath);
+      const actual = await getDirectoryIntegrity(target.targetPath, { registeredNodeCount: target.oldIntegrity.nodeCount });
       const matches = actual.integrityVersion === target.oldIntegrity.integrityVersion &&
         actual.fileCount === target.oldIntegrity.fileCount &&
         actual.nodeCount === target.oldIntegrity.nodeCount &&
@@ -647,7 +690,7 @@ export class StoreReplacementOperation {
   private async targetMatchesNew(target: StoreReplacementTarget): Promise<boolean> {
     if (!target.integrity) return false;
     try {
-      const actual = await getDirectoryIntegrity(target.targetPath);
+      const actual = await getDirectoryIntegrity(target.targetPath, { registeredNodeCount: target.integrity.nodeCount });
       return directoryIntegrityMatches(actual, target.integrity);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;

@@ -702,7 +702,7 @@ export class LinkStoreCoordinator {
     }
     let integrity: Awaited<ReturnType<typeof fsUtils.getDirectoryIntegrity>>;
     try {
-      integrity = await fsUtils.getDirectoryIntegrity(contentPath);
+      integrity = await fsUtils.getDirectoryIntegrity(contentPath, 'exclude');
     } catch (cause) {
       this.logPhysicalReadFailure(
         identity,

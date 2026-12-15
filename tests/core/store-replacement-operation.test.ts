@@ -1,4 +1,6 @@
 import { describe, it } from 'vitest';
+import { exchangeDirectories } from '../../src/utils/directory-exchange.js';
+import * as platform from '../../src/core/platform.js';
 import { StoreReplacementOperation } from '../../src/core/store-replacement-operation.js';
 import { replacementEntryMatches } from '../../src/core/store-mutation-support.js';
 import {
@@ -22,6 +24,35 @@ import type {
 } from './store-import-test-fixture.js';
 
 describe('StoreReplacementOperation', () => {
+  it.skipIf(process.platform === 'win32')('共享目录替换及登记失败回滚期间，其他项目始终可以通过软链接读取文件', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old');
+    await writePlatform(context.sourcePath, 'new');
+    await fs.writeFile(path.join(context.sourcePath, 'macOS', 'old.txt'), 'new');
+    const link = path.join(context.root, 'other-project');
+    await fs.symlink(path.join(context.storePath, 'libA', 'commitA', 'macOS'), link);
+    context.registry.failMerges = 1;
+
+    const observed = new Set<string>();
+    let reading = true;
+    const reader = (async () => {
+      while (reading) {
+        observed.add(await fs.readFile(path.join(link, 'old.txt'), 'utf8'));
+      }
+    })().catch((err) => observed.add(err.code));
+    try {
+      await expect(context.service.importLibrary({
+        libDir: context.sourcePath, libName: 'libA', commit: 'commitA',
+        platforms: ['macOS'], sourceKind: 'download',
+      })).rejects.toThrow('simulated registry failure');
+    } finally {
+      reading = false;
+      await reader;
+    }
+    expect(observed).toEqual(new Set(['old', 'new']));
+    expect(await fs.readFile(path.join(link, 'old.txt'), 'utf8')).toBe('old');
+  });
+
   it.each(['direct', 'store-alias'])('平台缓存替换保留嵌套依赖 .git 链接（%s）', async (storeMode) => {
     const context = await createContext();
     await seedLegacyEntry(context, 'macOS', 'old-platform');
@@ -421,7 +452,8 @@ describe('StoreReplacementOperation', () => {
     expect(context.registry.stores.get('libA:commitA:_shared')?.integrityVersion).toBeUndefined();
   });
 
-  it('Registry 保存失败时恢复旧内容和旧完整性记录', async () => {
+  it.each(['本机', 'Windows'])('%s Registry 保存失败时恢复旧内容和旧完整性记录', async (host) => {
+    if (host === 'Windows') vi.spyOn(platform, 'isWindows').mockReturnValue(true);
     const context = await createContext();
     await seedLegacyEntry(context, 'macOS', 'old-content');
     await writePlatform(context.sourcePath, 'new-content');
@@ -578,6 +610,35 @@ describe('StoreReplacementOperation', () => {
     )).rejects.toThrow();
   });
 
+  it('新旧目录都带有缓存时，编译更新缓存仍可完成替换和备份清理', async () => {
+    const context = await createContext();
+    await seedLegacyEntry(context, 'macOS', 'old-content');
+    const target = path.join(context.storePath, 'libA', 'commitA', 'macOS');
+    const cache = path.join(target, '__pycache__');
+    await fs.mkdir(cache);
+    await fs.writeFile(path.join(cache, 'port.pyc'), 'old');
+    await writePlatform(context.sourcePath, 'new-content');
+    await fs.writeFile(path.join(context.sourcePath, 'macOS', '.DS_Store'), 'metadata');
+    const updatePhase = StoreReplacementJournal.prototype.updatePhase;
+    vi.spyOn(StoreReplacementJournal.prototype, 'updatePhase').mockImplementation(
+      async function (this: StoreReplacementJournal, phase) {
+        await updatePhase.call(this, phase);
+        if (phase === 'replacing') await fs.writeFile(path.join(cache, 'port.pyc'), 'rebuilt');
+        if (phase === 'promoted') {
+          await fs.mkdir(cache);
+          await fs.writeFile(path.join(cache, 'port.pyc'), 'new');
+        }
+      }
+    );
+    await context.service.importLibrary({
+      libDir: context.sourcePath, libName: 'libA', commit: 'commitA',
+      platforms: ['macOS'], sourceKind: 'download',
+    });
+    expect(await fs.readFile(path.join(target, 'lib.a'), 'utf8')).toBe('new-content');
+    expect(await fs.readdir(path.dirname(target))).toEqual(['macOS']);
+    expect(context.registry.stores.get('libA:commitA:macOS')?.fileCount).toBe(1);
+  });
+
   it('Registry 已提交后日志阶段保存失败时保留 v2 并完成清理', async () => {
     const context = await createContext();
     await seedLegacyEntry(context, 'macOS', 'old-content');
@@ -671,7 +732,10 @@ describe('StoreReplacementOperation', () => {
     });
   });
 
-  it('中断发生在提升后、Registry 保存前时恢复旧目录和旧登记', async () => {
+  const interruptPoints = process.platform === 'win32'
+    ? ['提升后']
+    : ['提升后', '交换前', '交换后', '回滚交换后'];
+  it.each(interruptPoints)('%s中断且 Registry 尚未保存时恢复旧目录和旧登记', async (point) => {
     const context = await createContext();
     await seedLegacyEntry(context, 'macOS', 'old-content');
     const oldEntry = structuredClone(context.registry.stores.get('libA:commitA:macOS')!);
@@ -707,12 +771,26 @@ describe('StoreReplacementOperation', () => {
     await journal.updateTarget(0, { state: 'staged', integrity, newEntry });
     await journal.updatePhase('staged');
     await journal.updatePhase('replacing');
-    await fs.rename(targetPath, backupPath);
-    await journal.updateTarget(0, { state: 'backed-up' });
-    await fs.rename(stagingPath, targetPath);
-    await journal.updateTarget(0, { state: 'promoted' });
-    await journal.updateNewLibrary(createLibrarySnapshot(newEntry.size));
-    await journal.updatePhase('promoted');
+    if (point === '提升后') {
+      await fs.rename(targetPath, backupPath);
+      await journal.updateTarget(0, { state: 'backed-up' });
+      await fs.rename(stagingPath, targetPath);
+      await journal.updateTarget(0, { state: 'promoted' });
+      await journal.updateNewLibrary(createLibrarySnapshot(newEntry.size));
+      await journal.updatePhase('promoted');
+    } else {
+      await journal.updateTarget(0, { state: 'exchanging' });
+      await fs.rename(stagingPath, backupPath);
+      if (point !== '交换前') {
+        await exchangeDirectories(targetPath, backupPath);
+        await fs.mkdir(path.join(targetPath, '__pycache__'));
+        await fs.writeFile(path.join(targetPath, '__pycache__', 'port.cpython-313.pyc'), 'cache');
+      }
+      if (point === '回滚交换后') {
+        await journal.updateTarget(0, { state: 'restoring' });
+        await exchangeDirectories(targetPath, backupPath);
+      }
+    }
 
     await expect(StoreImportService.recoverPending(
       context.registry as unknown as RegistryManager,
@@ -721,6 +799,7 @@ describe('StoreReplacementOperation', () => {
     )).resolves.toBe(1);
 
     await expect(fs.readFile(path.join(targetPath, 'old.txt'), 'utf8')).resolves.toBe('old-content');
+    expect(await fs.readdir(commitRoot)).toEqual(['macOS']);
     await expect(fs.access(path.join(targetPath, 'new.txt'))).rejects.toThrow();
     expect(context.registry.stores.get('libA:commitA:macOS')?.integrityVersion).toBeUndefined();
   });

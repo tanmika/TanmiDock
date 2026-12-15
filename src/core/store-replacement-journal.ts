@@ -36,6 +36,7 @@ const PHASES = new Set<StoreReplacementPhase>([
 const TARGET_STATES = new Set<StoreReplacementTargetState>([
   'planned',
   'staged',
+  'exchanging',
   'backed-up',
   'promoted',
   'restoring',
@@ -44,7 +45,7 @@ const TARGET_STATES = new Set<StoreReplacementTargetState>([
 const PHASE_TARGET_STATES: Record<StoreReplacementPhase, ReadonlySet<StoreReplacementTargetState>> = {
   staging: new Set(['planned', 'staged']),
   staged: new Set(['staged']),
-  replacing: new Set(['staged', 'backed-up', 'promoted', 'restoring', 'restored']),
+  replacing: new Set(['staged', 'exchanging', 'backed-up', 'promoted', 'restoring', 'restored']),
   promoted: new Set(['promoted', 'restoring', 'restored']),
   'registry-saved': new Set(['promoted', 'restoring', 'restored']),
 };
@@ -60,7 +61,8 @@ const TARGET_TRANSITIONS: Record<
   ReadonlySet<StoreReplacementTargetState>
 > = {
   planned: new Set(['staged']),
-  staged: new Set(['backed-up', 'restoring']),
+  staged: new Set(['exchanging', 'backed-up', 'restoring']),
+  exchanging: new Set(['promoted', 'restoring', 'restored']),
   'backed-up': new Set(['promoted', 'restoring', 'restored']),
   promoted: new Set(['restoring', 'restored']),
   restoring: new Set(['restored']),
@@ -81,7 +83,7 @@ export interface StoreReplacementTarget {
   stagingPath: string;
   targetPath: string;
   backupPath: string;
-  state: 'planned' | 'staged' | 'backed-up' | 'promoted' | 'restoring' | 'restored';
+  state: 'planned' | 'staged' | 'exchanging' | 'backed-up' | 'promoted' | 'restoring' | 'restored';
   /** 替换前的实际内容身份，用于确认中断后的目标是否已经恢复。 */
   oldIntegrity: StoreReplacementContentIdentity;
   integrity?: StoreReplacementContentIdentity;

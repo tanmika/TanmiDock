@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1-beta0] - 2026-12-14
+
+### Fixed
+
+- 修复构建通过软链接生成 `__pycache__` 或系统生成 `.DS_Store` 后，`td link` 反复下载共享库、`td check --integrity` 误报损坏的问题。校验仍会发现正式文件的删除和内容变化。
+- 在 macOS 和 Linux 上通过系统原子交换替换及回滚共享库目录，避免其他项目在两次重命名之间找不到文件。交换中断后按新旧目录的实际内容恢复。文件系统不支持交换时保留原目录并报告错误。Windows 沿用分步替换，增加并发编译风险提示。
+
 ## [1.1.0] - 2026-12-10
 
 正式版，包含 1.1.0-beta 至 1.1.0-beta11 与 1.1.0-dev.12 至 1.1.0-dev.19 的全部改动，详见下方各版本记录。
