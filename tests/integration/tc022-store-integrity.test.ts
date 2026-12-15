@@ -47,7 +47,7 @@ describe('TC-022: Store 完整性校验', () => {
    */
   async function createProjectConfig(
     testEnv: TestEnv,
-    deps: Array<{ libName: string; commit: string; branch?: string; url?: string }>,
+    deps: Array<{ libName: string; commit: string; branch?: string; url?: string; sparse?: object }>,
     projectPath?: string
   ): Promise<void> {
     const targetPath = projectPath ?? testEnv.projectDir;
@@ -63,6 +63,7 @@ describe('TC-022: Store 完整性校验', () => {
           commit: d.commit,
           branch: d.branch ?? 'main',
           dir: d.libName,
+          sparse: d.sparse,
         })),
       },
     };
@@ -119,6 +120,7 @@ describe('TC-022: Store 完整性校验', () => {
       }
 
       for (const [fileName, content] of Object.entries(sharedFiles ?? {})) {
+        await fs.mkdir(path.dirname(path.join(libDir, fileName)), { recursive: true });
         await fs.writeFile(path.join(libDir, fileName), content, 'utf-8');
       }
 
@@ -2024,6 +2026,88 @@ describe('TC-022: Store 完整性校验', () => {
       expect(result.valid).toHaveLength(0);
     });
 
+    it('仅升级 wasm 时保留其他项目链接的共享目录，并提前提示升级范围', async () => {
+      env = await createTestEnv();
+      const libName = 'libSharedLegacy';
+      const commit = 'acfeff2012345678901234567890123456789012';
+      const mac = path.join(env.tempDir, 'mac-project');
+      const shared = path.join(env.storeDir, libName, commit, '_shared');
+      await fs.mkdir(path.join(shared, 'Converter'), { recursive: true });
+      await fs.writeFile(path.join(shared, 'Converter', 'convert.h'), 'mac');
+      await fs.mkdir(path.join(shared, 'resource'), { recursive: true });
+      await fs.writeFile(path.join(shared, 'resource', 'mac.txt'), 'mac');
+      await fs.writeFile(path.join(shared, 'resource', 'common.txt'), 'old');
+      await createMockStoreDataV2(env, { libName, commit, platforms: ['macOS', 'wasm'], includeIntegrity: false });
+      await createProjectConfig(env, [{ libName, commit }], mac);
+      await runCommand('link', { platform: ['macOS'], download: false }, env, mac);
+      const link = path.join(mac, '3rdparty', libName, 'Converter');
+      expect((await fs.lstat(link)).isSymbolicLink()).toBe(true);
+      await createProjectConfig(env, [{ libName, commit, sparse: { wasm: ['wasm'] } }]);
+      const spy = await mockDownloadToTemp(env, libName, ['wasm'], undefined, {
+        'common.h': 'new', 'resource/common.txt': 'updated',
+      });
+      const warnings = vi.spyOn(logger, 'warn');
+      await runCommand('link', { platform: ['wasm'], download: true }, env);
+      const notice = warnings.mock.calls.findIndex(([line]) => String(line).includes('升级 1 个库'));
+      expect(warnings.mock.calls[notice]?.[0]).toContain('1 个登记项目');
+      expect(warnings.mock.invocationCallOrder[notice]).toBeLessThan(spy.mock.invocationCallOrder[0]);
+      expect(await fs.readFile(path.join(link, 'convert.h'), 'utf8')).toBe('mac');
+      expect(await fs.readFile(path.join(shared, 'resource', 'mac.txt'), 'utf8')).toBe('mac');
+      expect(await fs.readFile(path.join(shared, 'resource', 'common.txt'), 'utf8')).toBe('updated');
+      expect(await fs.readFile(path.join(shared, 'common.h'), 'utf8')).toBe('new');
+      expect(await getStoreEntry(env, libName, commit, '_shared')).toMatchObject({ integrityVersion: 2 });
+    });
+
+    it('共享缓存登记正常时根据另一项目的断链补取目录，下载不全保留现场，恢复后复用', async () => {
+      env = await createTestEnv();
+      const libName = 'libSharedRepair';
+      const commit = 'c50b091612345678901234567890123456789012';
+      const mac = path.join(env.tempDir, 'mac-project');
+      const shared = path.join(env.storeDir, libName, commit, '_shared');
+      await createMockStoreDataV2(env, { libName, commit, platforms: ['macOS', 'wasm'] });
+      await createProjectConfig(env, [{ libName, commit }], mac);
+      await runCommand('link', { platform: ['macOS'] }, env, mac);
+      const link = path.join(mac, '3rdparty', libName, 'resource');
+      await fs.symlink(path.relative(path.dirname(link), path.join(shared, 'resource')), link, 'dir');
+      const { inspectIntegrity } = await import('../../src/core/check/integrity-inspector.js');
+      expect((await inspectIntegrity()).missingLibraries).toContainEqual({
+        libName, commit, project: mac, sharedDirectory: 'resource',
+      });
+      await createProjectConfig(env, [{ libName, commit, sparse: { common: ['include'], wasm: ['wasm'] } }]);
+      await runCommand('link', { platform: ['wasm'], download: false }, env);
+      await fs.access(path.join(env.projectDir, '3rdparty', libName, 'wasm', 'lib.a'));
+      const options = { platform: ['wasm'], download: true };
+      const incomplete = await mockDownloadToTemp(env, libName, ['wasm'], undefined, { 'common.h': 'incomplete' });
+      await expect(runCommand('link', options, env)).rejects.toThrow();
+      expect(await fs.readFile(path.join(shared, 'common.h'), 'utf8')).toContain('Common header');
+      incomplete.mockRestore();
+      const spy = await mockDownloadToTemp(env, libName, ['wasm'], undefined, { 'resource/data': 'restored' });
+      await runCommand('link', options, env);
+      expect(spy.mock.calls[0][0]).toMatchObject({ commit, sparse: { common: ['include', 'resource'], wasm: ['wasm'] } });
+      expect(await fs.readFile(path.join(link, 'data'), 'utf8')).toBe('restored');
+      await runCommand('link', options, env);
+      expect(spy).toHaveBeenCalledOnce();
+      expect((await inspectIntegrity()).missingLibraries).toEqual([]);
+    });
+
+    it('共享目录和登记同时丢失时离线链接健康平台，启用下载后恢复其他项目的断链', async () => {
+      env = await createTestEnv();
+      const libName = 'libLostShared';
+      const commit = 'acfeff2012345678901234567890123456789012';
+      const mac = path.join(env.tempDir, 'mac-project');
+      await createMockStoreDataV2(env, { libName, commit, platforms: ['macOS', 'wasm'], createShared: false });
+      await createProjectConfig(env, [{ libName, commit }], mac);
+      await runCommand('link', { platform: ['macOS'] }, env, mac);
+      const link = path.join(mac, '3rdparty', libName, 'Converter');
+      await fs.symlink(path.join(env.storeDir, libName, commit, '_shared', 'Converter'), link, 'dir');
+      await createProjectConfig(env, [{ libName, commit, sparse: { wasm: ['wasm'] } }]);
+      await runCommand('link', { platform: ['wasm'], download: false }, env);
+      await fs.access(path.join(env.projectDir, '3rdparty', libName, 'wasm', 'lib.a'));
+      await mockDownloadToTemp(env, libName, ['wasm'], undefined, { 'Converter/data': 'restored' });
+      await runCommand('link', { platform: ['wasm'], download: true }, env);
+      expect(await fs.readFile(path.join(link, 'data'), 'utf8')).toBe('restored');
+    });
+
     it('真实修改平台库 _shared 后只替换当前平台与共享内容', async () => {
       env = await createTestEnv();
       const libName = 'libSharedActuallyCorrupted';
@@ -2736,6 +2820,26 @@ describe('TC-022: Store 完整性校验', () => {
   // ============ S-6: fixCorruptedStores ============
 
   describe('S-6: fixCorruptedStores 修复损坏', () => {
+    it('共享内容损坏时保留引用项目及同一提交的所有平台，交给 link 修复', async () => {
+      env = await createTestEnv();
+      const libName = 'libReferenced';
+      const commit = 'acfeff2012345678901234567890123456789012';
+      await createMockStoreDataV2(env, { libName, commit, platforms: ['macOS', 'wasm'] });
+      await createProjectConfig(env, [{ libName, commit }]);
+      await runCommand('link', { platform: ['macOS'] }, env);
+      const root = path.join(env.storeDir, libName, commit);
+      await fs.writeFile(path.join(root, '_shared', 'common.h'), 'broken');
+      const { checkStoreIntegrity, fixCorruptedStores } = await import('../../src/commands/check.js');
+      const issues = await checkStoreIntegrity();
+      expect(issues).toContainEqual(expect.objectContaining({ libName, platform: '_shared' }));
+      const warnings = vi.spyOn(logger, 'warn');
+      await fixCorruptedStores(issues);
+      expect(warnings).toHaveBeenCalledWith(expect.stringContaining('运行 td link 修复缓存'));
+      await fs.access(path.join(env.projectDir, '3rdparty', libName, 'macOS', 'lib.a'));
+      await fs.access(path.join(root, 'wasm', 'lib.a'));
+      await fs.access(path.join(root, '_shared', 'common.h'));
+    });
+
     it('应清除损坏的 Store 目录和 Registry 记录', async () => {
       env = await createTestEnv();
 

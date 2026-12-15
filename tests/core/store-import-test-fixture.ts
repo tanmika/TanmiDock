@@ -29,6 +29,13 @@ class TestRegistry {
   private persistedProjects: Map<string, ProjectInfo> | undefined;
   failMerges = 0;
 
+  getProjectsReferencingLibrary(libName: string, commit: string) {
+    return [...this.projects].map(([projectHash, project]) => ({
+      projectHash, project,
+      dependencies: project.dependencies.filter(dep => dep.libName === libName && dep.commit === commit),
+    })).filter(item => item.dependencies.length > 0);
+  }
+
   getStoreKey(libName: string, commit: string, platform: string): string {
     return `${libName}:${commit}:${platform}`;
   }

@@ -137,6 +137,7 @@ type LinkScopeEvent =
       dependencyCount: number;
       platforms: string[];
     }>
+  | ScopePresentationEvent<'legacy-integrity-plan', { libraries: string[]; projects: number; dryRun: boolean }>
   | ScopePresentationEvent<'legacy-integrity-deferred', {
       libName: string;
       commit: string;

@@ -37,6 +37,8 @@ async function cleanup(request: LinkDownloadRequest, tempDir: string): Promise<u
 }
 
 export class LinkDownloadCoordinator {
+  constructor(private readonly sharedDirectories?: (request: LinkDownloadRequest) => Promise<string[]>) {}
+
   async download(
     options: codepac.DownloadOptions,
     stage: LinkDownloadStage,
@@ -77,9 +79,18 @@ export class LinkDownloadCoordinator {
     let tempDir: string | undefined;
     debug(`[link-download] 请求开始: requestId=${request.requestId}, stage=download, purpose=${request.purpose}, lib=${request.libName}, commit=${request.commit}, platforms=${request.platforms.join(',') || 'none'}, gitLightweightDownload=${request.gitLightweightDownload}`);
     try {
+      const resolved = resolveSparseConfig(request.sparse, request.vars);
+      const directories = resolved && !request.disableSparse && this.sharedDirectories
+        ? await this.sharedDirectories(request) : undefined;
+      let sparse = request.sparse;
+      if (resolved && directories?.length) {
+        const common = Array.isArray(resolved.common) ? resolved.common : [];
+        sparse = { ...resolved, common: [...new Set([...common, ...directories])] };
+        debug(`[link-download] 补充共享目录: requestId=${request.requestId}, source=project-links, directories=${directories.join(',')}`);
+      }
       const result = await codepac.downloadToTemp({
         url: request.url, commit: request.commit, branch: request.branch, libName: request.libName,
-        platforms: request.platforms, sparse: request.sparse, vars: request.vars,
+        platforms: request.platforms, sparse, vars: request.vars,
         excludeDeleteDirs: request.excludeDeleteDirs,
         useGitLightweightDownload: request.gitLightweightDownload,
         fullGit: request.fullGit,

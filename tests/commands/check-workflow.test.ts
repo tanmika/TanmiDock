@@ -1513,7 +1513,7 @@ describe('check workflow', () => {
     expect(mocks.buildCleanupPlan).toHaveBeenCalledWith({
       reason: 'repair',
       selections: [{ id: { libName: 'libA', commit: 'commit-a' }, platforms: ['wasm'] }],
-      requireUnreferenced: false,
+      requireUnreferenced: true,
       allowUnknownContent: false,
     });
     expect(mocks.executeCleanup).toHaveBeenCalledOnce();

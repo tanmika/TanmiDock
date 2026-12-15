@@ -48,7 +48,7 @@ export interface IntegrityIssue {
     size: number;
     path: string;
   }[];
-  missingLibraries: { libName: string; commit: string; project: string }[];
+  missingLibraries: { libName: string; commit: string; project: string; sharedDirectory?: string }[];
   staleReferences: { libKey: string; projectHash: string; projectPath: string }[];
   corruptedStores: {
     libName: string;

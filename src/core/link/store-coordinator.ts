@@ -4,6 +4,7 @@ import type { Dirent } from 'node:fs';
 import type RegistryManager from '../registry.js';
 import * as store from '../store.js';
 import { StoreImportService } from '../store-import.js';
+import { collectSharedDirectoryUsage } from '../project-dependency-reference.js';
 import {
   inspectRootArtifactPresence,
   inspectSharedRootArtifacts,
@@ -77,6 +78,17 @@ export class LinkStoreCoordinator {
     this.importService = options.importService ?? new StoreImportService(registry, storePath);
   }
 
+  private readonly sharedLinks = new Map<string, ReturnType<typeof collectSharedDirectoryUsage>>();
+
+  inspectSharedLinks(identity: { libName: string; commit: string }) {
+    const key = this.registry.getLibraryKey(identity.libName, identity.commit);
+    const existing = this.sharedLinks.get(key);
+    if (existing) return existing;
+    const usage = collectSharedDirectoryUsage(this.registry, this.storePath, identity);
+    this.sharedLinks.set(key, usage);
+    return usage;
+  }
+
   inspectSharedRoot(identity: {
     stage: LinkStoreStage;
     libName: string;
@@ -101,6 +113,7 @@ export class LinkStoreCoordinator {
     commit: string;
   }): void {
     const key = `${identity.libName}\0${identity.commit}`;
+    this.sharedLinks.delete(this.registry.getLibraryKey(identity.libName, identity.commit));
     const removed = this.sharedRootInspections.delete(key);
     debug(
       `[link-store] 共享根文件检查失效: lib=${identity.libName}, commit=${identity.commit}, ` +
@@ -115,7 +128,8 @@ export class LinkStoreCoordinator {
       libName: request.libName,
       commit: request.commit,
     });
-    if (storeInspection.expectedFiles.length === 0) {
+    const usage = await this.sharedLinks.get(this.registry.getLibraryKey(request.libName, request.commit));
+    if (storeInspection.expectedFiles.length === 0 && !usage?.missing.length) {
       debug(
         `[link-store] 共享根文件来源验证跳过: requestId=${linkStoreRequestId(request)}, ` +
           `stage=${request.stage}, lib=${request.libName}, commit=${request.commit}, ` +
@@ -131,6 +145,17 @@ export class LinkStoreCoordinator {
       if ((await fs.lstat(wrappedSharedPath)).isDirectory()) sourceRoot = wrappedSharedPath;
     } catch (cause) {
       if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
+    }
+    for (const name of usage?.missing ?? []) {
+      const source = path.join(sourceRoot, name);
+      const stat = await fs.lstat(source).catch(cause => {
+        if (fsUtils.isPathMissingError(cause)) return undefined;
+        throw cause;
+      });
+      debug(`[link-store] 断链恢复来源: requestId=${linkStoreRequestId(request)}, source=${source}, directory=${stat?.isDirectory() ?? false}`);
+      if (!stat?.isDirectory()) {
+        throw new Error(`${request.libName}@${request.commit} 下载内容缺少共享目录 _shared/${name}，保留现有缓存`);
+      }
     }
     const sourceInspection = await inspectRootArtifactPresence(
       sourceRoot,

@@ -209,6 +209,8 @@ export interface CleanupPlan {
   allowUnknownIntegrityVersion: boolean;
   createdAt: number;
   groups: CleanupGroupPlan[];
+  /** 修复时因其他项目引用而保留的目标数。 */
+  protectedByReference?: number;
   expectedRelease: SpaceAmount;
   warnings: string[];
 }

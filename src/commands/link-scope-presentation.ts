@@ -70,6 +70,11 @@ function renderScope(
     case 'dependencies-found':
       output('info', `找到 ${event.dependencyCount} 个依赖，平台: ${event.platforms.join(', ')}`, manager);
       return;
+    case 'legacy-integrity-plan':
+      output('warn',
+        `${event.dryRun ? '预览' : '本次'}将重新下载并升级 ${event.libraries.length} 个库的历史缓存，` +
+        `共有 ${event.projects} 个登记项目引用这些库。使用 --no-download 可延期升级。\n${event.libraries.join('、')}`, manager);
+      return;
     case 'legacy-integrity-deferred':
       output(
         'warn',

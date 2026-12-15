@@ -149,6 +149,7 @@ export function buildCleanupPlan(
     throw new Error('清理计划需要 targeted 或 audit 空间快照');
   }
   const groups: CleanupGroupPlan[] = [];
+  let protectedByReference = 0;
   const warnings: string[] = [];
   for (const selection of request.selections) {
     const commit = snapshot.commits.find((item) => sameCommit(item, selection.id));
@@ -216,6 +217,12 @@ export function buildCleanupPlan(
       warnings.push(
         ...protectedSegments.map((segment) => protectedReferenceWarning(commit, segment))
       );
+      if (request.reason === 'repair' && protectedSegments.length) {
+        protectedByReference += selection.platforms === 'all' ? 1 : protectedSegments.length;
+        warnings.push(`${commit.id.libName}/${commit.id.commit.slice(0, 8)} 请在引用项目中运行 td link 修复缓存`);
+        // 共享内容损坏时，单独移除其余平台既无法修复共享目录，也会丢失健康的平台内容。
+        if (selection.includeShared) continue;
+      }
       selected = selected.filter((segment) => segment.referenceStatus === 'unreferenced');
     }
     if (selected.length === 0) continue;
@@ -268,6 +275,7 @@ export function buildCleanupPlan(
       request.reason === 'reset' && request.allowUnknownIntegrityVersion === true,
     createdAt: Date.now(),
     groups,
+    ...(protectedByReference ? { protectedByReference } : {}),
     expectedRelease: combineAmounts(groups.map((group) => group.expectedRelease)),
     warnings,
   };

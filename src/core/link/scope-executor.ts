@@ -21,7 +21,7 @@ import { syncCodepacCache } from '../codepac-cache.js';
 import type { AbsorbResult, NestedAbsorbInfo } from '../store.js';
 import { formatSize, checkDiskSpace } from '../../utils/disk.js';
 import { getDirSize, isPathMissingError } from '../../utils/fs-utils.js';
-import { debug } from '../../utils/logger.js';
+import { debug, warn } from '../../utils/logger.js';
 import { DependencyStatus } from '../../types/index.js';
 import type {
   ParsedDependency,
@@ -470,8 +470,13 @@ async function prepareSharedStoreRepair(
   });
   const sharedExists = inspection.hasSharedDirectory;
 
-  // 没有物理目录也没有登记，表示该平台库本来就不含共享内容。
-  if (!sharedExists && !sharedEntry) return [];
+  const usage = await storeCoordinator.inspectSharedLinks(dependency);
+  if (usage.missing.length) {
+    warn(`${dependency.libName}@${dependency.commit.slice(0, 8)} 共享目录缺失 ${usage.missing.join(', ')}，` +
+      (upgradeLegacy ? '将从同一提交恢复' : '请启用下载后运行 td link 恢复'));
+  }
+  // 没有物理目录也没有登记时，只有可补取的项目断链才能触发共享内容恢复。
+  if (!sharedExists && !sharedEntry && (!upgradeLegacy || !usage.missing.length)) return [];
 
   const sharedRoot = sharedExists
     ? await storeCoordinator.inspectSharedRoot({
@@ -480,7 +485,7 @@ async function prepareSharedStoreRepair(
         commit: dependency.commit,
       })
     : undefined;
-  const sharedRootRepairRequired = sharedRoot?.status === 'repair-required';
+  const sharedRootRepairRequired = sharedRoot?.status === 'repair-required' || (upgradeLegacy && usage.missing.length > 0);
 
   const result = {
     valid: inspection.validPlatforms.filter((platform) => platform === SHARED_PLATFORM),
@@ -714,6 +719,8 @@ async function resolveRequestedStoreState(
     physicalPlatforms: inspection.physicalPlatforms,
     hasSharedDirectory: inspection.hasSharedDirectory,
     hasSharedContent: inspection.hasSharedContent,
+    legacyShared: inspection.integrityStates[SHARED_PLATFORM] === 'legacy',
+    legacyGeneral: inspection.integrityStates[GENERAL_PLATFORM] === 'legacy',
     layout: inspection.layout,
   };
 }
@@ -976,7 +983,9 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
   const allowLegacyIntegrityUpgrade = download && !dryRun;
   const codepacPlatforms = [...new Set(platforms.map((platform) => getBaseKeyForCodepac(platform)))];
   const storeCoordinator = new LinkStoreCoordinator(registry, storePath);
-  const downloadCoordinator = new LinkDownloadCoordinator();
+  const downloadCoordinator = new LinkDownloadCoordinator(
+    async request => (await storeCoordinator.inspectSharedLinks(request)).missing
+  );
   const downloadThroughCoordinator = downloadCoordinator.download.bind(downloadCoordinator);
   const inspectRequestedStoreState = (
     dependency: Pick<ParsedDependency, 'libName' | 'commit' | 'sparse'>,
@@ -1277,11 +1286,21 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
     },
   });
 
-  const deferredLegacy = classified.filter(
+  const legacyItems = classified.filter(
     (item) => (item.legacyIntegrityPlatforms?.length ?? 0) > 0
   );
-  if (!download && deferredLegacy.length > 0) {
-    for (const item of deferredLegacy) {
+  if (download && legacyItems.length > 0) {
+    const projects = new Set<string>();
+    const libraries = legacyItems.map(({ dependency, legacyIntegrityPlatforms }) => {
+      const { libName, commit } = dependency;
+      for (const { projectHash } of registry.getProjectsReferencingLibrary(libName, commit)) projects.add(projectHash);
+      return `${libName} [${legacyIntegrityPlatforms!.join(', ')}]`;
+    });
+    presentation.present({ kind: 'scope', action: 'legacy-integrity-plan', libraries, projects: projects.size, dryRun });
+    debug(`[link-integrity] 历史缓存升级计划: scope=${scopeName}, libraries=${libraries.join(';')}, projects=${projects.size}, dryRun=${dryRun}, yes=${yes}`);
+  }
+  if (!download && legacyItems.length > 0) {
+    for (const item of legacyItems) {
       presentation.present({
         kind: 'scope', action: 'legacy-integrity-deferred',
         libName: item.dependency.libName,
@@ -1441,11 +1460,11 @@ async function executeLinkScope(params: LinkScopeRequest): Promise<LinkScopeExec
           const { missingRequested } = await inspectRequestedStoreState(
             dependency, requestedPlatforms, 'missing-batch', configVars
           );
-          if (missingRequested.length === 0) {
-            continue;
-          }
+          if (!missingRequested.length && !item.repairRequiredPlatforms?.length) continue;
+          const reason = item.legacyIntegrityPlatforms?.length ? '升级历史缓存' :
+            item.repairRequiredPlatforms?.length ? '修复缓存' : '缺失';
           needDownloadItems.push({
-            libName: dependency.libName, commit: dependency.commit, reason: '缺失',
+            libName: dependency.libName, commit: dependency.commit, reason,
           });
         }
       } else if (status === DependencyStatus.ABSORB) {

@@ -2,7 +2,7 @@ import path from 'path';
 import fs from 'fs/promises';
 import * as store from '../store.js';
 import * as linker from '../linker.js';
-import { GENERAL_PLATFORM, KNOWN_PLATFORM_VALUES } from '../platform.js';
+import { GENERAL_PLATFORM, KNOWN_PLATFORM_VALUES, SHARED_PLATFORM } from '../platform.js';
 import { verifyLocalCommit } from '../../utils/git.js';
 import { debug } from '../../utils/logger.js';
 import { DependencyStatus } from '../../types/index.js';
@@ -24,6 +24,8 @@ export interface RequestedPlatformStoreState {
   physicalPlatforms: string[];
   hasSharedDirectory: boolean;
   hasSharedContent: boolean;
+  legacyShared?: boolean;
+  legacyGeneral?: boolean;
   layout: 'general' | 'platforms' | 'shared-only' | 'empty';
 }
 
@@ -252,7 +254,8 @@ export class LinkDependencyClassifier {
           ...requestedState.registeredMissing,
         ]),
       ];
-      if (repairStore && sharedRepairCandidates.length > 0) {
+      const addingPlatform = upgradeLegacy && requestedPlatforms.length > 0 && requestedState.layout === 'platforms';
+      if (repairStore && (sharedRepairCandidates.length > 0 || addingPlatform)) {
         const sharedRepairPlatforms = await operations.prepareSharedStoreRepair(
           dependency,
           sharedRepairCandidates,
@@ -331,6 +334,7 @@ export class LinkDependencyClassifier {
       const legacyIntegrityPlatforms = [
         ...new Set([
           ...verification.legacy,
+          ...(requestedState.legacyShared ? [SHARED_PLATFORM] : []),
           ...(generalLegacy ? [GENERAL_PLATFORM] : []),
         ]),
       ];

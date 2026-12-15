@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1-beta1] - 2026-12-15
+
+### Fixed
+
+- 修复单平台更新共享库后其他登记项目的目录链接失效问题。替换前合并仍被引用的共享目录，保留本次下载缺少的子项。
+- `td check --integrity` 可识别项目依赖目录内缺失的共享目录。`td link` 依据原链接和提交补取内容，即使缓存登记正常也能恢复。`td check --fix` 保留仍被引用的缓存。
+- `td link` 在升级历史缓存前提示库名、平台和引用项目数。嵌套依赖在解析时单独提示，使用 `-y` 时也会显示。
+
 ## [1.1.1-beta0] - 2026-12-14
 
 ### Fixed

@@ -154,6 +154,7 @@ describe('LinkScopeExecutor', () => {
       missingRequested: ['macOS'],
       physicalPlatforms: [],
       hasSharedDirectory: false,
+      integrityStates: {},
       hasSharedContent: false,
       layout: 'empty',
     });
@@ -413,6 +414,7 @@ describe('LinkScopeExecutor', () => {
         missingRequested: ['macOS'],
         physicalPlatforms: [],
         hasSharedDirectory: false,
+        integrityStates: {},
         hasSharedContent: false,
         layout: 'empty',
       };

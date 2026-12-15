@@ -11,8 +11,10 @@ import type { DependencyRef } from '../types/index.js';
 import { isPathMissingError } from '../utils/fs-utils.js';
 import { debug } from '../utils/logger.js';
 import { resolveProjectDependencyPath } from './project-dependency-path.js';
-import { SHARED_PLATFORM } from './platform.js';
+import type RegistryManager from './registry.js';
+import { isPlatformDir, SHARED_PLATFORM } from './platform.js';
 import { isMaterializedStoreDirectory } from './store-write-protection.js';
+import { PROJECT_MUTABLE_SHARED_DIRECTORIES } from './project-shared-content.js';
 
 /**
  * - `valid`：依赖路径仍指向 Store 中该库版本（链接、受管副本或平台容器）。
@@ -47,6 +49,61 @@ async function libraryRoots(storePath: string, libName: string, commit: string):
     // Store 根目录无法解析时只按登记路径比较。
   }
   return [...roots];
+}
+
+/** 按链接文本识别同一提交的共享目录，目标丢失时仍保留恢复依据。 */
+export async function inspectSharedDirectoryLinks({
+  projectPath, dependency, storePath,
+}: ProjectDependencyReferenceRequest): Promise<{ name: string; missing: boolean }[]> {
+  const directory = resolveProjectDependencyPath(projectPath, dependency.linkedPath);
+  let entries: Dirent[];
+  try {
+    if (!(await fs.lstat(directory)).isDirectory()) return [];
+    entries = await fs.readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (isPathMissingError(error)) return [];
+    throw error;
+  }
+  const roots = await libraryRoots(storePath, dependency.libName, dependency.commit);
+  const links = [];
+  for (const entry of entries) {
+    if (!entry.isSymbolicLink() || entry.name === '.git' ||
+        PROJECT_MUTABLE_SHARED_DIRECTORIES.has(entry.name) || isPlatformDir(entry.name)) continue;
+    const link = path.join(directory, entry.name);
+    const target = path.resolve(directory, await fs.readlink(link));
+    if (!roots.some(root => target === path.join(root, SHARED_PLATFORM, entry.name))) continue;
+    let missing;
+    try {
+      missing = !(await fs.lstat(target)).isDirectory();
+    } catch (error) {
+      if (!isPathMissingError(error)) throw error;
+      missing = true;
+    }
+    links.push({ name: entry.name, missing });
+    debug(`[shared-links] project=${projectPath}, link=${link}, target=${target}, missing=${missing}`);
+  }
+  return links;
+}
+
+export async function collectSharedDirectoryUsage(
+  registry: RegistryManager, storePath: string, { libName, commit }: { libName: string; commit: string }
+): Promise<{ names: string[]; missing: string[] }> {
+  const names = new Set<string>();
+  const missing = new Set<string>();
+  const references = registry.getProjectsReferencingLibrary(libName, commit);
+  for (const { project, dependencies } of references) {
+    const unique = new Map(dependencies.map(dep => [dep.linkedPath, dep]));
+    for (const dependency of unique.values()) {
+      const links = await inspectSharedDirectoryLinks({ projectPath: project.path, dependency, storePath });
+      for (const link of links) {
+        names.add(link.name);
+        if (link.missing) missing.add(link.name);
+      }
+    }
+  }
+  debug(`[shared-links] lib=${libName}, commit=${commit}, projects=${references.length}, ` +
+    `directories=${[...names].join(',') || 'none'}, missing=${[...missing].join(',') || 'none'}`);
+  return { names: [...names], missing: [...missing] };
 }
 
 async function pointsIntoLibrary(linkPath: string, roots: string[]): Promise<string | null> {

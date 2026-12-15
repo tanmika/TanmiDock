@@ -364,7 +364,7 @@ describe('check --integrity', () => {
       expect(spaceMocks.buildCleanupPlan).toHaveBeenCalledWith({
         reason: 'repair',
         selections: [{ id: { libName: 'mylib', commit: 'abc123' }, platforms: ['macOS'] }],
-        requireUnreferenced: false,
+        requireUnreferenced: true,
         allowUnknownContent: false,
       });
       expect(spaceMocks.execute).toHaveBeenCalledOnce();
@@ -424,7 +424,7 @@ describe('check --integrity', () => {
           platforms: 'all',
           includeShared: true,
         }],
-        requireUnreferenced: false,
+        requireUnreferenced: true,
         allowUnknownContent: false,
       });
       expect(spaceMocks.execute).toHaveBeenCalledOnce();
@@ -481,7 +481,7 @@ describe('check --integrity', () => {
           platforms: 'all',
           includeShared: true,
         }],
-        requireUnreferenced: false,
+        requireUnreferenced: true,
         allowUnknownContent: false,
       });
       expect(spaceMocks.execute).toHaveBeenCalledOnce();

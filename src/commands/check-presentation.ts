@@ -380,7 +380,8 @@ export function showDetails(result: CheckResult): void {
   if (issues.missingLibraries.length > 0) {
     info(`本地未缓存依赖 (${issues.missingLibraries.length}):`);
     for (const library of issues.missingLibraries) {
-      hint(`  - ${library.libName}/${library.commit.slice(0, 7)} (引用自 ${library.project})`);
+      const suffix = library.sharedDirectory ? `/_shared/${library.sharedDirectory}，运行 td link 恢复` : '';
+      hint(`  - ${library.libName}/${library.commit.slice(0, 7)}${suffix} (引用自 ${library.project})`);
     }
     blank();
   }

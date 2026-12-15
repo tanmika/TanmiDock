@@ -3,7 +3,7 @@ import path from 'path';
 import { getRegistry } from '../registry.js';
 import * as store from '../store.js';
 import { GENERAL_PLATFORM, KNOWN_PLATFORM_VALUES } from '../platform.js';
-import { inspectProjectDependencyReference } from '../project-dependency-reference.js';
+import { inspectProjectDependencyReference, inspectSharedDirectoryLinks } from '../project-dependency-reference.js';
 import {
   classifyIntegrityVersion,
   getUnknownIntegrityCommitKeys,
@@ -257,6 +257,7 @@ export async function inspectIntegrity(
       continue;
     }
 
+    const inspectedContainers = new Set<string>();
     for (const dep of project.dependencies) {
       const linkPath = path.join(project.path, dep.linkedPath);
       const verifyPlatform = dep.platform ?? project.platforms?.[0];
@@ -320,6 +321,14 @@ export async function inspectIntegrity(
                 `link-target:${projectHash}:${linkPath}`
               );
             }
+          }
+        } else if (!isGeneral && stat.isDirectory() && !inspectedContainers.has(linkPath)) {
+          inspectedContainers.add(linkPath);
+          const shared = await inspectSharedDirectoryLinks({ projectPath: project.path, dependency: dep, storePath });
+          for (const { name, missing } of shared) {
+            if (missing) result.missingLibraries.push({
+              libName: dep.libName, commit: dep.commit, project: project.path, sharedDirectory: name,
+            });
           }
         }
       } catch (err) {

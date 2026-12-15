@@ -102,8 +102,8 @@ async function executeCleanupPlan(
   selections: CleanupSelection[],
   options: { requireUnreferenced: boolean; allowUnknownContent: boolean; category: string },
   presentation: RepairPresentationEvent[]
-): Promise<CleanupExecutionResult | null> {
-  if (selections.length === 0) return null;
+): Promise<{ result: CleanupExecutionResult | null; retained: number }> {
+  if (selections.length === 0) return { result: null, retained: 0 };
   logResultSafely(
     () =>
       debug(
@@ -131,7 +131,8 @@ async function executeCleanupPlan(
       ),
     `integrity-cleanup-plan-result:${options.category}:${plan.id}`
   );
-  if (plan.groups.length === 0) return null;
+  const retained = plan.protectedByReference ?? 0;
+  if (plan.groups.length === 0) return { result: null, retained };
   const result = await executor.execute(plan);
   logResultSafely(
     () =>
@@ -142,7 +143,7 @@ async function executeCleanupPlan(
       ),
     `integrity-cleanup-result:${options.category}:${plan.id}`
   );
-  return result;
+  return { result, retained };
 }
 
 function resolvedIssueCount(
@@ -652,7 +653,7 @@ export async function applyAllIssueFixes(
     return stoppedRegistryResult(beforeOrphanStop);
   }
   try {
-    const result = await executeCleanupPlan(
+    const { result, retained } = await executeCleanupPlan(
       spaceService,
       executor,
       orphanSelections,
@@ -664,7 +665,8 @@ export async function applyAllIssueFixes(
       presentation
     );
     fixed += resolvedIssueCount(result, repairableOrphans);
-    failed += result?.failed.length ?? (orphanSelections.length > 0 ? 1 : 0);
+    protectedCount += retained;
+    failed += result?.failed.length ?? (orphanSelections.length > retained ? 1 : 0);
     for (const group of result?.succeeded ?? []) {
       recordPresentation(
         presentation,
@@ -848,19 +850,20 @@ export async function applyAllIssueFixes(
       return stoppedRegistryResult(beforeCleanupStop);
     }
     try {
-      const result = await executeCleanupPlan(
+      const { result, retained } = await executeCleanupPlan(
         spaceService,
         executor,
         cleanup.selections,
         {
-          requireUnreferenced: false,
+          requireUnreferenced: true,
           allowUnknownContent: false,
           category: cleanup.category,
         },
         presentation
       );
       fixed += resolvedIssueCount(result, cleanup.items);
-      failed += result?.failed.length ?? (cleanup.selections.length > 0 ? 1 : 0);
+      protectedCount += retained;
+      failed += result?.failed.length ?? (cleanup.selections.length > retained ? 1 : 0);
       for (const group of result?.succeeded ?? []) {
         const suffix = group.platform ? `/${group.platform}` : ' (移除整个 commit 缓存)';
         recordPresentation(
@@ -927,7 +930,7 @@ export async function applyAllIssueFixes(
     recordPresentation(
       presentation,
       'warn',
-      `未知完整性版本保护: 保留 ${protectedCount} 项相关登记或缓存`
+      `因项目引用或未知完整性版本保留 ${protectedCount} 项登记或缓存`
     );
   }
   logResultSafely(

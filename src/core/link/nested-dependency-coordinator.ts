@@ -676,12 +676,16 @@ async function linkNestedDependencies(
     storeHas = existingPlatforms.length > 0;
 
     // 完整性校验：验证 existing 平台的文件完整性（与 classifyDependencies 同逻辑）
+    const legacyTargets: string[] = [];
+    if (initialStoreState.legacyShared) legacyTargets.push(SHARED_PLATFORM);
+    if (initialStoreState.legacyGeneral) legacyTargets.push(GENERAL_PLATFORM);
     if (existingPlatforms.length > 0) {
       const { valid: verifiedPlatforms, corrupted, repairRequired, legacy } = await options.storeCoordinator.verifyPlatforms(
         { stage: 'nested-existing', libName: dep.libName, commit: dep.commit },
         existingPlatforms
       );
       const canUpgradeLegacy = download && !dryRun;
+      legacyTargets.push(...legacy);
       existingPlatforms = canUpgradeLegacy
         ? verifiedPlatforms
         : [...new Set([...verifiedPlatforms, ...legacy])];
@@ -703,6 +707,13 @@ async function linkNestedDependencies(
       storeHas = existingPlatforms.length > 0;
     }
 
+    if (download && legacyTargets.length) {
+      options.presentation.present({
+        kind: 'scope', action: 'legacy-integrity-plan', dryRun,
+        libraries: [`${dep.libName} [${legacyTargets.join(', ')}]`],
+        projects: registry.getProjectsReferencingLibrary(dep.libName, dep.commit).length,
+      });
+    }
     const nestedLibrary = registry.getLibrary(
       registry.getLibraryKey(dep.libName, dep.commit)
     );
@@ -726,7 +737,8 @@ async function linkNestedDependencies(
       ...initialStoreState.actualExisting,
       ...initialStoreState.registeredMissing,
     ])];
-    if (sharedRepairCandidates.length > 0) {
+    const addingPlatform = download && !dryRun && availablePlatforms.length > 0 && initialStoreState.layout === 'platforms';
+    if (sharedRepairCandidates.length > 0 || addingPlatform) {
       const sharedRepairPlatforms = await options.operations.store.prepareSharedStoreRepair(registry, storePath,
         dep,
         sharedRepairCandidates,

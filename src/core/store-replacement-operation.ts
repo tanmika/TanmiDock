@@ -10,6 +10,7 @@ import {
   SHARED_PLATFORM,
 } from './platform.js';
 import type RegistryManager from './registry.js';
+import { collectSharedDirectoryUsage } from './project-dependency-reference.js';
 import { classifyIntegrityVersion } from './store-integrity.js';
 import { normalizeRepositoryMetadata } from './repository-url.js';
 import type {
@@ -166,8 +167,13 @@ export class StoreReplacementOperation {
         } else {
           await copyStoreSourceWithVerification(target.sourcePath, target.stagingPath);
         }
-        if (options.excludeDeleteDirs?.length && (selectedTarget.sharedEntries || target.platform === GENERAL_PLATFORM)) {
-          for (const relativePath of [...new Set(options.excludeDeleteDirs)]) {
+        if (selectedTarget.sharedEntries || target.platform === GENERAL_PLATFORM) {
+          // 稀疏下载可能只包含共享目录的部分子项。同名内容以新来源为准，保留其他项目引用的其余内容。
+          const referenced = target.platform === SHARED_PLATFORM
+            ? (await collectSharedDirectoryUsage(this.registry, this.storePath, options)).names
+            : [];
+          const preserved = new Set([...(options.excludeDeleteDirs ?? []), ...referenced]);
+          for (const relativePath of preserved) {
             const normalized = path.normalize(relativePath);
             if (!normalized || normalized === '.' || normalized === '..' || path.isAbsolute(normalized) || normalized.startsWith(`..${path.sep}`)) {
               throw new Error(`exclude_delete_dir 包含非法相对目录: lib=${options.libName}, directory=${relativePath}`);
@@ -180,8 +186,11 @@ export class StoreReplacementOperation {
               registry: this.registry,
               transactionId: id,
             });
+            if (referenced.includes(relativePath) && (!await pathExists(newPath) || !(await fs.lstat(newPath)).isDirectory())) {
+              throw new Error(`${options.libName}@${options.commit} 缺少项目引用的共享目录 _shared/${relativePath}，停止替换`);
+            }
             debug(
-              `[store-replacement] 保留排除目录: transaction=${id}, lib=${options.libName}, ` +
+              `[store-replacement] 保留目录: transaction=${id}, lib=${options.libName}, referenced=${referenced.includes(relativePath)}, ` +
               `commit=${options.commit}, directory=${relativePath}, source=${oldPath}, target=${newPath}`
             );
           }
